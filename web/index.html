@@ -1,0 +1,12 @@
+<!doctype html>
+<html lang="en">
+  <head><meta charset="UTF-8" /><meta name="viewport" content="width=device-width, initial-scale=1.0" /><title>JSDecoder — Static JavaScript analysis</title><meta name="description" content="Analyze suspicious JavaScript locally in your browser." /><script type="module" src="/main.js"></script></head>
+  <body>
+    <header><a class="brand" href="#top">JSDecoder</a><nav><a href="#analyze">Analyze</a><a href="#how">How it works</a><a href="https://github.com/fcavallari/jsdecoder">GitHub</a></nav></header>
+    <main id="top">
+      <section class="hero"><p class="eyebrow">STATIC ANALYSIS · LOCAL ONLY</p><h1>Read hostile JavaScript<br />without running it.</h1><p>Paste a script, inspect the evidence, and decide what needs a closer look. Your code stays in this browser.</p><a class="button" href="#analyze">Analyze a script</a></section>
+      <section id="analyze" class="workspace"><div class="workspace-head"><div><p class="eyebrow">WORKBENCH</p><h2>Suspicious source</h2></div><span id="status">Ready</span></div><textarea id="source" spellcheck="false" aria-label="JavaScript source" placeholder="Paste JavaScript here…"></textarea><div class="actions"><button id="analyze-button">Analyze safely</button><button id="clear-button" class="secondary">Clear</button><small>Maximum input: 2 MiB. No uploads. No execution.</small></div><section id="result" hidden><div class="risk"><span>Risk</span><strong id="risk">—</strong><span id="score"></span></div><div class="grid"><article><h3>Findings</h3><ul id="findings"></ul></article><article><h3>Indicators</h3><pre id="indicators"></pre></article><article><h3>Decoded strings</h3><pre id="decoded"></pre></article></div></section></section>
+      <section id="how" class="how"><p class="eyebrow">METHOD</p><h2>Evidence, not a verdict.</h2><div class="columns"><p>JSDecoder parses text and flags execution sinks, suspicious browser APIs, obfuscation, and direct WebSocket-to-code-execution paths.</p><p>It never evaluates pasted code. Treat findings as leads for a controlled investigation—not proof that a file is malicious or safe.</p></div></section>
+    </main><footer>JSDecoder · Open source static JavaScript analysis</footer>
+  </body>
+</html>

@@ -39,7 +39,7 @@ export function createReport(source, metadata = {}, options = {}) {
   if (typeof source !== 'string') {
     throw new TypeError('source must be a string');
   }
-  const sourceBytes = Buffer.byteLength(source, 'utf8');
+  const sourceBytes = utf8ByteLength(source);
   const maxSourceBytes = options.maxSourceBytes ?? 2 * 1024 * 1024;
   if (!Number.isSafeInteger(maxSourceBytes) || maxSourceBytes < 0) throw new TypeError('maxSourceBytes must be a non-negative safe integer');
   if (sourceBytes > maxSourceBytes) throw new RangeError(`source exceeds the ${maxSourceBytes === 2 * 1024 * 1024 ? '2 MiB' : `${maxSourceBytes} bytes`} limit`);
@@ -59,3 +59,4 @@ export function addFinding(report, finding) {
   report.findings.push(copyJsonValue(finding, 'finding'));
   return report;
 }
+import { utf8ByteLength } from './bytes.js';

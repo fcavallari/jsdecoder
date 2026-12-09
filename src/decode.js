@@ -1,4 +1,5 @@
 import { validateSource } from './source.js';
+import { decodeBase64 } from './bytes.js';
 
 const MAX_LITERAL_BYTES = 256 * 1024;
 const MAX_TOTAL_BYTES = 1024 * 1024;
@@ -51,7 +52,7 @@ export function decodeStaticStrings(source, options = {}) {
       );
       continue;
     }
-    const decodedBytes = Buffer.from(value, "base64");
+    const decodedBytes = decodeBase64(value);
     let decoded;
     try {
       decoded = decoder.decode(decodedBytes);

@@ -1,4 +1,5 @@
 import prettier from "prettier";
+import { utf8ByteLength } from './bytes.js';
 
 const DEFAULT_MAX_SOURCE_BYTES = 2 * 1024 * 1024;
 
@@ -10,7 +11,7 @@ export function validateSource(source, options = {}) {
   if (!Number.isSafeInteger(maxSourceBytes) || maxSourceBytes < 0) {
     throw new TypeError("maxSourceBytes must be a non-negative safe integer");
   }
-  const sourceBytes = Buffer.byteLength(source, "utf8");
+  const sourceBytes = utf8ByteLength(source);
   if (sourceBytes > maxSourceBytes) {
     const limit =
       maxSourceBytes === DEFAULT_MAX_SOURCE_BYTES
