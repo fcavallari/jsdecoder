@@ -2,7 +2,7 @@
 // host: every object below lives in the guest's own heap. The only way out is `record`, which hands the
 // host two strings.
 export const GUEST_ENVIRONMENT = String.raw`
-(function (record) {
+(function (record, instrument) {
   var G = globalThis;
   var MARK = { cookie: '__JSD_COOKIE__', storage: '__JSD_STORAGE__', form: '__JSD_FORM__', clipboard: '__JSD_CLIPBOARD__', keys: '__JSD_KEY__' };
   var encoded = []; // Base64 of marked text, so a value is still recognised after btoa
@@ -21,26 +21,33 @@ export const GUEST_ENVIRONMENT = String.raw`
     }
     return found;
   }
-  function emit(kind, fields) { fields.kind = kind; try { record(kind, JSON.stringify(fields)); } catch (e) {} }
+  function emit(kind, fields) {
+    fields.kind = kind;
+    for (var name in fields) if (typeof fields[name] === 'string' && fields[name].length > 65536) fields[name] = fields[name].slice(0, 65536);
+    try { record(kind, JSON.stringify(fields)); } catch (e) {}
+  }
   function later(fn, argument) { if (typeof fn === 'function' && tasks.length < 400) tasks.push([fn, argument]); }
 
   // Anything a script asks for that is not modelled: callable, constructible, endlessly chainable.
-  function anything(dom, settled) {
+  // A stand-in for a name the page never defined carries that name, and says so when it is turned into
+  // text, so a recorded URL shows "{unknown:host}" instead of silently losing the piece.
+  function anything(dom, settled, label) {
     var target = function () {};
     var cache = {};
+    var shown = label ? '{unknown:' + label + '}' : '';
     return new Proxy(target, {
       get: function (t, key) {
-        if (typeof key === 'symbol') return key === Symbol.toPrimitive ? function () { return ''; } : undefined;
+        if (typeof key === 'symbol') return key === Symbol.toPrimitive ? function (hint) { return hint === 'number' ? NaN : shown; } : undefined;
         if (key === 'prototype') return undefined;
         // Thenable once: the callback receives a stand-in that is not itself thenable, so promises settle.
-        if (key === 'then') return settled ? undefined : function (ok) { later(ok, anything(dom, true)); return anything(dom); };
-        if (key === 'toString' || key === 'valueOf' || key === 'toJSON') return function () { return ''; };
+        if (key === 'then') return settled ? undefined : function (ok) { later(ok, anything(dom, true, label)); return anything(dom, false, label); };
+        if (key === 'toString' || key === 'valueOf' || key === 'toJSON') return function () { return shown; };
         if (key === 'length') return 0;
         if (key in cache) return cache[key];
         if (dom && (key === 'value' || key === 'innerText' || key === 'textContent')) return MARK.form;
         if (dom && (key === 'key' || key === 'code')) return MARK.keys;
         if (key === 'clipboardData') return clipboardData;
-        return (cache[key] = anything(dom));
+        return (cache[key] = anything(dom, false, label && label.length < 80 ? label + '.' + key : label));
       },
       set: function (t, key, value) {
         cache[key] = value;
@@ -204,16 +211,27 @@ export const GUEST_ENVIRONMENT = String.raw`
   }
 
   // Code built from strings is recorded, then run here in the guest so that the next layer shows itself.
+  // The global eval stays the native one: a direct eval(...) must keep seeing the caller's local variables.
+  // The host rewrites each direct call to eval(__jsd_e(...)), which records the text and passes it on, and
+  // every other mention of eval to __jsd_ie, the recording indirect eval below.
   var realEval = G.eval, RealFunction = G.Function;
+  function prepared(code) { try { var out = instrument(code); return typeof out === 'string' ? out : code; } catch (e) { return code; } }
+  function passThrough(code) {
+    if (typeof code !== 'string') return code;
+    if (code.trim()) emit('eval', { code: code });
+    return prepared(code);
+  }
   function recordedEval(code) {
     if (typeof code !== 'string') return code;
     if (code.trim()) emit('eval', { code: code });
-    return realEval(code);
+    return realEval(prepared(code));
   }
   function RecordedFunction() {
-    var body = arguments.length ? text(arguments[arguments.length - 1]) : '';
+    var args = Array.prototype.slice.call(arguments);
+    var body = args.length ? text(args[args.length - 1]) : '';
     if (body.trim()) emit('Function', { code: body });
-    return RealFunction.apply(this, arguments);
+    if (args.length) args[args.length - 1] = prepared(body);
+    return RealFunction.apply(this, args);
   }
   RecordedFunction.prototype = RealFunction.prototype;
   RealFunction.prototype.constructor = RecordedFunction;
@@ -221,16 +239,32 @@ export const GUEST_ENVIRONMENT = String.raw`
     return function (work) {
       if (typeof work === 'string') {
         if (work.trim()) emit('timer', { code: work });
-        later(function () { realEval(work); });
+        later(function () { realEval(prepared(work)); });
       } else later(work);
       return tasks.length;
     };
   }
 
+  // window, self and globalThis are a view of the global object whose eval is the recording one, and
+  // which answers undefined for names nothing defined, as a real window does.
+  var objectTop = Object.getPrototypeOf(G);
+  var view = new Proxy(G, {
+    get: function (t, key) {
+      if (key === 'eval') return recordedEval;
+      if (key === 'window' || key === 'self' || key === 'globalThis' || key === 'top' || key === 'parent' || key === 'frames') return view;
+      if (Object.prototype.hasOwnProperty.call(t, key)) return t[key];
+      return objectTop && key in objectTop ? objectTop[key] : undefined;
+    },
+    set: function (t, key, value) { t[key] = value; return true; },
+    has: function (t, key) { return Object.prototype.hasOwnProperty.call(t, key) || Boolean(objectTop && key in objectTop); },
+    deleteProperty: function (t, key) { return delete t[key]; }
+  });
+
   var globals = {
-    window: G, self: G, top: G, parent: G, frames: G, document: document, navigator: navigator,
+    window: view, self: view, top: view, parent: view, frames: view, globalThis: view, __jsd_e: passThrough, __jsd_ie: recordedEval,
+    document: document, navigator: navigator,
     localStorage: storage(), sessionStorage: storage(), XMLHttpRequest: XMLHttpRequest, WebSocket: WebSocket, Worker: Worker,
-    Image: function () { return tagged('img'); }, atob: atob, btoa: btoa, eval: recordedEval, Function: RecordedFunction,
+    Image: function () { return tagged('img'); }, atob: atob, btoa: btoa, Function: RecordedFunction,
     setTimeout: timer('timeout'), setInterval: timer('interval'), setImmediate: timer('immediate'),
     requestAnimationFrame: timer('frame'), requestIdleCallback: timer('idle'), queueMicrotask: timer('microtask'),
     clearTimeout: function () {}, clearInterval: function () {}, cancelAnimationFrame: function () {},
@@ -252,14 +286,13 @@ export const GUEST_ENVIRONMENT = String.raw`
   // Names nothing defines (a library the page would have loaded) resolve to an inert stand-in instead of
   // stopping the script. Names that would only exist outside a browser stay undefined.
   var fallback = {};
-  var top = Object.getPrototypeOf(G);
   try {
-    Object.setPrototypeOf(G, new Proxy(top || {}, {
+    Object.setPrototypeOf(G, new Proxy(objectTop || {}, {
       has: function (t, key) { return typeof key === 'string' && !HIDDEN[key]; },
       get: function (t, key) {
         if (key in t) return t[key];
         if (typeof key !== 'string' || HIDDEN[key] || key === 'undefined') return undefined;
-        return fallback[key] || (fallback[key] = anything(false));
+        return fallback[key] || (fallback[key] = anything(false, false, key));
       }
     }));
   } catch (e) {}

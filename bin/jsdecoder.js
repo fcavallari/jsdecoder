@@ -4,7 +4,7 @@ import { stdin, stdout, stderr } from 'node:process';
 import { analyze, beautify, decodeStaticStrings, defang } from '../src/index.js';
 
 const MAX_SOURCE_BYTES = 2 * 1024 * 1024;
-const USAGE = `Usage: jsdecoder analyze <file|-> [--json] [--pretty] [--defang] [--emulate] [--max-bytes <n>]
+const USAGE = `Usage: jsdecoder analyze <file|-> [--json] [--pretty] [--defang] [--emulate] [--emulate-ms <n>] [--max-bytes <n>]
        jsdecoder deobfuscate <file|-> [--json] [--emulate]
        jsdecoder beautify <file|->
        jsdecoder decode <file|-> [--json]
@@ -51,15 +51,15 @@ function humanReport(report) {
 }
 
 const EMULATION_MS = 2000;
-const KILL_AFTER_MS = EMULATION_MS + 8000;
+const KILL_MARGIN_MS = 4000; // time allowed for the interpreter to load and report after its own deadline
 
 // The sample runs inside a WebAssembly interpreter in a worker thread. The interpreter stops itself at
 // its deadline; if it ever fails to, the thread is terminated and the static report is returned instead.
-async function analyzeInSandbox(source, options) {
+async function analyzeInSandbox(source, options, timeoutMs = EMULATION_MS) {
   const { Worker } = await import('node:worker_threads');
   return new Promise((resolve, reject) => {
     const worker = new Worker(new URL('./emulate-worker.js', import.meta.url), {
-      workerData: { source, options: { ...options, timeoutMs: EMULATION_MS } },
+      workerData: { source, options: { ...options, timeoutMs } },
       resourceLimits: { maxOldGenerationSizeMb: 512 },
     });
     const fallback = (stopped, detail) => {
@@ -68,7 +68,7 @@ async function analyzeInSandbox(source, options) {
       report.verdict.reasons.push('Emulation did not finish, so only static findings are shown.');
       resolve(report);
     };
-    const timer = setTimeout(() => { worker.terminate(); fallback('killed', 'the sandbox stopped responding and was terminated'); }, KILL_AFTER_MS);
+    const timer = setTimeout(() => { worker.terminate(); fallback('killed', 'the sandbox stopped responding and was terminated'); }, timeoutMs + KILL_MARGIN_MS);
     worker.once('message', (message) => {
       clearTimeout(timer);
       worker.terminate();
@@ -100,6 +100,7 @@ async function main(args) {
   let pretty = false;
   let safe = false;
   let sandbox = false;
+  let sandboxMs = EMULATION_MS;
   let maxSourceBytes = MAX_SOURCE_BYTES;
   let inputPath;
   for (let index = 0; index < args.length; index++) {
@@ -116,6 +117,13 @@ async function main(args) {
       safe = true;
     } else if (arg === '--emulate' && ['analyze', 'deobfuscate'].includes(command) && !sandbox) {
       sandbox = true;
+    } else if (arg === '--emulate-ms' && ['analyze', 'deobfuscate'].includes(command)) {
+      const value = Number(args[++index]);
+      if (!Number.isInteger(value) || value < 50 || value > 60000) {
+        usageError();
+        return;
+      }
+      sandboxMs = value;
     } else if (arg === '--max-bytes' && command === 'analyze') {
       const value = args[++index];
       if (!value || !/^(0|[1-9][0-9]*)$/.test(value) || !Number.isSafeInteger(Number(value))) {
@@ -141,12 +149,12 @@ async function main(args) {
   try {
     const source = await readSource(inputPath ?? '-', maxSourceBytes);
     if (command === 'analyze') {
-      const report = sandbox ? await analyzeInSandbox(source, { maxSourceBytes }) : analyze(source, { maxSourceBytes });
+      const report = sandbox ? await analyzeInSandbox(source, { maxSourceBytes }, sandboxMs) : analyze(source, { maxSourceBytes });
       if (safe) defangReport(report);
       stdout.write(json || pretty ? `${JSON.stringify(report, null, pretty ? 2 : 0)}\n` : humanReport(report));
       for (const diagnostic of report.metadata.diagnostics) stderr.write(`${diagnostic}\n`);
     } else if (command === 'deobfuscate') {
-      const { deobfuscated, metadata } = sandbox ? await analyzeInSandbox(source, { maxSourceBytes }) : analyze(source, { maxSourceBytes });
+      const { deobfuscated, metadata } = sandbox ? await analyzeInSandbox(source, { maxSourceBytes }, sandboxMs) : analyze(source, { maxSourceBytes });
       if (json) stdout.write(`${JSON.stringify(deobfuscated)}\n`);
       else {
         stdout.write(`${deobfuscated.code.trimEnd()}\n`);

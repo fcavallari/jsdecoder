@@ -4,7 +4,7 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>JSDecoder — Static JavaScript analysis</title>
-    <meta name="description" content="Analyze suspicious JavaScript locally in your browser. Nothing is uploaded and nothing is executed." />
+    <meta name="description" content="Analyze suspicious JavaScript locally in your browser. Nothing is uploaded, and code runs only on request, inside a sandboxed interpreter." />
     <meta name="theme-color" content="#0f1f10" />
     <script type="module" src="/main.js"></script>
   </head>
@@ -240,7 +240,7 @@ console.log(report.findings, report.deobfuscated.layers);</code></pre>
           <p>Findings are leads for a controlled investigation. They are not proof that a file is malicious, and a clean report is not proof that it is safe.</p>
           <p>The analyzer folds only what is constant. Values that arrive at run time, custom decoders and virtualised code stay unread; when that happens the report says its confidence is low instead of calling the code clean.</p>
           <p>Data flow is tracked by variable name within one script, so it can miss a path and can flag a harmless one. Read the source as well as the report.</p>
-          <p>Emulate runs the sample in QuickJS, a separate JavaScript interpreter compiled to WebAssembly, against a pretend browser. It cannot reach this page, your files or the network. It follows one path through the code for two seconds, so it shows what ran, not everything that could.</p>
+          <p>Emulate runs the sample in QuickJS, a separate JavaScript interpreter compiled to WebAssembly, against a pretend browser. It cannot reach this page, your files or the network. It runs the code once for up to two seconds and calls every callback it is handed, click and error handlers included, so it shows what ran there, not what a real visit would do. A value the page never defined appears as {unknown:name}.</p>
           <dl class="limits">
             <div><dt>Source</dt><dd class="num">2 MiB</dd></div>
             <div><dt>Each decoded literal</dt><dd class="num">256 KiB</dd></div>
