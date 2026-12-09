@@ -1,9 +1,15 @@
 // Finds the JavaScript inside what was pasted: a plain script, an HTML document or fragment, or a
 // javascript: URL. HTML is scanned as text; it is never handed to a DOM parser.
 
-const ENTITIES = { quot: '"', amp: '&', lt: '<', gt: '>', apos: "'", nbsp: ' ' };
-const SCRIPT_TYPES = /^(|module|text\/javascript|application\/javascript|text\/ecmascript|application\/ecmascript|text\/jscript)$/i;
+const ENTITIES = new Map(Object.entries({ quot: '"', amp: '&', lt: '<', gt: '>', apos: "'", nbsp: ' ' }));
+// Every type a browser runs as JavaScript: the HTML standard's JavaScript MIME types, plus module.
+const SCRIPT_TYPES = /^(|module|(?:text|application)\/(?:x-)?(?:java|ecma)script|text\/javascript1\.[0-5]|text\/jscript|text\/livescript)$/i;
 const HTML_START = /^\s*(<!doctype|<!--|<[a-z][a-z0-9-]*[\s>/])/i;
+
+/** True for text that opens the way a document does, which JavaScript can only do with an HTML comment. */
+export function startsLikeHtml(text) {
+  return HTML_START.test(text);
+}
 
 function decodeEntities(text) {
   return text.replace(/&(#x[0-9a-f]+|#\d+|[a-z]+);?/gi, (match, body) => {
@@ -11,13 +17,8 @@ function decodeEntities(text) {
       const code = body[1].toLowerCase() === 'x' ? parseInt(body.slice(2), 16) : parseInt(body.slice(1), 10);
       return Number.isFinite(code) && code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : match;
     }
-    return ENTITIES[body.toLowerCase()] ?? match;
+    return ENTITIES.get(body.toLowerCase()) ?? match;
   });
-}
-
-function attribute(tag, attributeName) {
-  const match = new RegExp(`\\s${attributeName}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s>]+))`, 'i').exec(tag);
-  return match ? decodeEntities(match[1] ?? match[2] ?? match[3]) : undefined;
 }
 
 export function looksLikeHtml(text) {
@@ -40,42 +41,77 @@ export function extractScripts(text) {
 
   const chunks = [];
   const externalScripts = [];
-  // Script bodies are blanked out before attributes are scanned, so markup inside a script is not read as tags.
-  const maskedParts = [];
-  let maskedUpTo = 0;
-  const scripts = /<script\b([^>]*)>([\s\S]*?)(?:<\/script\s*>|$)/gi;
-  for (let match = scripts.exec(text); match; match = scripts.exec(text)) {
-    const attributes = ` ${match[1]}`;
-    const src = attribute(attributes, 'src');
-    if (src) externalScripts.push(src);
-    const base = match.index + match[0].indexOf('>') + 1;
-    const body = match[2];
-    if (body.trim() && SCRIPT_TYPES.test(attribute(attributes, 'type') ?? '')) {
-      chunks.push({ code: body, base, end: base + body.length, exact: true, label: '<script>' });
+  // Slices are lowercased one at a time: lowercasing the whole text can change its length and shift every offset.
+  const SPACE = /[\s/]/;
+  const COMMENT_END = /--!?>/g;
+  const SCRIPT_END = /<\/script/gi;
+  // One pass over the text, tag by tag, the way a browser's tokenizer reads it: a quoted attribute value
+  // may hold < and >, attributes may be separated by /, and a script's body runs to its closing tag.
+  // Every position is visited once, so text built to look like thousands of unfinished tags stays cheap.
+  let at = 0;
+  while (at < text.length) {
+    const open = text.indexOf('<', at);
+    if (open < 0) break;
+    if (text.startsWith('<!--', open)) {
+      // <!--> and <!---> are whole comments to a browser, and --!> closes one as --> does.
+      const short = /^-?>/.exec(text.slice(open + 4, open + 6));
+      if (short) { at = open + 4 + short[0].length; continue; }
+      COMMENT_END.lastIndex = open + 4;
+      const close = COMMENT_END.exec(text);
+      at = close ? close.index + close[0].length : text.length;
+      continue;
     }
-    maskedParts.push(text.slice(maskedUpTo, base), ' '.repeat(body.length));
-    maskedUpTo = base + body.length;
-    if (match[0].length === 0) scripts.lastIndex++;
-  }
-  maskedParts.push(text.slice(maskedUpTo));
-  const masked = maskedParts.join('');
+    if (!/[a-z]/i.test(text[open + 1] ?? '')) { at = open + 1; continue; }
+    let cursor = open + 1;
+    while (cursor < text.length && !SPACE.test(text[cursor]) && text[cursor] !== '>') cursor++;
+    const tagName = text.slice(open + 1, cursor).toLowerCase();
+    const attributes = [];
+    while (cursor < text.length && text[cursor] !== '>') {
+      if (SPACE.test(text[cursor])) { cursor++; continue; }
+      const nameStart = cursor;
+      while (cursor < text.length && !SPACE.test(text[cursor]) && text[cursor] !== '=' && text[cursor] !== '>') cursor++;
+      const attributeName = text.slice(nameStart, cursor).toLowerCase();
+      while (cursor < text.length && /\s/.test(text[cursor])) cursor++;
+      if (text[cursor] !== '=') { if (cursor === nameStart) cursor++; continue; }
+      cursor++;
+      while (cursor < text.length && /\s/.test(text[cursor])) cursor++;
+      let valueStart = cursor;
+      let valueEnd;
+      if (text[cursor] === '"' || text[cursor] === "'") {
+        valueStart = cursor + 1;
+        const close = text.indexOf(text[cursor], valueStart);
+        valueEnd = close < 0 ? text.length : close;
+        cursor = close < 0 ? text.length : close + 1;
+      } else {
+        while (cursor < text.length && !/\s/.test(text[cursor]) && text[cursor] !== '>') cursor++;
+        valueEnd = cursor;
+      }
+      attributes.push({ name: attributeName, raw: text.slice(valueStart, valueEnd), base: valueStart });
+    }
+    at = Math.min(text.length, cursor + 1);
 
-  const tags = /<[a-z][^<>]*>/gi;
-  for (let tag = tags.exec(masked); tag; tag = tags.exec(masked)) {
-    const attributes = /\s([a-z][a-z0-9-]*)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/gi;
-    for (let match = attributes.exec(tag[0]); match; match = attributes.exec(tag[0])) {
-      const raw = match[2] ?? match[3] ?? match[4] ?? '';
-      const quote = match[2] !== undefined || match[3] !== undefined ? 1 : 0;
-      const base = tag.index + match.index + match[0].length - raw.length - quote;
+    for (const { name: attributeName, raw, base } of attributes) {
       const decoded = decodeEntities(raw);
-      const attributeName = match[1].toLowerCase();
       if (/^on[a-z]+$/.test(attributeName) && decoded.trim()) {
-        chunks.push({ code: decoded, base, end: base + raw.length, exact: decoded === raw, label: `${attributeName} handler` });
+        // A handler is the body of a function, so it may return.
+        chunks.push({ code: decoded, base, end: base + raw.length, exact: decoded === raw, label: `${attributeName} handler`, body: true });
       } else if (/^\s*javascript:/i.test(decoded)) {
         const skip = /^\s*javascript:/i.exec(decoded)[0].length;
-        chunks.push({ code: decoded.slice(skip), base: base + skip, end: base + raw.length, exact: decoded === raw, label: `javascript: URL in ${attributeName}` });
+        chunks.push({ code: decoded.slice(skip), base: base + skip, end: base + raw.length, exact: decoded === raw, label: `javascript: URL in ${attributeName}`, body: true });
       }
     }
+    if (tagName !== 'script') continue;
+    const value = (wanted) => { const found = attributes.find((item) => item.name === wanted); return found ? decodeEntities(found.raw) : undefined; };
+    const src = value('src');
+    if (src) externalScripts.push(src);
+    SCRIPT_END.lastIndex = at;
+    const close = SCRIPT_END.exec(text);
+    const end = close ? close.index : text.length;
+    const body = text.slice(at, end);
+    if (body.trim() && SCRIPT_TYPES.test((value('type') ?? '').trim())) {
+      chunks.push({ code: body, base: at, end, exact: true, label: '<script>' });
+    }
+    at = end;
   }
 
   chunks.sort((a, b) => a.base - b.base);

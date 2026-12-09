@@ -161,6 +161,13 @@ for (const name of ['obfuscator-medium', 'obfuscator-high']) {
   });
 }
 
+test('a script that only acts for visitors with a referrer still shows its loader', async () => {
+  const result = await emulate(read('./fixtures/encoded/obfuscator-selfdefining.js.txt'));
+  const script = result.events.find((event) => event.kind === 'script');
+  assert.ok(script, `a script load was recorded, got ${kinds(result)}`);
+  assert.match(script.url, /^https:\/\/cdn\.collect\.example\.net\/event\.min\.\d+\.js\?v=[0-9a-f]+$/);
+});
+
 test('JSFuck is run and its payload analyzed', async () => {
   const report = await analyzeWithEmulation(read('./fixtures/encoded/jsfuck-eval.js.txt'));
   assert.ok(report.indicators.urls.includes('https://collect.example.net/x'));

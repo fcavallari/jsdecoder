@@ -81,6 +81,19 @@ for (const name of OBFUSCATOR) {
   });
 }
 
+// The accessor replaces itself on first call, and the rotation loop shares a statement with the payload.
+test('encoder output: a self-redefining accessor is read, and the payload beside the rotation loop is kept', () => {
+  const report = analyze(fixture('obfuscator-selfdefining'));
+  const { code } = report.deobfuscated;
+  assert.match(code, /createElement\("script"\)/);
+  assert.match(code, /\.appendChild\(/);
+  assert.match(code, /document\.referrer/);
+  assert.match(code, /\.src\s*=\s*"https:\/\/cdn\.collect\.example\.net\/event\.min\."\s*\+/);
+  assert.doesNotMatch(code, /parseInt|_0x58f1|_0xc4a7/);
+  assert.ok(report.indicators.domains.includes('cdn.collect.example.net'), JSON.stringify(report.indicators));
+  assert.equal(report.verdict.confidence, 'high');
+});
+
 test('encoder output: JSFuck expression is decoded to the code it builds', () => {
   const report = analyze(fixture('jsfuck-expression'));
   assert.equal(report.deobfuscated.code.trim().replace(/;$/, ''), '"alert(1)"');

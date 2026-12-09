@@ -53,7 +53,9 @@ export function collectFlows(ast, evaluator, helpers) {
   };
 
   const taintOf = (node, into = new Set(), depth = 0) => {
-    if (!node || depth > 200) return into;
+    if (!node) return into;
+    // Nesting this deep is not followed; saying so keeps the verdict from calling the code fully read.
+    if (depth > 200) { evaluator.stats.exhausted = true; return into; }
     const kind = sourceKind(node);
     if (kind) into.add(kind);
     if (node.type === 'Identifier') for (const item of tainted.get(node.name) ?? []) into.add(item);

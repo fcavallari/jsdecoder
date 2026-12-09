@@ -27,6 +27,14 @@ async function readSource(inputPath, maxSourceBytes = MAX_SOURCE_BYTES) {
   return Buffer.concat(chunks).toString('utf8');
 }
 
+// Text from a sample goes to a terminal here, and a terminal obeys escape sequences: one could move the
+// cursor and repaint the verdict. Control characters are shown as \xNN instead of being sent.
+const CONTROL = /[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/g;
+const printable = (text) => String(text).replace(CONTROL, (char) => `\\x${char.charCodeAt(0).toString(16).padStart(2, '0')}`);
+// Code and decoded text are output another program may read, so a pipe or file gets them byte for byte;
+// only a terminal gets the escaped form.
+const onScreen = (text) => (stdout.isTTY ? printable(text) : text);
+
 function humanReport(report) {
   const lines = [
     `Risk: ${report.risk} (score ${report.score}/100)`,
@@ -47,7 +55,7 @@ function humanReport(report) {
   const indicators = [...new Set([...report.indicators.urls, ...report.indicators.domains, ...report.indicators.ipAddresses])];
   if (indicators.length) lines.push(`Indicators: ${indicators.length}`, ...indicators.map((item) => `  ${item}`));
   if (report.deobfuscated.layers.length) lines.push(`Decoded layers: ${report.deobfuscated.layers.length} (see jsdecoder deobfuscate)`);
-  return `${lines.join('\n')}\n`;
+  return `${lines.map(printable).join('\n')}\n`;
 }
 
 const EMULATION_MS = 2000;
@@ -62,14 +70,22 @@ async function analyzeInSandbox(source, options, timeoutMs = EMULATION_MS) {
       workerData: { source, options: { ...options, timeoutMs } },
       resourceLimits: { maxOldGenerationSizeMb: 512 },
     });
+    // The worker hands over its static report before it starts the sandbox, so a run that has to be
+    // ended does not repeat that work here, where nothing could end it.
+    let staticReport;
     const fallback = (stopped, detail) => {
-      const report = analyze(source, options);
-      report.emulation = { ran: false, stopped, truncated: false, events: [], diagnostics: [detail] };
-      report.verdict.reasons.push('Emulation did not finish, so only static findings are shown.');
-      resolve(report);
+      try {
+        const report = staticReport ?? analyze(source, options);
+        report.emulation = { ran: false, stopped, truncated: false, events: [], diagnostics: [detail] };
+        report.verdict.reasons.push('Emulation did not finish, so only static findings are shown.');
+        resolve(report);
+      } catch (error) {
+        reject(error);
+      }
     };
     const timer = setTimeout(() => { worker.terminate(); fallback('killed', 'the sandbox stopped responding and was terminated'); }, timeoutMs + KILL_MARGIN_MS);
-    worker.once('message', (message) => {
+    worker.on('message', (message) => {
+      if (message.static) { staticReport = message.static; return; }
       clearTimeout(timer);
       worker.terminate();
       if (message.report) resolve(message.report);
@@ -152,24 +168,24 @@ async function main(args) {
       const report = sandbox ? await analyzeInSandbox(source, { maxSourceBytes }, sandboxMs) : analyze(source, { maxSourceBytes });
       if (safe) defangReport(report);
       stdout.write(json || pretty ? `${JSON.stringify(report, null, pretty ? 2 : 0)}\n` : humanReport(report));
-      for (const diagnostic of report.metadata.diagnostics) stderr.write(`${diagnostic}\n`);
+      for (const diagnostic of report.metadata.diagnostics) stderr.write(`${printable(diagnostic)}\n`);
     } else if (command === 'deobfuscate') {
       const { deobfuscated, metadata } = sandbox ? await analyzeInSandbox(source, { maxSourceBytes }, sandboxMs) : analyze(source, { maxSourceBytes });
       if (json) stdout.write(`${JSON.stringify(deobfuscated)}\n`);
       else {
-        stdout.write(`${deobfuscated.code.trimEnd()}\n`);
+        stdout.write(`${onScreen(deobfuscated.code.trimEnd())}\n`);
         for (const layer of deobfuscated.layers) {
-          stdout.write(`\n// layer ${layer.depth}, via ${layer.via}, line ${layer.line}\n${layer.code.trimEnd()}\n`);
+          stdout.write(onScreen(`\n// layer ${layer.depth}, via ${layer.via}, line ${layer.line}\n${layer.code.trimEnd()}\n`));
         }
       }
-      for (const diagnostic of metadata.diagnostics) stderr.write(`${diagnostic}\n`);
+      for (const diagnostic of metadata.diagnostics) stderr.write(`${printable(diagnostic)}\n`);
     } else if (command === 'beautify') {
       stdout.write(await beautify(source));
     } else {
       const result = decodeStaticStrings(source);
       if (json) stdout.write(`${JSON.stringify(result)}\n`);
-      else for (const item of result.decodedStrings) stdout.write(`${item.decoded}\n`);
-      for (const diagnostic of result.diagnostics) stderr.write(`${diagnostic}\n`);
+      else for (const item of result.decodedStrings) stdout.write(`${onScreen(item.decoded)}\n`);
+      for (const diagnostic of result.diagnostics) stderr.write(`${printable(diagnostic)}\n`);
     }
   } catch (error) {
     stderr.write(`${error instanceof Error ? error.message : 'Unable to process source'}\n`);
