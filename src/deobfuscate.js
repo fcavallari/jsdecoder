@@ -57,8 +57,15 @@ export function rewrite(ast, source, evaluator) {
     }
     if (node.type === 'MemberExpression' && node.computed && node.object.type !== 'Super') {
       const property = evaluator.string(node.property);
-      if (property !== undefined && IDENTIFIER.test(property)) {
-        edits.push({ start: node.object.end, end: node.end, text: `${node.optional ? '?.' : '.'}${property}` });
+      const numeric = node.object.type === 'Literal' && typeof node.object.value === 'number';
+      // Only the brackets are replaced, so parentheses and comments around the receiver stay where they are.
+      const bracket = source.lastIndexOf('[', node.property.start);
+      const between = bracket >= node.object.end ? source.slice(node.object.end, bracket) : undefined;
+      if (property !== undefined && IDENTIFIER.test(property) && !numeric && between !== undefined) {
+        const optional = between.lastIndexOf('?.');
+        edits.push(optional >= 0
+          ? { start: node.object.end + optional, end: node.end, text: `?.${property}` }
+          : { start: bracket, end: node.end, text: `.${property}` });
         visit(node.object, node, 'object');
         return;
       }

@@ -40,7 +40,9 @@ export function extractScripts(text) {
 
   const chunks = [];
   const externalScripts = [];
-  let masked = text;
+  // Script bodies are blanked out before attributes are scanned, so markup inside a script is not read as tags.
+  const maskedParts = [];
+  let maskedUpTo = 0;
   const scripts = /<script\b([^>]*)>([\s\S]*?)(?:<\/script\s*>|$)/gi;
   for (let match = scripts.exec(text); match; match = scripts.exec(text)) {
     const attributes = ` ${match[1]}`;
@@ -51,9 +53,12 @@ export function extractScripts(text) {
     if (body.trim() && SCRIPT_TYPES.test(attribute(attributes, 'type') ?? '')) {
       chunks.push({ code: body, base, end: base + body.length, exact: true, label: '<script>' });
     }
-    masked = masked.slice(0, base) + ' '.repeat(body.length) + masked.slice(base + body.length);
+    maskedParts.push(text.slice(maskedUpTo, base), ' '.repeat(body.length));
+    maskedUpTo = base + body.length;
     if (match[0].length === 0) scripts.lastIndex++;
   }
+  maskedParts.push(text.slice(maskedUpTo));
+  const masked = maskedParts.join('');
 
   const tags = /<[a-z][^<>]*>/gi;
   for (let tag = tags.exec(masked); tag; tag = tags.exec(masked)) {

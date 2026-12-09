@@ -95,10 +95,13 @@ export function analyze(source, options = {}) {
           : parseProgram(chunk.code, isLayer);
     } catch (error) {
       if (!(error instanceof SyntaxError) && !(error instanceof RangeError)) throw error;
+      // Acorn reports its own stack exhaustion as a syntax error; the code may well be valid.
+      const tooDeep = error instanceof RangeError || /stack space/i.test(error.message);
+      if (tooDeep) totals.aborted = true;
       if (isLayer) continue;
       parsed = false;
       const where = input.kind === 'javascript' ? '' : ` in ${chunk.label} at line ${position(chunk.base).line}`;
-      report.metadata.diagnostics.push(error instanceof RangeError
+      report.metadata.diagnostics.push(tooDeep
         ? `parse error: the source is nested too deeply to analyze${where}`
         : `parse error at line ${error.loc?.line ?? '?'} column ${error.loc?.column ?? '?'}${where}`);
       if (!isLayer) rewritten.push({ chunk, code: chunk.code });
@@ -139,7 +142,8 @@ export function analyze(source, options = {}) {
       }
     } catch (error) {
       if (!(error instanceof RangeError)) throw error;
-      totals.exhausted = true;
+      // The rules for this script did not finish, so whatever it contains is unreported.
+      totals.aborted = true;
       report.metadata.diagnostics.push('analysis stopped early: the source is nested too deeply');
       if (!isLayer && !rewritten.some((item) => item.chunk === chunk)) rewritten.push({ chunk, code: chunk.code });
     }
@@ -162,7 +166,9 @@ export function analyze(source, options = {}) {
     opaque = true;
     reasons.push('Names are machine-generated and calls go through computed properties that could not be read.');
   }
-  if (encoder && !layers.length && totals.changes === 0) { opaque = true; reasons.push(`The source is encoded with ${encoder} and its payload could not be recovered.`); }
+  // JJEncode and AAEncode are never decoded here; JSFuck counts as unread only when no payload came out.
+  if (encoder && (encoder !== 'JSFuck' || !layers.length)) { opaque = true; reasons.push(`The source is encoded with ${encoder} and its payload could not be recovered.`); }
+  if (totals.aborted) { opaque = true; reasons.push('Part of the code is nested too deeply to walk, so the rules did not run on it.'); }
   if (totals.exhausted) reasons.push('The analysis budget ran out before every expression was evaluated.');
   report.verdict = { confidence: opaque || !parsed ? 'low' : totals.exhausted ? 'medium' : 'high', reasons };
   if (opaque) {

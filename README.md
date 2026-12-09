@@ -75,7 +75,7 @@ These are static signals for review, not proof that code is malicious or safe.
 
 **Misses.**
 - Anything that depends on a value known only at run time: a key fetched from a server, the page URL, the date, user input.
-- Custom decoding routines. The evaluator knows the standard library and the encoders listed above; it does not interpret arbitrary functions, loops or control-flow flattening. JJEncode and AAEncode are recognised but not decoded. When this happens the report says so (`opaque-code`, low confidence).
+- Custom decoding routines. The evaluator knows the standard library and the encoders listed above; it does not interpret arbitrary functions, loops or control-flow flattening. obfuscator.io's heavier presets (string-array wrapper functions, control-flow flattening) are not resolved. JJEncode and AAEncode are recognised by their signatures but not decoded. When this happens the report says so (`opaque-code`, low confidence).
 - Virtual-machine obfuscation, WebAssembly, and code loaded from another URL. External scripts are listed, never fetched.
 - Data that flows through object properties, closures, or across separate scripts. Flow tracking is by variable name within one script.
 
