@@ -8,6 +8,9 @@
   "exports": {
     ".": "./src/index.js"
   },
+  "bin": {
+    "jsdecoder": "./bin/jsdecoder.js"
+  },
   "scripts": {
     "test": "node --test"
   },
