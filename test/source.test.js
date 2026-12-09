@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { beautify, validateSource } from "../src/source.js";
+import { beautify as publicBeautify } from "../src/index.js";
 import { extractIndicators } from "../src/indicators.js";
 
 test("validateSource enforces the default UTF-8 byte limit", () => {
@@ -32,4 +33,11 @@ test("extractIndicators finds URLs, WebSocket URLs, domains, and IPs", () => {
 test("beautify returns original malformed source instead of throwing", async () => {
   const malformed = "function { unclosed";
   assert.equal(await beautify(malformed), malformed);
+});
+
+test("public beautify rejects source above the default 2 MiB limit", async () => {
+  await assert.rejects(
+    publicBeautify("x".repeat(2 * 1024 * 1024 + 1)),
+    /2 MiB/,
+  );
 });

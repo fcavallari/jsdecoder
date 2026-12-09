@@ -33,10 +33,6 @@ function humanReport(report) {
   for (const finding of report.findings) {
     lines.push(`- [${finding.ruleId}] ${finding.message}`);
   }
-  if (report.diagnostics.length) {
-    lines.push('Diagnostics:');
-    for (const diagnostic of report.diagnostics) lines.push(`- ${diagnostic}`);
-  }
   return `${lines.join('\n')}\n`;
 }
 
@@ -54,9 +50,18 @@ async function main(args) {
   let json = false;
   let inputPath;
   for (const arg of args) {
-    if (arg === '--json' && !json) json = true;
-    else if (inputPath === undefined) inputPath = arg;
-    else {
+    if (arg === '--json') {
+      if (json) {
+        usageError();
+        return;
+      }
+      json = true;
+    } else if (arg.startsWith('-') && arg !== '-') {
+      usageError();
+      return;
+    } else if (inputPath === undefined) {
+      inputPath = arg;
+    } else {
       usageError();
       return;
     }
@@ -71,6 +76,9 @@ async function main(args) {
     if (command === 'analyze') {
       const report = analyze(source);
       stdout.write(json ? `${JSON.stringify(report, null, 2)}\n` : humanReport(report));
+      if (!json) {
+        for (const diagnostic of report.diagnostics) stderr.write(`${diagnostic}\n`);
+      }
     } else if (command === 'beautify') {
       stdout.write(await beautify(source));
     } else {

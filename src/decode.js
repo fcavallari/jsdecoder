@@ -1,3 +1,5 @@
+import { validateSource } from './source.js';
+
 const MAX_LITERAL_BYTES = 256 * 1024;
 const MAX_TOTAL_BYTES = 1024 * 1024;
 const QUOTED_TEXT_RE = /(['"])([^'"\\\r\n]{8,})\1/g;
@@ -10,9 +12,7 @@ function isPrintable(text) {
 }
 
 export function decodeStaticStrings(source) {
-  if (typeof source !== "string") {
-    throw new TypeError("source must be a string");
-  }
+  validateSource(source);
   const decodedStrings = [];
   const diagnostics = [];
   let totalBytes = 0;

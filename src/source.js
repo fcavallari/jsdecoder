@@ -22,9 +22,7 @@ export function validateSource(source, options = {}) {
 }
 
 export async function beautify(source) {
-  if (typeof source !== "string") {
-    throw new TypeError("source must be a string");
-  }
+  validateSource(source);
   try {
     return await prettier.format(source, { parser: "babel" });
   } catch {

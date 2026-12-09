@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { decodeStaticStrings } from "../src/decode.js";
+import { decodeStaticStrings as publicDecodeStaticStrings } from "../src/index.js";
 
 test("decodes printable Base64 literals as static text", () => {
   const result = decodeStaticStrings(
@@ -73,4 +74,11 @@ test("rejects oversized Base64 before decoding it", () => {
   } finally {
     Buffer.from = originalFrom;
   }
+});
+
+test("public decode rejects source above the default 2 MiB limit", () => {
+  assert.throws(
+    () => publicDecodeStaticStrings("x".repeat(2 * 1024 * 1024 + 1)),
+    /2 MiB/,
+  );
 });

@@ -32,7 +32,8 @@ test('analyzes a UTF-8 source file and renders the report', async () => {
     const result = invoke(['analyze', sourcePath]);
     assert.equal(result.status, 0, result.stderr);
     assert.match(result.stdout, /network-request/);
-    assert.equal(result.stderr, '');
+    assert.match(result.stderr, /invalid Base64/);
+    assert.ok(!result.stdout.includes('invalid Base64'));
   });
 });
 
@@ -42,6 +43,28 @@ test('reads source from stdin and emits parseable JSON with --json', () => {
   const report = JSON.parse(result.stdout);
   assert.equal(report.sourceBytes, Buffer.byteLength("fetch('https://example.test/data');"));
   assert.ok(report.findings.some((finding) => finding.ruleId === 'network-request'));
+});
+
+test('writes analysis diagnostics to stderr while keeping JSON reports intact', () => {
+  const source = 'const broken = ;';
+  const human = invoke(['analyze', '-'], source);
+  assert.equal(human.status, 0, human.stderr);
+  assert.match(human.stdout, /Risk:/);
+  assert.ok(!human.stdout.includes('parse error'));
+  assert.match(human.stderr, /parse error/);
+
+  const json = invoke(['analyze', '-', '--json'], source);
+  assert.equal(json.status, 0, json.stderr);
+  assert.ok(JSON.parse(json.stdout).diagnostics.some((item) => item.includes('parse')));
+  assert.equal(json.stderr, '');
+});
+
+test('rejects unknown command-line flags with usage on stderr', () => {
+  const result = invoke(['analyze', '--mystery'], 'const x = 1;');
+  assert.equal(result.status, 1);
+  assert.equal(result.stdout, '');
+  assert.match(result.stderr, /Usage: jsdecoder/);
+  assert.ok(!result.stderr.includes('ENOENT'));
 });
 
 test('returns exit code 2 and a concise diagnostic when source exceeds the limit', async () => {
