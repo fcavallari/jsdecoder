@@ -17,7 +17,7 @@
 
 ## Commit
 
-Implementation commit SHA will be recorded in the report follow-up commit.
+Implementation commit: `58077fb` (`Add static analysis CLI`).
 
 ## Concerns
 
