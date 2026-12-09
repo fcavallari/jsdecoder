@@ -1,4 +1,5 @@
 node_modules/
 dist/
+.taste-skill/
 .superpowers/
 docs/superpowers/

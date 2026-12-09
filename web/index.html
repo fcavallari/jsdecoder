@@ -1,12 +1,218 @@
 <!doctype html>
 <html lang="en">
-  <head><meta charset="UTF-8" /><meta name="viewport" content="width=device-width, initial-scale=1.0" /><title>JSDecoder — Static JavaScript analysis</title><meta name="description" content="Analyze suspicious JavaScript locally in your browser." /><script type="module" src="/main.js"></script></head>
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>JSDecoder — Static JavaScript analysis</title>
+    <meta name="description" content="Analyze suspicious JavaScript locally in your browser. Nothing is uploaded and nothing is executed." />
+    <meta name="theme-color" content="#0f1f10" />
+    <script type="module" src="/main.js"></script>
+  </head>
   <body>
-    <header><a class="brand" href="#top">JSDecoder</a><nav><a href="#analyze">Analyze</a><a href="#how">How it works</a><a href="https://github.com/fcavallari/jsdecoder">GitHub</a></nav></header>
     <main id="top">
-      <section class="hero"><p class="eyebrow">STATIC ANALYSIS · LOCAL ONLY</p><h1>Read hostile JavaScript<br />without running it.</h1><p>Paste a script, inspect the evidence, and decide what needs a closer look. Your code stays in this browser.</p><a class="button" href="#analyze">Analyze a script</a></section>
-      <section id="analyze" class="workspace"><div class="workspace-head"><div><p class="eyebrow">WORKBENCH</p><h2>Suspicious source</h2></div><span id="status">Ready</span></div><textarea id="source" spellcheck="false" aria-label="JavaScript source" placeholder="Paste JavaScript here…"></textarea><div class="actions"><button id="analyze-button">Analyze safely</button><button id="clear-button" class="secondary">Clear</button><small>Maximum input: 2 MiB. No uploads. No execution.</small></div><section id="result" hidden><div class="risk"><span>Risk</span><strong id="risk">—</strong><span id="score"></span></div><div class="grid"><article><h3>Findings</h3><ul id="findings"></ul></article><article><h3>Indicators</h3><pre id="indicators"></pre></article><article><h3>Decoded strings</h3><pre id="decoded"></pre></article></div></section></section>
-      <section id="how" class="how"><p class="eyebrow">METHOD</p><h2>Evidence, not a verdict.</h2><div class="columns"><p>JSDecoder parses text and flags execution sinks, suspicious browser APIs, obfuscation, and direct WebSocket-to-code-execution paths.</p><p>It never evaluates pasted code. Treat findings as leads for a controlled investigation—not proof that a file is malicious or safe.</p></div></section>
-    </main><footer>JSDecoder · Open source static JavaScript analysis</footer>
+      <section class="board first" aria-label="JSDecoder">
+        <header class="tile name rise">
+          <nav aria-label="Sections">
+            <a href="#signals">Signals</a>
+            <a href="#how">Method</a>
+            <a href="#terminal">Terminal</a>
+            <a href="https://github.com/fcavallari/jsdecoder">GitHub</a>
+          </nav>
+          <h1>jsdecoder</h1>
+        </header>
+
+        <div class="tile statement rise">
+          <p>Reads hostile JavaScript without running it.</p>
+          <div class="note">
+            <p>Paste a script and the board fills with evidence: sinks, sockets, encoded strings and where they sit. Your code stays in this browser. No uploads, no execution.</p>
+            <a class="primary dark" href="#analyze">Analyze a script</a>
+          </div>
+        </div>
+
+        <section id="analyze" class="tile source shutter" data-ui aria-labelledby="source-title">
+          <div class="shutter-inner">
+            <div class="source-head">
+              <h2 id="source-title">Suspicious source</h2>
+              <span id="status" role="status">Ready</span>
+            </div>
+            <div class="editor">
+              <textarea id="source" spellcheck="false" autocapitalize="off" autocomplete="off" aria-label="JavaScript source" placeholder="Paste JavaScript here"></textarea>
+              <span class="scan" aria-hidden="true"></span>
+            </div>
+            <div class="actions">
+              <button id="analyze-button" class="primary" type="button">Analyze</button>
+              <button id="sample-button" class="quiet" type="button">Load the sample</button>
+              <button id="clear-button" class="quiet" type="button">Clear</button>
+              <small>Up to 2 MiB. Read as text, never evaluated.</small>
+            </div>
+          </div>
+        </section>
+      </section>
+
+      <section id="result" class="board results" aria-label="Report">
+        <article class="tile risk rise" data-ui data-level="none">
+          <h3>Risk</h3>
+          <strong id="risk">No report yet</strong>
+          <p><span id="score" class="num"></span><span id="score-note"></span></p>
+        </article>
+
+        <article class="tile findings rise" data-ui>
+          <div class="tile-head"><h3>Findings</h3><span id="findings-count" class="num"></span></div>
+          <ul id="findings"></ul>
+        </article>
+
+        <article class="tile indicators rise" data-ui>
+          <div class="tile-head"><h3>Indicators</h3><span id="indicators-count" class="num"></span></div>
+          <div id="indicators"></div>
+        </article>
+
+        <article class="tile decoded rise" data-ui>
+          <div class="tile-head"><h3>Decoded strings</h3><span id="decoded-count" class="num"></span></div>
+          <div id="decoded"></div>
+        </article>
+      </section>
+
+      <section id="signals" class="mosaic" aria-labelledby="signals-title">
+        <div class="tile m-head rise"><h2 id="signals-title">Seven signals, one score</h2><p>Each finding adds its points once. The total stops at 100.</p></div>
+
+        <article class="tile m-chain rise" data-ui>
+          <code class="big" aria-hidden="true">socket.onmessage =<br />&nbsp;&nbsp;(e) =&gt; eval(e.data)</code>
+          <span class="sev" data-level="critical">critical</span>
+          <div class="cap"><b>Remote code execution chain <span class="num">+70</span></b><span>A WebSocket message callback that calls an execution sink directly. The only critical signal.</span></div>
+        </article>
+
+        <article class="tile m-dyn rise" data-ui>
+          <span class="figure num" aria-hidden="true">+25</span>
+          <div class="cap"><b>Dynamic code execution</b><span>eval, Function, and string timers.</span></div>
+        </article>
+
+        <article class="tile m-inject rise" data-ui>
+          <span class="sev fit" data-level="high" aria-hidden="true">high</span>
+          <div class="cap"><b>Dynamic script source <span class="num">+15</span></b><span>A script element fed a computed URL.</span></div>
+        </article>
+
+        <article class="tile m-socket rise" data-ui>
+          <code class="big" aria-hidden="true">new <br />WebSocket(<br />&nbsp;'wss://</code>
+          <div class="cap"><b>WebSocket connection <span class="num">+15</span></b><span>Every new WebSocket, with its endpoint listed under indicators.</span></div>
+        </article>
+
+        <article class="tile m-data rise" data-ui>
+          <code class="big" aria-hidden="true">document.cookie</code>
+          <div class="cap"><b>Browser data access <span class="num">+15</span></b><span>Cookies, localStorage and sessionStorage.</span></div>
+        </article>
+
+        <article class="tile m-net rise" data-ui>
+          <span class="figure num" aria-hidden="true">+10</span>
+          <div class="cap"><b>Network request</b><span>fetch, XMLHttpRequest and sendBeacon.</span></div>
+        </article>
+
+        <article class="tile m-obf rise" data-ui>
+          <code class="big" aria-hidden="true">atob('aHR0cHM6Ly9jb2xs</code>
+          <div class="cap"><b>Obfuscated content <span class="num">+10</span></b><span>Base64, escape-heavy literals and character-code strings. Printable Base64 is decoded for you.</span></div>
+        </article>
+      </section>
+
+      <section id="how" class="grow" aria-labelledby="how-title">
+        <h2 id="how-title" class="rise">Parse, match, score</h2>
+
+        <div class="stage s1 rise">
+          <div class="tile" data-ui>
+            <pre><code>eval(payload);</code></pre>
+          </div>
+          <h3>Read as text</h3>
+          <p>The source is a string of at most 2 MiB. It is never imported, evaluated or run.</p>
+        </div>
+
+        <div class="stage s2 rise">
+          <div class="tile" data-ui>
+            <pre><code>CallExpression
+  callee  Identifier "eval"
+  arguments
+    Identifier "payload"
+  loc  line 5, column 2</code></pre>
+          </div>
+          <h3>Parsed into a tree</h3>
+          <p>Acorn turns the text into a syntax tree, as a module first and as a script if that fails.</p>
+        </div>
+
+        <div class="stage s3 rise">
+          <div class="tile" data-ui>
+            <ul class="mini">
+              <li><span>Remote code execution chain</span><span class="num">+70</span><span class="sev" data-level="critical">critical</span></li>
+              <li><span>Dynamic code execution</span><span class="num">+25</span><span class="sev" data-level="high">high</span></li>
+              <li><span>WebSocket connection</span><span class="num">+15</span><span class="sev" data-level="medium">medium</span></li>
+            </ul>
+            <p class="total"><span>Score</span><b class="num">100/100</b></p>
+          </div>
+          <h3>Matched and scored</h3>
+          <p>Rules walk the tree for sinks, sockets, storage access and encoded strings. Their points add up to a score and a risk label.</p>
+        </div>
+      </section>
+
+      <section id="terminal" class="board close" aria-labelledby="terminal-title">
+        <div class="tile cli rise">
+          <h2 id="terminal-title">terminal</h2>
+          <details open name="cli">
+            <summary>Analyze</summary>
+            <dl>
+              <div><dt><code>jsdecoder analyze suspicious.js</code></dt><dd>A short readable summary</dd></div>
+              <div><dt><code>jsdecoder analyze suspicious.js --json</code></dt><dd>Compact JSON</dd></div>
+              <div><dt><code>jsdecoder analyze suspicious.js --pretty</code></dt><dd>Indented JSON</dd></div>
+              <div><dt><code>jsdecoder analyze suspicious.js --max-bytes 1048576</code></dt><dd>A lower input cap</dd></div>
+              <div><dt><code>cat suspicious.js | jsdecoder analyze - --json</code></dt><dd>From stdin</dd></div>
+            </dl>
+          </details>
+          <details name="cli">
+            <summary>Beautify</summary>
+            <dl>
+              <div><dt><code>jsdecoder beautify input.js</code></dt><dd>Formatted source, or the original if it cannot be formatted</dd></div>
+            </dl>
+          </details>
+          <details name="cli">
+            <summary>Decode</summary>
+            <dl>
+              <div><dt><code>jsdecoder decode input.js</code></dt><dd>Each printable decoded string</dd></div>
+              <div><dt><code>jsdecoder decode input.js --json</code></dt><dd>Decoded strings and diagnostics</dd></div>
+            </dl>
+          </details>
+          <details name="cli">
+            <summary>Exit codes</summary>
+            <p>Commands exit with 0 on success, 1 on a usage or read error, and 2 when the source is over its limit.</p>
+          </details>
+          <details name="cli">
+            <summary>As a library</summary>
+            <pre><code>import { analyze, beautify, decodeStaticStrings } from 'jsdecoder';
+
+const report = analyze(source);
+console.log(report.risk, report.findings);</code></pre>
+          </details>
+        </div>
+
+        <div class="tile verdict rise">
+          <h2>Evidence, not a verdict</h2>
+          <p>Findings are leads for a controlled investigation. They are not proof that a file is malicious, and a clean report is not proof that it is safe.</p>
+          <p>The critical chain is matched lexically: an execution sink inside a WebSocket message callback. It does not follow aliases, so read the source as well as the report.</p>
+          <dl class="limits">
+            <div><dt>Source</dt><dd class="num">2 MiB</dd></div>
+            <div><dt>Each decoded literal</dt><dd class="num">256 KiB</dd></div>
+            <div><dt>All decoded output</dt><dd class="num">1 MiB</dd></div>
+          </dl>
+        </div>
+      </section>
+    </main>
+
+    <footer>
+      <div class="mark" aria-hidden="true"><span>j</span><span>s</span><span>d</span><span>e</span><span>c</span><span>o</span><span>d</span><span>e</span><span>r</span></div>
+      <div class="foot-row">
+        <p>JSDecoder. Open source static JavaScript analysis.</p>
+        <nav aria-label="Footer">
+          <a href="#analyze">Analyze</a>
+          <a href="#signals">Signals</a>
+          <a href="#how">Method</a>
+          <a href="#terminal">Terminal</a>
+        </nav>
+        <a class="primary small" href="https://github.com/fcavallari/jsdecoder">View on GitHub</a>
+      </div>
+    </footer>
   </body>
 </html>

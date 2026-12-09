@@ -21,6 +21,8 @@
     "prettier": "3.6.2"
   },
   "devDependencies": {
+    "@fontsource/figtree": "^5.3.1",
+    "@fontsource/league-spartan": "^5.3.1",
     "vite": "^6.1.0"
   }
 }
