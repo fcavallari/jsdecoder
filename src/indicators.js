@@ -2,7 +2,29 @@ const URL_RE = /\b(?:https?|wss?):\/\/[^\s"'`<>\\]+/gi;
 // //host/path, as written in src= attributes and string literals.
 const RELATIVE_URL_RE = /(?<=["'`=(])\/\/((?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63})(?=[/:"'`?#\s>)]|$)/gi;
 const DOMAIN_RE = /(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}/gi;
-const STRING_RE = /(["'`])((?:\\.|(?!\1)[^\\\n])*?)\1/g;
+const NAME_RUN_RE = /[a-z0-9.-]+/gi;
+const MAX_NAME_RUN = 253; // the longest a host name can be
+
+/**
+ * The quoted strings in a text, each with the offset of its first character. A string ends at the same
+ * quote on the same line. Once a quote is known to have no partner before the line ends, the same kind
+ * of quote is not tried again on that line, so text full of unpaired quotes is read once.
+ */
+function stringLiterals(source) {
+  const literals = [];
+  const dead = { '"': -1, "'": -1, '`': -1 };
+  for (let index = 0; index < source.length; index++) {
+    const quote = source[index];
+    if (quote !== '"' && quote !== "'" && quote !== '`') continue;
+    if (index < dead[quote]) continue;
+    let cursor = index + 1;
+    while (cursor < source.length && source[cursor] !== quote && source[cursor] !== '\n') cursor += source[cursor] === '\\' ? 2 : 1;
+    if (source[cursor] !== quote) { dead[quote] = cursor; continue; }
+    literals.push({ start: index + 1, text: source.slice(index + 1, cursor) });
+    index = cursor;
+  }
+  return literals;
+}
 const IPV4_RE =
   /\b(?:25[0-5]|2[0-4]\d|1?\d?\d)(?:\.(?:25[0-5]|2[0-4]\d|1?\d?\d)){3}\b/g;
 
@@ -43,18 +65,32 @@ export function extractIndicators(source) {
     covered.push([match.index, match.index + match[0].length]);
     found.push({ index: match.index, host: match[1].toLowerCase() });
   }
-  for (const literal of source.matchAll(STRING_RE)) {
-    const offset = literal.index + 1;
-    for (const match of literal[2].matchAll(DOMAIN_RE)) {
-      const index = offset + match.index;
-      if (covered.some(([start, end]) => index >= start && index < end)) continue;
-      const before = literal[2][match.index - 1];
-      const after = literal[2][match.index + match[0].length];
-      if ((before !== undefined && !/[\s/@,;=(<>|]/.test(before)) || (after !== undefined && !/[\s/:?#,;)<>|]/.test(after))) continue;
-      const host = match[0].toLowerCase();
-      const labels = host.split('.');
-      if (!TLDS.has(labels.at(-1)) || NOT_HOSTS.has(labels[0])) continue;
-      found.push({ index, host });
+  covered.sort((a, b) => a[0] - b[0]);
+  const isCovered = (index) => {
+    let low = 0;
+    let high = covered.length - 1;
+    while (low <= high) {
+      const mid = (low + high) >> 1;
+      if (covered[mid][0] > index) high = mid - 1; else low = mid + 1;
+    }
+    return high >= 0 && index < covered[high][1];
+  };
+  for (const { start, text } of stringLiterals(source)) {
+    // A name is searched for inside each run of name characters, so a long dotted run is read once.
+    for (const run of text.matchAll(NAME_RUN_RE)) {
+      if (run[0].length > MAX_NAME_RUN) continue;
+      for (const match of run[0].matchAll(DOMAIN_RE)) {
+        const at = run.index + match.index;
+        const index = start + at;
+        if (isCovered(index)) continue;
+        const before = text[at - 1];
+        const after = text[at + match[0].length];
+        if ((before !== undefined && !/[\s/@,;=(<>|]/.test(before)) || (after !== undefined && !/[\s/:?#,;)<>|]/.test(after))) continue;
+        const host = match[0].toLowerCase();
+        const labels = host.split('.');
+        if (!TLDS.has(labels.at(-1)) || NOT_HOSTS.has(labels[0])) continue;
+        found.push({ index, host });
+      }
     }
   }
   const domains = unique(found.sort((a, b) => a.index - b.index).map((item) => item.host));

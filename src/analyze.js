@@ -6,7 +6,7 @@ import { decodeStaticStrings } from './decode.js';
 import { collectFindings, RULES } from './rules.js';
 import { createEvaluator } from './fold.js';
 import { rewrite } from './deobfuscate.js';
-import { extractScripts, looksLikeHtml } from './html.js';
+import { extractScripts, looksLikeHtml, startsLikeHtml } from './html.js';
 
 const MAX_LAYER_DEPTH = 5;
 const MAX_LAYERS = 40;
@@ -60,10 +60,12 @@ export function analyze(source, options = {}) {
     } catch (error) {
       if (!(error instanceof SyntaxError) && !(error instanceof RangeError)) throw error;
       wholeError = error;
-      if (looksLikeHtml(source)) {
-        const extracted = extractScripts(source);
-        if (extracted.chunks.length || extracted.externalScripts.length) input = extracted;
-      }
+    }
+    // JavaScript treats a leading <!-- as a comment, so a page that opens with one parses as an empty
+    // script. Text that opens like a document is read as one whenever it carries any script at all.
+    if (wholeError ? looksLikeHtml(source) : startsLikeHtml(source)) {
+      const extracted = extractScripts(source);
+      if (extracted.chunks.length || extracted.externalScripts.length) input = extracted;
     }
   }
 
@@ -87,8 +89,8 @@ export function analyze(source, options = {}) {
   const queue = input.chunks.map((chunk) => ({ ...chunk, depth: 0 }));
   // Text handed over by the emulator: code and actions it observed. It is only ever parsed, like any layer.
   for (const item of options.observed ?? []) {
-    if (typeof item?.code !== 'string' || !item.code.trim() || seenLayers.has(item.code) || layers.length >= MAX_LAYERS) continue;
-    if (layerBytes + item.code.length > MAX_LAYER_BYTES) break;
+    if (typeof item?.code !== 'string' || !item.code.trim() || seenLayers.has(item.code)) continue;
+    if (layers.length >= MAX_LAYERS || layerBytes + item.code.length > MAX_LAYER_BYTES) { totals.skippedLayers = true; continue; }
     seenLayers.add(item.code);
     layerBytes += item.code.length;
     layers.push({ depth: 1, via: String(item.via), line: 1, code: item.code });
@@ -101,7 +103,7 @@ export function analyze(source, options = {}) {
     try {
       ast = !isLayer && input.kind === 'javascript' && wholeAst ? wholeAst
         : !isLayer && input.kind === 'javascript' && wholeError ? (() => { throw wholeError; })()
-          : parseProgram(chunk.code, isLayer);
+          : parseProgram(chunk.code, isLayer || Boolean(chunk.body));
     } catch (error) {
       if (!(error instanceof SyntaxError) && !(error instanceof RangeError)) throw error;
       // Acorn reports its own stack exhaustion as a syntax error; the code may well be valid.
@@ -141,8 +143,9 @@ export function analyze(source, options = {}) {
       for (const layer of result.layers) {
         // `Function("return escape")()` is how encoders fetch a global, not a payload worth showing.
         if (/^\s*return\s*[\w$./]+\s*;?\s*$/.test(layer.code)) continue;
-        if (chunk.depth >= MAX_LAYER_DEPTH || layers.length >= MAX_LAYERS || seenLayers.has(layer.code)) continue;
-        if (layerBytes + layer.code.length > MAX_LAYER_BYTES) { totals.exhausted = true; continue; }
+        if (seenLayers.has(layer.code)) continue;
+        // A layer left unread is unread code: decoys must not be able to push the real one past a limit quietly.
+        if (chunk.depth >= MAX_LAYER_DEPTH || layers.length >= MAX_LAYERS || layerBytes + layer.code.length > MAX_LAYER_BYTES) { totals.skippedLayers = true; continue; }
         seenLayers.add(layer.code);
         layerBytes += layer.code.length;
         const anchor = locate(layer.node);
@@ -179,7 +182,8 @@ export function analyze(source, options = {}) {
   if (encoder && (encoder !== 'JSFuck' || !layers.length)) { opaque = true; reasons.push(`The source is encoded with ${encoder} and its payload could not be recovered.`); }
   if (totals.aborted) { opaque = true; reasons.push('Part of the code is nested too deeply to walk, so the rules did not run on it.'); }
   if (totals.exhausted) reasons.push('The analysis budget ran out before every expression was evaluated.');
-  report.verdict = { confidence: opaque || !parsed ? 'low' : totals.exhausted ? 'medium' : 'high', reasons };
+  if (totals.skippedLayers) reasons.push('More decoded layers exist than were analysed; the ones past the limit are unread.');
+  report.verdict = { confidence: opaque || !parsed ? 'low' : totals.exhausted || totals.skippedLayers ? 'medium' : 'high', reasons };
   if (opaque) {
     const { severity, title, description } = RULES['opaque-code'];
     merged.set('opaque-code', { id: 'opaque-code', severity, title, description, location: { line: 1, column: 0 }, evidence: { snippet: source.trim().slice(0, 160), occurrences: [] } });

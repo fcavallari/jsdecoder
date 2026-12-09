@@ -1,7 +1,7 @@
 import { ancestor } from 'acorn-walk';
 import { collectFlows } from './flow.js';
 
-// Every rule the analyzer can report. `points` feed the score; the page and the README are generated from this.
+// Every rule the analyzer can report. `points` feed the score; the page's rule list is generated from this.
 export const RULES = {
   'remote-code-execution-chain': { severity: 'critical', points: 70, category: 'Execution', title: 'Remote code execution chain', description: 'A WebSocket message callback directly invokes a code execution sink.', example: 'socket.onmessage = (e) => eval(e.data)' },
   'dynamic-code-execution': { severity: 'high', points: 25, category: 'Execution', title: 'Dynamic code execution', description: 'Review code passed to a JavaScript execution sink.', example: 'eval(x) · new Function(x) · (0, eval)(x) · window["ev" + "al"](x)' },
@@ -51,7 +51,7 @@ const entropy = (value) => {
 export function createHelpers(evaluator) {
   const property = (node) => (node?.type !== 'MemberExpression' ? undefined
     : node.computed ? (typeof node.property?.value === 'string' ? node.property.value : evaluator.string(node.property)) : name(node.property));
-  const globalObject = (node) => ['window', 'globalThis', 'self', 'top', 'parent'].includes(name(node));
+  const globalObject = (node) => ['window', 'globalThis', 'self', 'top', 'parent', 'frames'].includes(name(node));
   const browserObject = (node, target) => name(node) === target || (property(node) === target && globalObject(node.object));
   const isCall = (node, target) => node?.type === 'CallExpression' && name(node.callee) === target;
   const isNew = (node, target) => node?.type === 'NewExpression' &&
@@ -133,8 +133,13 @@ export function collectFindings(ast, source, evaluator, locate) {
   }
   const dynamicSink = (node) => Boolean(sinkOf(node));
 
+  const sinkCache = new WeakMap(); // one handler is often registered at many sites
   function directSink(callback) {
     if (!isFunction(callback)) return false;
+    if (!sinkCache.has(callback)) sinkCache.set(callback, walkForSink(callback));
+    return sinkCache.get(callback);
+  }
+  function walkForSink(callback) {
     let hit = false;
     const visit = (node) => {
       if (!node || hit) return;

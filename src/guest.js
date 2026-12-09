@@ -26,7 +26,11 @@ export const GUEST_ENVIRONMENT = String.raw`
     for (var name in fields) if (typeof fields[name] === 'string' && fields[name].length > 65536) fields[name] = fields[name].slice(0, 65536);
     try { record(kind, JSON.stringify(fields)); } catch (e) {}
   }
-  function later(fn, argument) { if (typeof fn === 'function' && tasks.length < 400) tasks.push([fn, argument]); }
+  var dropped = 0; // callbacks that did not fit the queue; the host reports the run as cut short
+  function later(fn, argument) {
+    if (typeof fn !== 'function') return;
+    if (tasks.length < 400) tasks.push([fn, argument]); else dropped++;
+  }
 
   // Anything a script asks for that is not modelled: callable, constructible, endlessly chainable.
   // A stand-in for a name the page never defined carries that name, and says so when it is turned into
@@ -128,7 +132,8 @@ export const GUEST_ENVIRONMENT = String.raw`
       if (key === 'write' || key === 'writeln') return function () { emit('document.write', { html: Array.prototype.map.call(arguments, text).join('') }); };
       if (key === 'createElement') return function (tag) { return tagged(text(tag).toLowerCase()); };
       if (key === 'location') return location;
-      if (key === 'referrer') return '';
+      // Injected loaders often act only for visitors arriving from elsewhere, so the visit has a referrer.
+      if (key === 'referrer') return 'https://www.google.com/';
       if (key === 'domain') return place.hostname;
       if (key === 'URL' || key === 'documentURI') return href;
       if (key === 'readyState') return 'complete';
@@ -255,7 +260,12 @@ export const GUEST_ENVIRONMENT = String.raw`
       if (Object.prototype.hasOwnProperty.call(t, key)) return t[key];
       return objectTop && key in objectTop ? objectTop[key] : undefined;
     },
-    set: function (t, key, value) { t[key] = value; return true; },
+    set: function (t, key, value) {
+      t[key] = value;
+      // window.onfoo = handler: the page would call it, so it gets a turn (the names below queue themselves).
+      if (typeof key === 'string' && /^on[a-z]+$/.test(key) && !handlers.hasOwnProperty(key)) later(value, anything(true));
+      return true;
+    },
     has: function (t, key) { return Object.prototype.hasOwnProperty.call(t, key) || Boolean(objectTop && key in objectTop); },
     deleteProperty: function (t, key) { return delete t[key]; }
   });
@@ -282,6 +292,19 @@ export const GUEST_ENVIRONMENT = String.raw`
     try { Object.defineProperty(G, name, { value: globals[name], writable: true, configurable: true, enumerable: false }); } catch (e) {}
   }
   defineLocation(G);
+  // A bare "onload = handler" assigns to the global object itself, so these are properties that queue what they are given.
+  var handlers = {};
+  ['onload', 'onerror', 'onmessage', 'onclick', 'onkeydown', 'onkeyup', 'onkeypress', 'onsubmit', 'onfocus', 'onblur', 'onscroll',
+    'onmousemove', 'onbeforeunload', 'onunload', 'onpageshow', 'onpagehide', 'onhashchange', 'onpopstate', 'oncopy', 'onpaste'].forEach(function (name) {
+    handlers[name] = null;
+    try {
+      Object.defineProperty(G, name, {
+        configurable: true, enumerable: false,
+        get: function () { return handlers[name]; },
+        set: function (value) { handlers[name] = value; later(value, anything(true)); }
+      });
+    } catch (e) {}
+  });
 
   // Names nothing defines (a library the page would have loaded) resolve to an inert stand-in instead of
   // stopping the script. Names that would only exist outside a browser stay undefined.
@@ -304,7 +327,7 @@ export const GUEST_ENVIRONMENT = String.raw`
       var task = tasks.shift(); ran++;
       try { task[0](task[1]); } catch (e) {}
     }
-    return tasks.length;
+    return tasks.length + dropped;
   };
 })
 `;

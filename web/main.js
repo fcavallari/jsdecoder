@@ -286,36 +286,43 @@ function present(report, text) {
 
 // Emulation is opt-in. The sample runs in a WebAssembly interpreter hosted by a worker; the worker is
 // ended from here if it does not answer, and the static report stays on screen.
-let sandbox;
+let cancelSandbox = () => {};
 function emulateSource() {
   const text = source.value;
   if (!text.trim()) { run(); return; }
+  cancelSandbox();
   run();
   if (!current) return;
-  sandbox?.terminate();
   const worker = new Worker(new URL('./emulate-worker.js', import.meta.url), { type: 'module' });
-  sandbox = worker;
   const button = $('#emulate-button');
   button.disabled = true;
   say('Running in the sandbox');
+  let done = false;
   const finish = (message, state) => {
+    if (done) return;
+    done = true;
     clearTimeout(timer);
     worker.terminate();
-    if (sandbox === worker) sandbox = undefined;
+    cancelSandbox = () => {};
     button.disabled = false;
     if (message) say(message, state);
   };
+  // Called when the text in the box stops being the text that is running: the run is ended, not left
+  // to finish against a script that is no longer there.
+  cancelSandbox = () => finish('The source changed, so the sandbox run was stopped.');
   const timer = setTimeout(() => finish('The sandbox did not answer and was stopped. Static findings are shown.', 'error'), 12000);
   worker.onmessage = (event) => {
-    if (source.value !== text) { finish(); return; }
+    if (source.value !== text) { cancelSandbox(); return; }
     if (event.data.report) { finish(); present(event.data.report, text); }
     else finish(`The sandbox failed: ${event.data.error}. Static findings are shown.`, 'error');
   };
   worker.onerror = () => finish('The sandbox could not start. Static findings are shown.', 'error');
   worker.postMessage({ source: text });
 }
+source.addEventListener('input', () => cancelSandbox());
 
 function load(text) {
+  cancelSandbox();
   source.value = text;
   source.scrollTop = 0;
   run();
@@ -383,6 +390,7 @@ $('#sample-select').addEventListener('change', (event) => {
   event.target.value = '';
 });
 $('#clear-button').addEventListener('click', () => {
+  cancelSandbox();
   source.value = '';
   showEmpty();
   say('Ready');
@@ -399,7 +407,8 @@ editor.addEventListener('drop', (event) => {
   readFile(event.dataTransfer.files[0]);
 });
 $('#format-button').addEventListener('click', async () => {
-  if (!source.value.trim()) return;
+  const before = source.value;
+  if (!before.trim()) return;
   say('Formatting');
   try {
     // The formatter is large, so it is fetched only when asked for. It parses the text; it does not run it.
@@ -407,7 +416,10 @@ $('#format-button').addEventListener('click', async () => {
       import('prettier/standalone'), import('prettier/plugins/babel'), import('prettier/plugins/estree'), import('prettier/plugins/html'),
     ]);
     const parser = current?.input.kind === 'html' ? 'html' : 'babel';
-    load(await prettier.format(source.value, { parser, plugins: [babel, estree, html], printWidth: 100 }));
+    const formatted = await prettier.format(before, { parser, plugins: [babel, estree, html], printWidth: 100 });
+    // The formatter is awaited; text typed or loaded in the meantime wins over its result.
+    if (source.value !== before) { say('The source changed while it was being formatted, so it was left as it is'); return; }
+    load(formatted);
   } catch {
     say('This source could not be formatted', 'error');
   }

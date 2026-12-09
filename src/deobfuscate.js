@@ -32,20 +32,66 @@ export function rewrite(ast, source, evaluator) {
     if (value === UNKNOWN) return undefined;
     // Leave ordinary arithmetic alone; only show numbers that were hidden behind hex or lookups.
     if (typeof value === 'number' && !/0x|\(/i.test(source.slice(node.start, node.end))) return undefined;
-    return literalText(value);
+    const text = literalText(value);
+    // 97.toString() does not parse; (97).toString() does.
+    const receiver = parent?.type === 'MemberExpression' && key === 'object';
+    return text !== undefined && typeof value === 'number' && receiver && !text.startsWith('(') ? `(${text})` : text;
+  };
+  // Taking a statement out of `if (x) statement; else ...` must leave a statement behind.
+  let incomplete = false;
+  const BLOCKS = new Set(['Program', 'BlockStatement', 'StaticBlock', 'SwitchCase']);
+  const removeStatement = (node, parent) => {
+    if (!parent || BLOCKS.has(parent.type)) removable.push({ start: node.start, end: node.end, text: '' });
+    else if (/^Export/.test(parent.type)) incomplete = true;
+    else removable.push({ start: node.start, end: node.end, text: ';' });
+  };
+
+  const isPlumbing = (node) => {
+    while (node.type === 'UnaryExpression') node = node.argument;
+    return plumbing.has(node);
+  };
+  const isAccessorAlias = (declarator) => declarator.init?.type === 'Identifier' && evaluator.isAccessor(declarator.init);
+  const GAP = String.raw`(?:\s|/\*[^]*?\*/|//[^\n]*\n)*`;
+  const COMMA_GAP = new RegExp(`^${GAP},${GAP}$`);
+  const commaOnly = (from, to) => COMMA_GAP.test(source.slice(from.end, to.start));
+
+  // Marks the droppable entries of a comma-separated list for removal, each with one comma, and returns
+  // the entries that are left to read. An entry is kept when taking it out could unbalance the text.
+  const dropFromList = (items, drop) => {
+    const kept = [];
+    const first = items.findIndex((item) => !drop(item));
+    if (first < 0) return kept;
+    const leading = items.slice(0, first).every((item, index) => commaOnly(item, items[index + 1]));
+    if (first > 0 && leading) removable.push({ start: items[0].start, end: items[first].start, text: '' });
+    else if (first > 0) incomplete = true;
+    for (let index = first; index < items.length; index++) {
+      if (!drop(items[index])) kept.push(items[index]);
+      else if (commaOnly(items[index - 1], items[index])) removable.push({ start: items[index - 1].end, end: items[index].end, text: '' });
+      else incomplete = true; // it stays, so what it refers to must stay too
+    }
+    return kept;
   };
 
   const visit = (node, parent, key) => {
     if (!node || typeof node.type !== 'string') return;
-    if (plumbing.has(node)) { removable.push(node); return; }
-    if (node.type === 'ExpressionStatement') {
-      let inner = node.expression;
-      while (inner.type === 'UnaryExpression' || inner.type === 'SequenceExpression') inner = inner.argument ?? inner.expressions[0];
-      if (plumbing.has(inner)) { removable.push(node); return; }
+    if (plumbing.has(node)) {
+      // A declaration can be taken out whole. An expression can only go with its statement or from a comma list.
+      if (node.type === 'FunctionDeclaration') removeStatement(node, parent); else incomplete = true;
+      return;
     }
-    if (node.type === 'VariableDeclaration' && node.declarations.length === 1 && node.declarations[0].init &&
-        node.declarations[0].init.type === 'Identifier' && evaluator.isAccessor(node.declarations[0].init) && parent?.type !== 'ForStatement') {
-      removable.push(node);
+    if (node.type === 'ExpressionStatement') {
+      const parts = node.expression.type === 'SequenceExpression' ? node.expression.expressions : [node.expression];
+      if (parts.every(isPlumbing)) { removeStatement(node, parent); return; }
+    }
+    // (rotate(array, 0x1234), payload()): the rotation call goes, the payload beside it stays and is read.
+    if (node.type === 'SequenceExpression' && node.expressions.some(isPlumbing)) {
+      if (node.expressions.every(isPlumbing)) { incomplete = true; return; }
+      for (const item of dropFromList(node.expressions, isPlumbing)) visit(item, node, 'expressions');
+      return;
+    }
+    if (node.type === 'VariableDeclaration' && parent?.type !== 'ForStatement' && node.declarations.some(isAccessorAlias)) {
+      if (node.declarations.every(isAccessorAlias)) { removeStatement(node, parent); return; }
+      for (const item of dropFromList(node.declarations, isAccessorAlias)) visit(item, node, 'declarations');
       return;
     }
     const text = candidate(node, parent, key);
@@ -59,8 +105,10 @@ export function rewrite(ast, source, evaluator) {
       const property = evaluator.string(node.property);
       const numeric = node.object.type === 'Literal' && typeof node.object.value === 'number';
       // Only the brackets are replaced, so parentheses and comments around the receiver stay where they are.
-      const bracket = source.lastIndexOf('[', node.property.start);
-      const between = bracket >= node.object.end ? source.slice(node.object.end, bracket) : undefined;
+      // The search starts before the key, whose own text may begin with a bracket: a[['x'].join('')].
+      const bracket = source.lastIndexOf('[', node.property.start - 1);
+      const direct = bracket >= node.object.end && /^[\s(]*$/.test(source.slice(bracket + 1, node.property.start));
+      const between = direct ? source.slice(node.object.end, bracket) : undefined;
       if (property !== undefined && IDENTIFIER.test(property) && !numeric && between !== undefined) {
         const optional = between.lastIndexOf('?.');
         edits.push(optional >= 0
@@ -87,11 +135,10 @@ export function rewrite(ast, source, evaluator) {
   }
 
   // The string array, its accessor and the rotation loop are only noise once every lookup is resolved.
-  const resolved = evaluator.hasStringArray && evaluator.stats.accessorCalls > 0 && evaluator.stats.unresolvedAccessorCalls === 0;
-  if (resolved) for (const node of removable) edits.push({ start: node.start, end: node.end, text: '' });
-  else if (removable.length) {
-    // Plumbing was skipped during the walk; nothing inside it is rewritten, which keeps it self-consistent.
-  }
+  // Unless all of it can go, all of it stays: plumbing was skipped during the walk, so it is still self-consistent.
+  const resolved = evaluator.hasStringArray && evaluator.stats.accessorCalls > 0 && evaluator.stats.unresolvedAccessorCalls === 0 &&
+    !evaluator.stats.plumbingKept && !incomplete;
+  if (resolved) edits.push(...removable);
 
   edits.sort((a, b) => a.start - b.start || b.end - a.end);
   let code = '';

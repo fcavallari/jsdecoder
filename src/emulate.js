@@ -185,7 +185,9 @@ export async function emulate(source, options = {}) {
       fatal = Boolean(run.fatal);
     }
     // Timers, listeners and promise callbacks: give each a turn, a bounded number of times.
+    let unfinished = false;
     for (let round = 0; round < DRAIN_ROUNDS && !fatal; round++) {
+      unfinished = true;
       const jobs = runtime.executePendingJobs(1000);
       if (jobs.error) { fatal = fail(context.dump(jobs.error)); jobs.error.dispose(); }
       if (fatal) break;
@@ -195,8 +197,10 @@ export async function emulate(source, options = {}) {
       if (left.error) { fatal = fail(context.dump(left.error)); left.error.dispose(); break; }
       const waiting = context.getNumber(left.value);
       left.value.dispose();
-      if (!waiting && !runtime.hasPendingJob()) break;
+      if (!waiting && !runtime.hasPendingJob()) { unfinished = false; break; }
     }
+    // Callbacks were still queued, or had been dropped, when the rounds ran out: the run did not reach its end.
+    if (unfinished && !fatal && result.stopped === 'completed') result.stopped = 'limit';
     drain.dispose();
   } catch (error) {
     if (halted) result.stopped = halted;
@@ -254,6 +258,9 @@ export function describeEvents(events) {
       case 'redirect':
         add('redirect', `location.href = ${[quote(event.url), ...(data.length ? data : ['""'])].join(' + ')};`);
         break;
+      case 'clipboard-write':
+        add('clipboard write', `navigator.clipboard.writeText(${quote(event.body)});`);
+        break;
       default:
         break;
     }
@@ -264,7 +271,10 @@ export function describeEvents(events) {
 /** Static analysis, plus one sandboxed run whose observations are analyzed as extra layers. */
 export async function analyzeWithEmulation(source, options = {}) {
   const first = analyze(source, options);
-  const scripts = first.input.kind === 'javascript' ? [source] : extractScripts(source).chunks.map((chunk) => chunk.code);
+  options.onStatic?.(first); // a caller that may have to end the run early keeps this report to fall back on
+  // A handler or javascript: URL is a function body: it may return, and it runs when its event fires.
+  const scripts = first.input.kind === 'javascript' ? [source]
+    : extractScripts(source).chunks.map((chunk) => (chunk.body ? `(function () {\n${chunk.code}\n}).call(document);` : chunk.code));
   const emulation = scripts.length ? await emulate(scripts, options)
     : { ran: false, stopped: 'completed', truncated: false, events: [], diagnostics: ['no script to run'] };
   const report = analyze(source, { ...options, observed: describeEvents(emulation.events) });
@@ -272,6 +282,7 @@ export async function analyzeWithEmulation(source, options = {}) {
   const { reasons } = report.verdict;
   const seenActions = `${emulation.events.length} action${emulation.events.length === 1 ? '' : 's'}`;
   if (emulation.stopped === 'timeout') reasons.push('Emulation ran out of time; later behaviour was not seen.');
+  if (emulation.stopped === 'limit') reasons.push('The sandbox stopped with callbacks still waiting or dropped; later behaviour was not seen.');
   if (emulation.stopped === 'memory') reasons.push('Emulation ran out of memory; later behaviour was not seen.');
   if (emulation.stopped === 'error') reasons.push(`The sample stopped with an error in the sandbox (${emulation.diagnostics[0] ?? 'unknown'}); later behaviour was not seen.`);
   if (emulation.truncated) reasons.push('The sandbox recorded more actions than it keeps; the list is cut short.');
