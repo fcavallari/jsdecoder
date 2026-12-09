@@ -94,7 +94,8 @@ test('a page of a hundred thousand script tags is analyzed quickly', () => {
   const source = `<html>${'<script>a()</script>'.repeat(100000)}<script>eval(x)</script></html>`;
   const started = Date.now();
   const report = analyze(source);
-  assert.ok(Date.now() - started < 8000, `took ${Date.now() - started}ms`);
+  // About 6 s alone; the bound leaves room for a busy machine and still catches the quadratic version (21 s).
+  assert.ok(Date.now() - started < 15000, `took ${Date.now() - started}ms`);
   assert.equal(report.input.kind, 'html');
   assert.ok(report.findings.some((finding) => finding.id === 'dynamic-code-execution'));
 });

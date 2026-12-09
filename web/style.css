@@ -222,6 +222,7 @@ select.quiet {
   max-width: 11.5em;
 }
 .editor.dropping textarea { background: #1f3d21; }
+button:disabled { opacity: 0.5; cursor: progress; }
 
 .readable { grid-column: 1 / 13; }
 .layer + .layer { margin-top: 6px; }

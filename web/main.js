@@ -10,8 +10,9 @@ import skimmer from './samples/skimmer.txt?raw';
 import stringArray from './samples/string-array.txt?raw';
 import injectedPage from './samples/injected-page.txt?raw';
 import clipper from './samples/clipper.txt?raw';
+import runtimeKey from './samples/runtime-key.txt?raw';
 
-const SAMPLES = { backdoor, skimmer, 'string-array': stringArray, 'injected-page': injectedPage, clipper };
+const SAMPLES = { backdoor, skimmer, 'string-array': stringArray, 'injected-page': injectedPage, clipper, 'runtime-key': runtimeKey };
 const MAX_BYTES = 2 * 1024 * 1024;
 const MAX_SHARE = 24000;
 
@@ -98,7 +99,7 @@ function renderFindings(report) {
         place.dataset.start = occurrence.start;
         place.dataset.end = occurrence.end;
         place.title = 'Select this code in the source';
-        const label = occurrence.layer ? `line ${occurrence.line}, decoded layer ${occurrence.layer}` : `line ${occurrence.line}`;
+        const label = occurrence.layer ? `line ${occurrence.line}, decoded layer` : `line ${occurrence.line}`;
         place.append(el('span', 'num', label), el('code', '', occurrence.snippet));
         const entry = el('li');
         entry.append(place);
@@ -202,7 +203,9 @@ function renderReadable(report) {
   }
   for (const layer of layers) {
     const block = el('div', 'layer');
-    block.append(el('h4', '', `Code passed to ${layer.via} on line ${layer.line}`));
+    block.append(el('h4', '', layer.via.startsWith('emulated ')
+      ? `Seen in the sandbox: ${layer.via.slice(9)}`
+      : `Code passed to ${layer.via} on line ${layer.line}`));
     block.append(el('pre', '', layer.code));
     blocks.push(block);
   }
@@ -252,28 +255,64 @@ function run() {
     return;
   }
   try {
-    const report = analyze(source.value);
-    current = report;
-    analyzedText = source.value;
-    renderRisk(report);
-    renderFindings(report);
-    renderIndicators(report);
-    renderDecoded(report);
-    renderReadable(report);
-    reportActions.hidden = false;
-    const kind = report.input.kind === 'html' ? `HTML with ${plural(report.input.scripts, 'script')}`
-      : report.input.kind === 'javascript-url' ? 'javascript: URL' : 'Parsed';
-    const parsed = report.metadata.parsed ? kind : report.metadata.diagnostics.at(-1) ?? 'Not parsed';
-    say(`${parsed} · ${formatBytes(report.metadata.sourceBytes)} · ${plural(report.findings.length, 'finding')}`,
-      report.metadata.parsed ? 'ok' : 'error');
-    editor.classList.remove('scanning');
-    void editor.offsetWidth;
-    editor.classList.add('scanning');
+    present(analyze(source.value), source.value);
   } catch (error) {
     // Never leave a previous script's report beside a failed run.
     showEmpty();
     say(error.message, 'error');
   }
+}
+
+function present(report, text) {
+  current = report;
+  analyzedText = text;
+  renderRisk(report);
+  renderFindings(report);
+  renderIndicators(report);
+  renderDecoded(report);
+  renderReadable(report);
+  reportActions.hidden = false;
+  const kind = report.input.kind === 'html' ? `HTML with ${plural(report.input.scripts, 'script')}`
+    : report.input.kind === 'javascript-url' ? 'javascript: URL' : 'Parsed';
+  const parsed = report.metadata.parsed ? kind : report.metadata.diagnostics.at(-1) ?? 'Not parsed';
+  const sandbox = report.emulation
+    ? ` · sandbox ${report.emulation.stopped === 'completed' ? 'run finished' : `stopped: ${report.emulation.stopped}`}, ${plural(report.emulation.events.length, 'action')}` : '';
+  say(`${parsed} · ${formatBytes(report.metadata.sourceBytes)} · ${plural(report.findings.length, 'finding')}${sandbox}`,
+    report.metadata.parsed ? 'ok' : 'error');
+  editor.classList.remove('scanning');
+  void editor.offsetWidth;
+  editor.classList.add('scanning');
+}
+
+// Emulation is opt-in. The sample runs in a WebAssembly interpreter hosted by a worker; the worker is
+// ended from here if it does not answer, and the static report stays on screen.
+let sandbox;
+function emulateSource() {
+  const text = source.value;
+  if (!text.trim()) { run(); return; }
+  run();
+  if (!current) return;
+  sandbox?.terminate();
+  const worker = new Worker(new URL('./emulate-worker.js', import.meta.url), { type: 'module' });
+  sandbox = worker;
+  const button = $('#emulate-button');
+  button.disabled = true;
+  say('Running in the sandbox');
+  const finish = (message, state) => {
+    clearTimeout(timer);
+    worker.terminate();
+    if (sandbox === worker) sandbox = undefined;
+    button.disabled = false;
+    if (message) say(message, state);
+  };
+  const timer = setTimeout(() => finish('The sandbox did not answer and was stopped. Static findings are shown.', 'error'), 12000);
+  worker.onmessage = (event) => {
+    if (source.value !== text) { finish(); return; }
+    if (event.data.report) { finish(); present(event.data.report, text); }
+    else finish(`The sandbox failed: ${event.data.error}. Static findings are shown.`, 'error');
+  };
+  worker.onerror = () => finish('The sandbox could not start. Static findings are shown.', 'error');
+  worker.postMessage({ source: text });
 }
 
 function load(text) {
@@ -338,6 +377,7 @@ async function unpack(packed) {
 }
 
 $('#analyze-button').addEventListener('click', run);
+$('#emulate-button').addEventListener('click', emulateSource);
 $('#sample-select').addEventListener('change', (event) => {
   if (SAMPLES[event.target.value]) load(SAMPLES[event.target.value]);
   event.target.value = '';

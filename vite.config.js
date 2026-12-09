@@ -5,7 +5,9 @@ import { defineConfig } from 'vite';
 // needs inline scripts and a socket.
 const POLICY = [
   "default-src 'none'",
-  "script-src 'self'",
+  // 'wasm-unsafe-eval' lets the page compile WebAssembly (the sandbox interpreter). It does not allow eval().
+  "script-src 'self' 'wasm-unsafe-eval'",
+  "worker-src 'self'",
   "style-src 'self'",
   "font-src 'self'",
   "img-src 'self'",
@@ -28,5 +30,6 @@ export default defineConfig({
   base: '/jsdecoder/',
   root: 'web',
   plugins: [contentSecurityPolicy],
+  worker: { format: 'es' },
   build: { outDir: '../dist', emptyOutDir: true, modulePreload: { polyfill: false } },
 });

@@ -1,6 +1,6 @@
 # Embedded JavaScript Analyzer
 
-Analyze suspicious JavaScript without running it: deobfuscate it, find what it does, and list where it talks to. This package treats submitted code as data; it parses source text and does not evaluate, import, or execute it.
+Analyze suspicious JavaScript without running it: deobfuscate it, find what it does, and list where it talks to. By default this package treats submitted code as data; it parses source text and does not evaluate, import, or execute it. An opt-in second mode runs the sample inside a sandboxed interpreter to see what static reading cannot ([Emulation](#emulation)).
 
 Try it in the browser at <https://fcavallari.github.io/jsdecoder/>. The page analyzes in your browser and sends nothing anywhere.
 
@@ -51,9 +51,34 @@ console.log(defang('https://evil.example/x')); // hxxps://evil[.]example/x
 | Abuse | `wallet-interaction`, `crypto-mining` |
 | Evasion | `anti-debugging`, `fingerprinting`, `obfuscation`, `opaque-code` |
 
+## Emulation
+
+Some code cannot be read: the key comes from the page URL, the decoder is a custom loop, the strings sit behind wrapper functions. For that there is a second, opt-in mode that runs the sample and records what it tries to do.
+
+```js
+import { analyzeWithEmulation, emulate } from 'jsdecoder/emulate';
+
+const report = await analyzeWithEmulation(source); // the static report, plus report.emulation
+const { events, stopped } = await emulate(source);  // only the recorded actions
+```
+
+How it is kept safe:
+
+- **A separate interpreter.** The sample runs in [QuickJS](https://bellard.org/quickjs/) compiled to WebAssembly (`quickjs-emscripten`), not in Node or the browser's engine. The guest has its own heap and no bindings to the host: no `process`, `require`, DOM, network, files or timers.
+- **A pretend browser.** `window`, `document`, `location`, `navigator`, `fetch`, `XMLHttpRequest`, `WebSocket`, storage, timers and the rest are stand-ins written as guest code (`src/guest.js`). They record and return inert values. Nothing is ever sent anywhere.
+- **One way out.** The guest can call a single host function that receives two strings. The host parses them as JSON data, keeps a fixed set of fields, and caps their size and number.
+- **Recorded code is data.** Strings passed to `eval`, `Function` and timers are run inside the guest so the next layer shows itself, and handed to the static analyzer as text. The host never evaluates them.
+- **Limits.** Two seconds of run time, 48 MiB of memory, a bounded stack, 500 recorded actions. The CLI runs the interpreter in a worker thread and the page in a Web Worker, and each ends that worker from outside if it stops answering.
+
+`analyze()` is unchanged and stays purely static. `emulate` is not exported from the main entry point, so importing `jsdecoder` does not load the interpreter.
+
+What emulation does not give you: it follows one path through the code, with made-up values for everything the page would supply, for two seconds. Code behind a check that the fake environment fails, a click that never comes or a long delay is not seen. It is a WebAssembly sandbox, not a virtual machine: its safety rests on QuickJS and the WebAssembly runtime having no escape bug. For samples you believe are actively dangerous, still use an isolated machine.
+
 ## CLI
 
 ```sh
+jsdecoder analyze suspicious.js --emulate
+jsdecoder deobfuscate packed.js --emulate
 jsdecoder analyze suspicious.js
 jsdecoder analyze suspicious.js --json
 jsdecoder analyze suspicious.js --pretty
@@ -67,7 +92,7 @@ jsdecoder decode input.js
 jsdecoder decode input.js --json
 ```
 
-Commands read a UTF-8 file or stdin (`-`, also the default). `analyze` prints a readable summary with the confidence, each finding's occurrences and the indicators; `--json` writes compact JSON and `--pretty` indented JSON; `--defang` rewrites indicators as `hxxp://` and `[.]` in either format. `deobfuscate` prints the readable source followed by each decoded layer, or the `deobfuscated` object with `--json`. `beautify` writes formatted source (or the original source if it cannot be formatted). `decode` writes each printable decoded string to stdout; `decode --json` writes a JSON object with `decodedStrings` and `diagnostics`. Diagnostics go to stderr, including in JSON modes, and never include stack traces. A source larger than its configured limit is rejected with exit code 2; usage and read errors exit with code 1; successful commands exit with code 0.
+Commands read a UTF-8 file or stdin (`-`, also the default). `analyze` prints a readable summary with the confidence, each finding's occurrences and the indicators; `--json` writes compact JSON and `--pretty` indented JSON; `--defang` rewrites indicators as `hxxp://` and `[.]` in either format. `--emulate` also runs the source in the sandbox and adds what it observed; without it nothing is ever run. `deobfuscate` prints the readable source followed by each decoded layer, or the `deobfuscated` object with `--json`. `beautify` writes formatted source (or the original source if it cannot be formatted). `decode` writes each printable decoded string to stdout; `decode --json` writes a JSON object with `decodedStrings` and `diagnostics`. Diagnostics go to stderr, including in JSON modes, and never include stack traces. A source larger than its configured limit is rejected with exit code 2; usage and read errors exit with code 1; successful commands exit with code 0.
 
 ## What it misses, and what it over-reports
 
@@ -89,6 +114,6 @@ The test suite keeps both sides honest: `test/corpus.test.js` holds hostile snip
 
 ## Safety boundary
 
-Source is read as text and passed to a parser. The deobfuscator never calls `eval`, `Function`, `vm`, a DOM parser, or any host function chosen by the source: it works on its own model of strings, numbers and arrays, with limits on steps, depth, string size and layer count. Analysis that runs out of budget stops and lowers the confidence instead of failing. Input is capped at 2 MiB, each decoded literal at 256 KiB, and total decoded output at 1 MiB.
+Unless emulation is asked for, source is read as text and passed to a parser. The deobfuscator never calls `eval`, `Function`, `vm`, a DOM parser, or any host function chosen by the source: it works on its own model of strings, numbers and arrays, with limits on steps, depth, string size and layer count. Analysis that runs out of budget stops and lowers the confidence instead of failing. Input is capped at 2 MiB, each decoded literal at 256 KiB, and total decoded output at 1 MiB.
 
-The web page is served with a Content Security Policy that allows only its own files and forbids every network connection (`connect-src 'none'`). A shared link carries the source in the URL fragment, which browsers do not send to servers. Do not treat static-analysis results as a sandbox or as a substitute for reviewing code in a controlled environment.
+The web page is served with a Content Security Policy that allows only its own files and forbids every network connection (`connect-src 'none'`). It allows WebAssembly compilation (`'wasm-unsafe-eval'`) for the sandbox interpreter, which is not permission to use `eval`. The policy is a second line of defence for the page; the sandbox does not depend on it, since the guest has no network API to call. A shared link carries the source in the URL fragment, which browsers do not send to servers. Do not treat static-analysis results as a sandbox or as a substitute for reviewing code in a controlled environment.
