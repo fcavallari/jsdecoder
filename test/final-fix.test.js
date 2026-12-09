@@ -1,0 +1,81 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { analyze, decodeStaticStrings } from '../src/index.js';
+import * as publicApi from '../src/index.js';
+import { createReport, addFinding } from '../src/report.js';
+
+const ids = (source) => analyze(source).findings.map(({ id }) => id);
+const cli = new URL('../bin/jsdecoder.js', import.meta.url).pathname;
+const run = (args, input) => spawnSync(process.execPath, [cli, ...args], { input, encoding: 'utf8' });
+
+test('public report shape and exports follow the documented contract', () => {
+  assert.deepEqual(Object.keys(publicApi).sort(), ['analyze', 'beautify', 'decodeStaticStrings']);
+  const report = analyze('eval(value)');
+  assert.deepEqual(report.metadata, { sourceBytes: 11, parsed: true, diagnostics: [] });
+  assert.deepEqual(Object.keys(report.findings[0]).filter((key) => !['location', 'evidence'].includes(key)).sort(),
+    ['description', 'id', 'severity', 'title']);
+  assert.equal(report.findings[0].id, 'dynamic-code-execution');
+});
+
+test('configurable byte bound measures UTF-8 bytes exactly', () => {
+  assert.equal(analyze('é', { maxSourceBytes: 2 }).metadata.sourceBytes, 2);
+  assert.throws(() => analyze('é', { maxSourceBytes: 1 }), /1 bytes/);
+  assert.throws(() => analyze('x', { maxSourceBytes: 0 }), /0 bytes/);
+});
+
+test('report helpers reject nested values that JSON would omit or coerce', () => {
+  assert.throws(() => createReport('', { nested: { bad: undefined } }), TypeError);
+  assert.throws(() => createReport('', { nested: [NaN] }), TypeError);
+  const report = createReport('');
+  assert.throws(() => addFinding(report, { nested: [() => {}] }), TypeError);
+  assert.throws(() => addFinding(report, { nested: { symbol: Symbol('x') } }), TypeError);
+  assert.throws(() => addFinding(report, { nested: { [Symbol('key')]: 'hidden' } }), TypeError);
+  assert.throws(() => addFinding(report, { nested: new Array(1) }), TypeError);
+});
+
+test('risk reflects the highest finding severity', () => {
+  assert.equal(analyze('eval(value)').risk, 'high');
+  assert.equal(analyze("new WebSocket('wss://example.test')").risk, 'medium');
+});
+
+test('generic methods, properties and bare script creation are not suspicious', () => {
+  const source = "custom.open(); custom.send(); custom.localStorage; document.createElement('script'); img.src = remote;";
+  assert.deepEqual(ids(source), []);
+});
+
+test('actual browser API receivers and script source assignment are detected', () => {
+  assert.ok(ids("navigator.sendBeacon('/collect', data); window.localStorage.getItem('x');")
+    .includes('network-request'));
+  assert.ok(ids("navigator.sendBeacon('/collect', data); window.localStorage.getItem('x');")
+    .includes('sensitive-browser-data'));
+  assert.ok(ids("const script = document.createElement('script'); script.src = remote;")
+    .includes('script-injection'));
+});
+
+test('obfuscation detects character codes, dense escapes and high entropy encoded literals', () => {
+  assert.ok(ids('String.fromCharCode(65, 66, 67)').includes('obfuscation'));
+  assert.ok(ids("const x = '\\x41\\x42\\x43\\x44\\x45\\x46';").includes('obfuscation'));
+  const encoded = Buffer.from('crypto.getRandomValues(new Uint8Array(48));').toString('base64');
+  assert.ok(ids(`const payload = '${encoded}';`).includes('obfuscation'));
+});
+
+test('ordinary words and URLs do not cause Base64 diagnostics; repetitive payloads are bounded', () => {
+  const ordinary = decodeStaticStrings("const word = 'ordinarywords'; const url = 'https://example.test/path';");
+  assert.deepEqual(ordinary.diagnostics, []);
+  const repeated = decodeStaticStrings(Array.from({ length: 3000 }, () => "'SGVsbG8gZnJvbSBzdGF0aWMgZGF0YQ=='").join(';'));
+  assert.ok(repeated.decodedStrings.length <= 1024);
+  assert.ok(repeated.diagnostics.length <= 32);
+});
+
+test('CLI pretty, max-bytes and decode JSON modes preserve streams and exits', () => {
+  const pretty = run(['analyze', '-', '--pretty'], 'eval(value)');
+  assert.equal(pretty.status, 0, pretty.stderr);
+  assert.match(pretty.stdout, /dynamic-code-execution/);
+  const limit = run(['analyze', '-', '--max-bytes', '1'], 'é');
+  assert.equal(limit.status, 2);
+  assert.equal(limit.stdout, '');
+  const decoded = run(['decode', '-', '--json'], "const x='SGVsbG8gZnJvbSBzdGF0aWMgZGF0YQ==';");
+  assert.equal(decoded.status, 0, decoded.stderr);
+  assert.equal(JSON.parse(decoded.stdout).decodedStrings[0].decoded, 'Hello from static data');
+});

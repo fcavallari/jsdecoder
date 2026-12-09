@@ -1,4 +1,21 @@
 function copyJsonValue(value, label) {
+  const seen = new Set();
+  const check = (item) => {
+    if (item === null || typeof item === 'string' || typeof item === 'boolean') return;
+    if (typeof item === 'number' && Number.isFinite(item)) return;
+    if (typeof item !== 'object' || seen.has(item) ||
+        (Object.getPrototypeOf(item) !== Object.prototype && !Array.isArray(item))) {
+      throw new TypeError(`${label} must be JSON-serializable`);
+    }
+    if (Object.getOwnPropertySymbols(item).length ||
+        (Array.isArray(item) && Object.keys(item).length !== item.length)) {
+      throw new TypeError(`${label} must be JSON-serializable`);
+    }
+    seen.add(item);
+    for (const key of Object.keys(item)) check(item[key]);
+    seen.delete(item);
+  };
+  check(value);
   let serialized;
   try {
     serialized = JSON.stringify(value);
@@ -11,19 +28,19 @@ function copyJsonValue(value, label) {
   return JSON.parse(serialized);
 }
 
-export function createReport(source, metadata = {}) {
+export function createReport(source, metadata = {}, options = {}) {
   if (typeof source !== 'string') {
     throw new TypeError('source must be a string');
   }
   const sourceBytes = Buffer.byteLength(source, 'utf8');
-  if (sourceBytes > 2 * 1024 * 1024) {
-    throw new RangeError('source exceeds the 2 MiB limit');
-  }
+  const maxSourceBytes = options.maxSourceBytes ?? 2 * 1024 * 1024;
+  if (!Number.isSafeInteger(maxSourceBytes) || maxSourceBytes < 0) throw new TypeError('maxSourceBytes must be a non-negative safe integer');
+  if (sourceBytes > maxSourceBytes) throw new RangeError(`source exceeds the ${maxSourceBytes === 2 * 1024 * 1024 ? '2 MiB' : `${maxSourceBytes} bytes`} limit`);
+  const extra = copyJsonValue(metadata, 'metadata');
 
   return {
     version: 1,
-    sourceBytes,
-    metadata: copyJsonValue(metadata, 'metadata'),
+    metadata: { ...extra, sourceBytes, parsed: false, diagnostics: [] },
     findings: []
   };
 }

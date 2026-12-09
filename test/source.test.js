@@ -16,6 +16,12 @@ test("validateSource supports an explicit byte limit", () => {
   );
 });
 
+test("default source bound accepts exact multibyte bytes and rejects one byte over", () => {
+  const exact = "é".repeat(1024 * 1024);
+  assert.equal(validateSource(exact).sourceBytes, 2 * 1024 * 1024);
+  assert.throws(() => validateSource(`${exact}x`), /2 MiB/);
+});
+
 test("extractIndicators finds URLs, WebSocket URLs, domains, and IPs", () => {
   assert.deepEqual(
     extractIndicators(

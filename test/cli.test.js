@@ -32,8 +32,7 @@ test('analyzes a UTF-8 source file and renders the report', async () => {
     const result = invoke(['analyze', sourcePath]);
     assert.equal(result.status, 0, result.stderr);
     assert.match(result.stdout, /network-request/);
-    assert.match(result.stderr, /invalid Base64/);
-    assert.ok(!result.stdout.includes('invalid Base64'));
+    assert.equal(result.stderr, '');
   });
 });
 
@@ -41,8 +40,8 @@ test('reads source from stdin and emits parseable JSON with --json', () => {
   const result = invoke(['analyze', '-', '--json'], "fetch('https://example.test/data');");
   assert.equal(result.status, 0, result.stderr);
   const report = JSON.parse(result.stdout);
-  assert.equal(report.sourceBytes, Buffer.byteLength("fetch('https://example.test/data');"));
-  assert.ok(report.findings.some((finding) => finding.ruleId === 'network-request'));
+  assert.equal(report.metadata.sourceBytes, Buffer.byteLength("fetch('https://example.test/data');"));
+  assert.ok(report.findings.some((finding) => finding.id === 'network-request'));
 });
 
 test('writes analysis diagnostics to stderr while keeping JSON reports intact', () => {
@@ -55,8 +54,8 @@ test('writes analysis diagnostics to stderr while keeping JSON reports intact', 
 
   const json = invoke(['analyze', '-', '--json'], source);
   assert.equal(json.status, 0, json.stderr);
-  assert.ok(JSON.parse(json.stdout).diagnostics.some((item) => item.includes('parse')));
-  assert.equal(json.stderr, '');
+  assert.ok(JSON.parse(json.stdout).metadata.diagnostics.some((item) => item.includes('parse')));
+  assert.match(json.stderr, /parse error/);
 });
 
 test('rejects unknown command-line flags with usage on stderr', () => {
@@ -85,7 +84,7 @@ test('treats submitted JavaScript as data and never executes it', () => {
   assert.equal(result.status, 0, result.stderr);
   assert.ok(!result.stdout.includes('JSDECODER_SOURCE_EXECUTED'));
   assert.ok(!result.stderr.includes('JSDECODER_SOURCE_EXECUTED'));
-  assert.ok(JSON.parse(result.stdout).findings.some((finding) => finding.ruleId === 'dynamic-execution'));
+  assert.ok(JSON.parse(result.stdout).findings.some((finding) => finding.id === 'dynamic-code-execution'));
 });
 
 test('beautify and decode commands consume source and produce text output', async () => {

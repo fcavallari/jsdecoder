@@ -17,7 +17,7 @@ test("decodes printable Base64 literals as static text", () => {
 test("skips invalid and oversized Base64 candidates with diagnostics", () => {
   const oversized = Buffer.alloc(256 * 1024 + 1, 65).toString("base64");
   const result = decodeStaticStrings(
-    `const bad = '!!!!!!!!'; const huge = '${oversized}';`,
+    `const bad = 'SGVsbG8gV29ybGQ==='; const huge = '${oversized}';`,
   );
   assert.deepEqual(result.decodedStrings, []);
   assert.ok(
