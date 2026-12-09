@@ -4,11 +4,12 @@ import { stdin, stdout, stderr } from 'node:process';
 import { analyze, beautify, decodeStaticStrings, defang } from '../src/index.js';
 
 const MAX_SOURCE_BYTES = 2 * 1024 * 1024;
-const USAGE = `Usage: jsdecoder analyze <file|-> [--json] [--pretty] [--defang] [--max-bytes <n>]
-       jsdecoder deobfuscate <file|-> [--json]
+const USAGE = `Usage: jsdecoder analyze <file|-> [--json] [--pretty] [--defang] [--emulate] [--max-bytes <n>]
+       jsdecoder deobfuscate <file|-> [--json] [--emulate]
        jsdecoder beautify <file|->
        jsdecoder decode <file|-> [--json]
-Reads JavaScript, HTML or a javascript: URL from a UTF-8 file, or stdin when the file is - (or omitted).`;
+Reads JavaScript, HTML or a javascript: URL from a UTF-8 file, or stdin when the file is - (or omitted).
+The source is only parsed unless --emulate is given, which also runs it inside a sandboxed interpreter.`;
 
 async function readSource(inputPath, maxSourceBytes = MAX_SOURCE_BYTES) {
   const stream = inputPath === '-' ? stdin : createReadStream(inputPath);
@@ -32,6 +33,7 @@ function humanReport(report) {
     `Source: ${report.metadata.sourceBytes} bytes`,
     `Confidence: ${report.verdict.confidence}`,
     ...report.verdict.reasons.map((reason) => `  ${reason}`),
+    ...(report.emulation ? [`Emulation: ${report.emulation.stopped}, ${report.emulation.events.length} actions observed in the sandbox`] : []),
     `Findings: ${report.findings.length}`,
   ];
   for (const finding of report.findings) {
@@ -46,6 +48,36 @@ function humanReport(report) {
   if (indicators.length) lines.push(`Indicators: ${indicators.length}`, ...indicators.map((item) => `  ${item}`));
   if (report.deobfuscated.layers.length) lines.push(`Decoded layers: ${report.deobfuscated.layers.length} (see jsdecoder deobfuscate)`);
   return `${lines.join('\n')}\n`;
+}
+
+const EMULATION_MS = 2000;
+const KILL_AFTER_MS = EMULATION_MS + 8000;
+
+// The sample runs inside a WebAssembly interpreter in a worker thread. The interpreter stops itself at
+// its deadline; if it ever fails to, the thread is terminated and the static report is returned instead.
+async function analyzeInSandbox(source, options) {
+  const { Worker } = await import('node:worker_threads');
+  return new Promise((resolve, reject) => {
+    const worker = new Worker(new URL('./emulate-worker.js', import.meta.url), {
+      workerData: { source, options: { ...options, timeoutMs: EMULATION_MS } },
+      resourceLimits: { maxOldGenerationSizeMb: 512 },
+    });
+    const fallback = (stopped, detail) => {
+      const report = analyze(source, options);
+      report.emulation = { ran: false, stopped, truncated: false, events: [], diagnostics: [detail] };
+      report.verdict.reasons.push('Emulation did not finish, so only static findings are shown.');
+      resolve(report);
+    };
+    const timer = setTimeout(() => { worker.terminate(); fallback('killed', 'the sandbox stopped responding and was terminated'); }, KILL_AFTER_MS);
+    worker.once('message', (message) => {
+      clearTimeout(timer);
+      worker.terminate();
+      if (message.report) resolve(message.report);
+      else if (message.error.range) reject(new RangeError(message.error.message));
+      else fallback('error', message.error.message);
+    });
+    worker.once('error', (error) => { clearTimeout(timer); fallback('error', String(error?.message ?? error)); });
+  });
 }
 
 function defangReport(report) {
@@ -67,6 +99,7 @@ async function main(args) {
   let json = false;
   let pretty = false;
   let safe = false;
+  let sandbox = false;
   let maxSourceBytes = MAX_SOURCE_BYTES;
   let inputPath;
   for (let index = 0; index < args.length; index++) {
@@ -81,6 +114,8 @@ async function main(args) {
       pretty = true;
     } else if (arg === '--defang' && command === 'analyze' && !safe) {
       safe = true;
+    } else if (arg === '--emulate' && ['analyze', 'deobfuscate'].includes(command) && !sandbox) {
+      sandbox = true;
     } else if (arg === '--max-bytes' && command === 'analyze') {
       const value = args[++index];
       if (!value || !/^(0|[1-9][0-9]*)$/.test(value) || !Number.isSafeInteger(Number(value))) {
@@ -106,12 +141,12 @@ async function main(args) {
   try {
     const source = await readSource(inputPath ?? '-', maxSourceBytes);
     if (command === 'analyze') {
-      const report = analyze(source, { maxSourceBytes });
+      const report = sandbox ? await analyzeInSandbox(source, { maxSourceBytes }) : analyze(source, { maxSourceBytes });
       if (safe) defangReport(report);
       stdout.write(json || pretty ? `${JSON.stringify(report, null, pretty ? 2 : 0)}\n` : humanReport(report));
       for (const diagnostic of report.metadata.diagnostics) stderr.write(`${diagnostic}\n`);
     } else if (command === 'deobfuscate') {
-      const { deobfuscated, metadata } = analyze(source, { maxSourceBytes });
+      const { deobfuscated, metadata } = sandbox ? await analyzeInSandbox(source, { maxSourceBytes }) : analyze(source, { maxSourceBytes });
       if (json) stdout.write(`${JSON.stringify(deobfuscated)}\n`);
       else {
         stdout.write(`${deobfuscated.code.trimEnd()}\n`);
