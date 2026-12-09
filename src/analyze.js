@@ -24,7 +24,14 @@ export function analyze(source, options = {}) {
   report.decodedStrings = decoded.decodedStrings;
   report.diagnostics = [...decoded.diagnostics];
   try {
-    const ast = parse(source, { ecmaVersion: 'latest', sourceType: 'module', locations: true, allowHashBang: true });
+    let ast;
+    const parseOptions = { ecmaVersion: 'latest', locations: true, allowHashBang: true };
+    try {
+      ast = parse(source, { ...parseOptions, sourceType: 'module' });
+    } catch (error) {
+      if (!(error instanceof SyntaxError)) throw error;
+      ast = parse(source, { ...parseOptions, sourceType: 'script' });
+    }
     for (const finding of collectFindings(ast)) addFinding(report, finding);
   } catch (error) {
     if (!(error instanceof SyntaxError)) throw error;

@@ -13,9 +13,9 @@ const literal = (node, value) => node?.type === 'Literal' && node.value === valu
 
 function dynamicSink(node) {
   if (isCall(node, 'eval') || isCall(node, 'Function') || isNew(node, 'Function')) return true;
-  return (isCall(node, 'setTimeout') || isCall(node, 'setInterval')) &&
-    node.arguments[0]?.type !== 'FunctionExpression' &&
-    node.arguments[0]?.type !== 'ArrowFunctionExpression';
+  if (!isCall(node, 'setTimeout') && !isCall(node, 'setInterval')) return false;
+  const code = node.arguments[0];
+  return (code?.type === 'Literal' && typeof code.value === 'string') || code?.type === 'TemplateLiteral';
 }
 
 function directSink(callback) {
@@ -38,7 +38,8 @@ function directSink(callback) {
 export function collectFindings(ast) {
   const found = new Map();
   const bindings = new WeakMap();
-  const assignments = new WeakMap();
+  const assignments = [];
+  const firstReassignment = new WeakMap();
   const add = (ruleId, message, node) => {
     if (!found.has(ruleId)) found.set(ruleId, { ruleId, message, location: { line: node.loc.start.line, column: node.loc.start.column } });
   };
@@ -50,20 +51,20 @@ export function collectFindings(ast) {
   };
   const scopeOf = (ancestors, blockScoped) => [...ancestors].reverse().find((node) =>
     blockScoped ? isScope(node) : ['Program', 'FunctionDeclaration', 'FunctionExpression', 'ArrowFunctionExpression'].includes(node.type));
+  const resolveBinding = (identifier, ancestors) => {
+    for (const scope of [...ancestors].reverse().filter(isScope)) {
+      const values = bindings.get(scope);
+      if (values?.has(identifier)) return { scope, binding: values.get(identifier) };
+    }
+  };
   const websocketReceiver = (node, ancestors) => {
     if (isNew(node, 'WebSocket')) return true;
     const identifier = name(node);
     if (!identifier) return false;
-    for (const scope of [...ancestors].reverse().filter(isScope)) {
-      const values = bindings.get(scope);
-      if (values?.has(identifier)) {
-        const binding = values.get(identifier);
-        const changed = assignments.get(scope)?.get(identifier)?.some((start) =>
-          start > binding.start && start < node.start);
-        return binding.value && !changed;
-      }
-    }
-    return false;
+    const resolved = resolveBinding(identifier, ancestors);
+    if (!resolved?.binding.value) return false;
+    const changedAt = firstReassignment.get(resolved.scope)?.get(identifier);
+    return changedAt === undefined || changedAt >= node.start;
   };
 
   ancestor(ast, {
@@ -73,16 +74,20 @@ export function collectFindings(ast) {
     },
     AssignmentExpression(node, _state, ancestors) {
       if (!name(node.left)) return;
-      const scope = scopeOf(ancestors.slice(0, -1), true);
-      if (!assignments.has(scope)) assignments.set(scope, new Map());
-      const byName = assignments.get(scope);
-      if (!byName.has(node.left.name)) byName.set(node.left.name, []);
-      byName.get(node.left.name).push(node.start);
+      assignments.push({ identifier: node.left.name, start: node.start, ancestors: ancestors.slice(0, -1) });
     },
     FunctionDeclaration(node) { for (const param of node.params) bind(node, param, false); },
     FunctionExpression(node) { for (const param of node.params) bind(node, param, false); },
     ArrowFunctionExpression(node) { for (const param of node.params) bind(node, param, false); },
   });
+
+  for (const assignment of assignments) {
+    const resolved = resolveBinding(assignment.identifier, assignment.ancestors);
+    if (!resolved || assignment.start <= resolved.binding.start) continue;
+    if (!firstReassignment.has(resolved.scope)) firstReassignment.set(resolved.scope, new Map());
+    const byName = firstReassignment.get(resolved.scope);
+    byName.set(assignment.identifier, Math.min(byName.get(assignment.identifier) ?? Infinity, assignment.start));
+  }
 
   ancestor(ast, {
     NewExpression(node) {
