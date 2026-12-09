@@ -199,8 +199,9 @@ test('the CLI runs emulation only when asked, in a thread it can kill', () => {
   assert.equal(JSON.parse(loop.stdout).emulation.stopped, 'timeout');
 });
 
-test('the CLI ends a sandbox whose interpreter does not come back, and still reports', () => {
-  // One native call that never polls the deadline: a regular expression with catastrophic backtracking.
+test('the CLI honours --emulate-ms and reports when one native call outlasts it', () => {
+  // A regular expression with catastrophic backtracking. QuickJS polls the deadline inside it, so this
+  // normally ends as a timeout; the worker kill ("killed") is the backstop and is not forced here.
   const stuck = 'fetch("https://c.example.net/a"); /^(a+)+$/.test("a".repeat(64) + "!");';
   const started = Date.now();
   const result = spawnSync(process.execPath, [cli, 'analyze', '-', '--json', '--emulate', '--emulate-ms', '300'], { input: stuck, encoding: 'utf8', timeout: 30000 });
