@@ -89,6 +89,12 @@ test('socket reassignment in a nested block removes critical-chain proof', () =>
   assert.ok(!ids(report).includes('remote-code-execution-chain'));
 });
 
+test('assignment in an uncalled nested function does not erase outer WebSocket proof', () => {
+  const report = analyze("let ws = new WebSocket('wss://example.net'); function unused() { ws = other; } ws.onmessage = e => eval(e.data);");
+  assert.ok(ids(report).includes('remote-code-execution-chain'));
+  assert.equal(report.risk, 'critical');
+});
+
 test('valid classic-script with syntax is analyzed', () => {
   const report = analyze('with (obj) { eval(code); }');
   assert.ok(ids(report).includes('dynamic-execution'));

@@ -44,13 +44,14 @@ export function collectFindings(ast) {
     if (!found.has(ruleId)) found.set(ruleId, { ruleId, message, location: { line: node.loc.start.line, column: node.loc.start.column } });
   };
   const isScope = (node) => ['Program', 'BlockStatement', 'FunctionDeclaration', 'FunctionExpression', 'ArrowFunctionExpression'].includes(node.type);
+  const isExecutionScope = (node) => ['Program', 'FunctionDeclaration', 'FunctionExpression', 'ArrowFunctionExpression'].includes(node.type);
   const bind = (scope, identifier, value) => {
     if (!name(identifier)) return;
     if (!bindings.has(scope)) bindings.set(scope, new Map());
     bindings.get(scope).set(identifier.name, { value, start: identifier.start });
   };
   const scopeOf = (ancestors, blockScoped) => [...ancestors].reverse().find((node) =>
-    blockScoped ? isScope(node) : ['Program', 'FunctionDeclaration', 'FunctionExpression', 'ArrowFunctionExpression'].includes(node.type));
+    blockScoped ? isScope(node) : isExecutionScope(node));
   const resolveBinding = (identifier, ancestors) => {
     for (const scope of [...ancestors].reverse().filter(isScope)) {
       const values = bindings.get(scope);
@@ -63,8 +64,9 @@ export function collectFindings(ast) {
     if (!identifier) return false;
     const resolved = resolveBinding(identifier, ancestors);
     if (!resolved?.binding.value) return false;
-    const changedAt = firstReassignment.get(resolved.scope)?.get(identifier);
-    return changedAt === undefined || changedAt >= node.start;
+    const changesByExecutionScope = firstReassignment.get(resolved.scope)?.get(identifier);
+    return !ancestors.filter(isExecutionScope).some((scope) =>
+      (changesByExecutionScope?.get(scope) ?? Infinity) < node.start);
   };
 
   ancestor(ast, {
@@ -86,7 +88,10 @@ export function collectFindings(ast) {
     if (!resolved || assignment.start <= resolved.binding.start) continue;
     if (!firstReassignment.has(resolved.scope)) firstReassignment.set(resolved.scope, new Map());
     const byName = firstReassignment.get(resolved.scope);
-    byName.set(assignment.identifier, Math.min(byName.get(assignment.identifier) ?? Infinity, assignment.start));
+    if (!byName.has(assignment.identifier)) byName.set(assignment.identifier, new Map());
+    const byExecutionScope = byName.get(assignment.identifier);
+    const executionScope = scopeOf(assignment.ancestors, false);
+    byExecutionScope.set(executionScope, Math.min(byExecutionScope.get(executionScope) ?? Infinity, assignment.start));
   }
 
   ancestor(ast, {
