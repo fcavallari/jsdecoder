@@ -40,7 +40,7 @@ Implementation commit: `58077fb` (`Add static analysis CLI`).
 
 ### Commit
 
-Implementation commit SHA will be recorded in the report follow-up commit.
+Implementation commit: `8f2878a` (`Enforce CLI and public API boundaries`).
 
 ### Concerns
 
