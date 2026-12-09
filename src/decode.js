@@ -22,29 +22,25 @@ export function decodeStaticStrings(source) {
     if (!/[A-Za-z0-9+/=_!-]{8,}/.test(value)) continue;
     const start = match.index + 1;
     const end = start + value.length;
-    if (Buffer.byteLength(value, "utf8") > (MAX_LITERAL_BYTES * 4) / 3 + 4) {
-      diagnostics.push(
-        `Base64 literal at offset ${start} exceeds the 256 KiB decoded limit`,
-      );
-      continue;
-    }
     if (!BASE64_RE.test(value) || value.length % 4 !== 0) {
       diagnostics.push(`Skipped invalid Base64 literal at offset ${start}`);
       continue;
     }
-    const decodedBytes = Buffer.from(value, "base64");
-    if (decodedBytes.length > MAX_LITERAL_BYTES) {
+    const padding = value.endsWith("==") ? 2 : value.endsWith("=") ? 1 : 0;
+    const decodedLength = (value.length / 4) * 3 - padding;
+    if (decodedLength > MAX_LITERAL_BYTES) {
       diagnostics.push(
         `Base64 literal at offset ${start} exceeds the 256 KiB decoded limit`,
       );
       continue;
     }
-    if (totalBytes + decodedBytes.length > MAX_TOTAL_BYTES) {
+    if (totalBytes + decodedLength > MAX_TOTAL_BYTES) {
       diagnostics.push(
         `Skipped Base64 literal at offset ${start}: 1 MiB aggregate decoded limit reached`,
       );
       continue;
     }
+    const decodedBytes = Buffer.from(value, "base64");
     let decoded;
     try {
       decoded = decoder.decode(decodedBytes);

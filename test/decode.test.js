@@ -31,7 +31,18 @@ test("caps aggregate decoded output at 1 MiB", () => {
     { length: 6 },
     (_, i) => `const s${i} = '${encoded}';`,
   ).join("\n");
-  const result = decodeStaticStrings(source);
+  const originalFrom = Buffer.from;
+  let base64DecodeCalls = 0;
+  Buffer.from = function (...args) {
+    if (args[1] === "base64") base64DecodeCalls += 1;
+    return originalFrom.apply(this, args);
+  };
+  let result;
+  try {
+    result = decodeStaticStrings(source);
+  } finally {
+    Buffer.from = originalFrom;
+  }
   assert.ok(
     result.decodedStrings.reduce(
       (sum, item) => sum + Buffer.byteLength(item.decoded),
@@ -40,4 +51,26 @@ test("caps aggregate decoded output at 1 MiB", () => {
       1024 * 1024,
   );
   assert.ok(result.diagnostics.some((message) => message.includes("1 MiB")));
+  assert.equal(base64DecodeCalls, 5);
+});
+
+test("rejects oversized Base64 before decoding it", () => {
+  const oversized = Buffer.alloc(256 * 1024 + 1, 65).toString("base64");
+  const source = `const huge = '${oversized}';`;
+  const originalFrom = Buffer.from;
+  let base64DecodeCalls = 0;
+  Buffer.from = function (...args) {
+    if (args[1] === "base64") base64DecodeCalls += 1;
+    return originalFrom.apply(this, args);
+  };
+  try {
+    const result = decodeStaticStrings(source);
+    assert.deepEqual(result.decodedStrings, []);
+    assert.ok(
+      result.diagnostics.some((message) => message.includes("256 KiB")),
+    );
+    assert.equal(base64DecodeCalls, 0);
+  } finally {
+    Buffer.from = originalFrom;
+  }
 });
