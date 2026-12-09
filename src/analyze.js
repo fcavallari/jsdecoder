@@ -96,8 +96,9 @@ export function analyze(source, options = {}) {
     layers.push({ depth: 1, via: String(item.via), line: 1, code: item.code });
     queue.push({ code: item.code, base: 0, end: source.length, exact: false, label: String(item.via), depth: 1 });
   }
-  while (queue.length) {
-    const chunk = queue.shift();
+  // Read by position: shift() moves every remaining entry, which is quadratic over a page of many scripts.
+  for (let next = 0; next < queue.length; next++) {
+    const chunk = queue[next];
     const isLayer = chunk.depth > 0;
     let ast;
     try {
