@@ -31,3 +31,25 @@ Implementation commit: `87555188824ad20bcf73a69308513bdb62a1e2a8` (`Add bounded 
 - Indicator extraction is deliberately text-based and can report domains or URLs found in comments and unrelated strings; it does not establish runtime use.
 - Base64 decoding only considers simple quoted literals. Escaped literals and dynamically constructed candidates remain outside this static pass.
 - The new helpers are module-level exports from their assigned files. Public `src/index.js` exports remain for the later API-wiring task in the plan.
+
+## Fix round 1/5 — enforce decoded limits before allocation
+
+### Changed files
+
+- `src/decode.js`: validates Base64 syntax, calculates exact decoded byte length from the encoded length and padding, then checks both the 256 KiB per-literal and 1 MiB aggregate limits before `Buffer.from` is called.
+- `test/decode.test.js`: instruments `Buffer.from` to prove an over-limit single literal is never decoded and aggregate overflow candidates are rejected before decoding.
+
+### Test evidence
+
+- Red: `node --test test/decode.test.js` failed as intended: the oversized literal caused one `Buffer.from(..., 'base64')` call (expected zero).
+- Green: `node --test test/source.test.js test/decode.test.js` passed all 8 tests after the fix. The aggregate limit test confirms only five 200 KiB decoded values reach `Buffer.from`; the sixth exceeds the 1 MiB cap and is skipped.
+- Dependency setup: `npm ci` completed successfully with one package added and zero vulnerabilities.
+- Formatting: `npm exec prettier -- --write src/decode.js test/decode.test.js` completed; `git diff --check` passed.
+
+### Fix commit
+
+`e6383c50aeff255993afcf8eba7b780317b3422d` (`Check Base64 limits before decoding`).
+
+### Concerns
+
+None for this finding. The exact length calculation is performed only after strict Base64 syntax and padding validation.
