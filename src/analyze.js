@@ -3,45 +3,189 @@ import { createReport, addFinding } from './report.js';
 import { validateSource } from './source.js';
 import { extractIndicators } from './indicators.js';
 import { decodeStaticStrings } from './decode.js';
-import { collectFindings } from './rules.js';
+import { collectFindings, RULES } from './rules.js';
+import { createEvaluator } from './fold.js';
+import { rewrite } from './deobfuscate.js';
+import { extractScripts, looksLikeHtml } from './html.js';
 
-const WEIGHTS = {
-  'dynamic-code-execution': 25,
-  websocket: 15,
-  'network-request': 10,
-  'sensitive-browser-data': 15,
-  'script-injection': 15,
-  obfuscation: 10,
-  'remote-code-execution-chain': 70,
-};
+const MAX_LAYER_DEPTH = 5;
+const MAX_LAYERS = 40;
+const MAX_LAYER_BYTES = 1024 * 1024;
+const MAX_OCCURRENCES = 50;
+const SEVERITIES = ['critical', 'high', 'medium', 'low'];
+
+function parseProgram(code, layer) {
+  const options = { ecmaVersion: 'latest', locations: true, allowHashBang: true, allowReturnOutsideFunction: layer };
+  try {
+    return parse(code, { ...options, sourceType: 'module' });
+  } catch (error) {
+    if (!(error instanceof SyntaxError)) throw error;
+    return parse(code, { ...options, sourceType: 'script' });
+  }
+}
+
+function encoderSignature(source) {
+  const dense = source.replace(/\s/g, '');
+  if (dense.length >= 100 && /^[[\]()!+]+$/.test(dense)) return 'JSFuck';
+  if (/[\w$]+=~\[\];/.test(dense.slice(0, 200))) return 'JJEncode';
+  if (/ﾟωﾟ|ﾟДﾟ|ﾟΘﾟ/.test(source)) return 'AAEncode';
+  return undefined;
+}
 
 export function analyze(source, options = {}) {
   validateSource(source, options);
   const report = createReport(source, options.metadata ?? {}, options);
-  report.indicators = extractIndicators(source);
   const decoded = decodeStaticStrings(source, options);
   report.decodedStrings = decoded.decodedStrings;
   report.metadata.diagnostics = [...decoded.diagnostics];
-  try {
-    let ast;
-    const parseOptions = { ecmaVersion: 'latest', locations: true, allowHashBang: true };
+
+  const lineStarts = [0];
+  for (let index = source.indexOf('\n'); index !== -1; index = source.indexOf('\n', index + 1)) lineStarts.push(index + 1);
+  const position = (offset) => {
+    let low = 0;
+    let high = lineStarts.length - 1;
+    while (low < high) { const mid = (low + high + 1) >> 1; if (lineStarts[mid] <= offset) low = mid; else high = mid - 1; }
+    return { line: low + 1, column: offset - lineStarts[low] };
+  };
+
+  // What was pasted: a script, a javascript: URL, or HTML carrying scripts and handlers.
+  let input = { kind: 'javascript', chunks: [{ code: source, base: 0, end: source.length, exact: true, label: 'script' }], externalScripts: [] };
+  let wholeAst;
+  let wholeError;
+  if (/^\s*javascript:/i.test(source)) {
+    input = extractScripts(source);
+  } else {
     try {
-      ast = parse(source, { ...parseOptions, sourceType: 'module' });
+      wholeAst = parseProgram(source, false);
     } catch (error) {
-      if (!(error instanceof SyntaxError)) throw error;
-      ast = parse(source, { ...parseOptions, sourceType: 'script' });
+      if (!(error instanceof SyntaxError) && !(error instanceof RangeError)) throw error;
+      wholeError = error;
+      if (looksLikeHtml(source)) {
+        const extracted = extractScripts(source);
+        if (extracted.chunks.length || extracted.externalScripts.length) input = extracted;
+      }
     }
-    report.metadata.parsed = true;
-    for (const finding of collectFindings(ast)) addFinding(report, finding);
-  } catch (error) {
-    if (!(error instanceof SyntaxError)) throw error;
-    report.metadata.diagnostics.push(`parse error at line ${error.loc?.line ?? '?'} column ${error.loc?.column ?? '?'}`);
   }
-  report.scoreBreakdown = report.findings.map((item) => ({ id: item.id, points: WEIGHTS[item.id] }));
+
+  const merged = new Map();
+  const layers = [];
+  const rewritten = [];
+  const totals = { calls: 0, opaqueCalls: 0, identifiers: 0, hexIdentifiers: 0, unresolvedLookups: 0, exhausted: false, changes: 0 };
+  const seenLayers = new Set();
+  let layerBytes = 0;
+  let parsed = true;
+
+  const mergeFinding = (finding, layer) => {
+    if (!merged.has(finding.id)) merged.set(finding.id, { ...finding, evidence: { ...finding.evidence, occurrences: [] } });
+    const { occurrences } = merged.get(finding.id).evidence;
+    for (const occurrence of finding.evidence.occurrences) {
+      if (occurrences.length >= MAX_OCCURRENCES) break;
+      occurrences.push(layer ? { ...occurrence, layer } : occurrence);
+    }
+  };
+
+  const queue = input.chunks.map((chunk) => ({ ...chunk, depth: 0 }));
+  while (queue.length) {
+    const chunk = queue.shift();
+    const isLayer = chunk.depth > 0;
+    let ast;
+    try {
+      ast = !isLayer && input.kind === 'javascript' && wholeAst ? wholeAst
+        : !isLayer && input.kind === 'javascript' && wholeError ? (() => { throw wholeError; })()
+          : parseProgram(chunk.code, isLayer);
+    } catch (error) {
+      if (!(error instanceof SyntaxError) && !(error instanceof RangeError)) throw error;
+      if (isLayer) continue;
+      parsed = false;
+      const where = input.kind === 'javascript' ? '' : ` in ${chunk.label} at line ${position(chunk.base).line}`;
+      report.metadata.diagnostics.push(error instanceof RangeError
+        ? `parse error: the source is nested too deeply to analyze${where}`
+        : `parse error at line ${error.loc?.line ?? '?'} column ${error.loc?.column ?? '?'}${where}`);
+      if (!isLayer) rewritten.push({ chunk, code: chunk.code });
+      continue;
+    }
+
+    try {
+      const evaluator = createEvaluator(ast, chunk.code);
+      const locate = (node) => {
+        const start = chunk.exact ? chunk.base + node.start : chunk.base;
+        const end = chunk.exact ? chunk.base + node.end : chunk.end;
+        return { ...position(start), start, end };
+      };
+      const result = collectFindings(ast, chunk.code, evaluator, locate);
+      for (const finding of result.findings) mergeFinding(finding, chunk.depth);
+      const output = rewrite(ast, chunk.code, evaluator);
+      if (!isLayer) {
+        rewritten.push({ chunk, code: output.code });
+        totals.changes += output.changes;
+        totals.calls += result.stats.calls;
+        totals.opaqueCalls += result.stats.opaqueCalls;
+        totals.identifiers += result.stats.identifiers;
+        totals.hexIdentifiers += result.stats.hexIdentifiers;
+      }
+      totals.unresolvedLookups += evaluator.stats.unresolvedAccessorCalls;
+      totals.exhausted ||= evaluator.stats.exhausted;
+
+      for (const layer of result.layers) {
+        // `Function("return escape")()` is how encoders fetch a global, not a payload worth showing.
+        if (/^\s*return\s*[\w$./]+\s*;?\s*$/.test(layer.code)) continue;
+        if (chunk.depth >= MAX_LAYER_DEPTH || layers.length >= MAX_LAYERS || seenLayers.has(layer.code)) continue;
+        if (layerBytes + layer.code.length > MAX_LAYER_BYTES) { totals.exhausted = true; continue; }
+        seenLayers.add(layer.code);
+        layerBytes += layer.code.length;
+        const anchor = locate(layer.node);
+        layers.push({ depth: chunk.depth + 1, via: layer.via, line: anchor.line, code: layer.code });
+        queue.push({ code: layer.code, base: anchor.start, end: anchor.end, exact: false, label: layer.via, depth: chunk.depth + 1 });
+      }
+    } catch (error) {
+      if (!(error instanceof RangeError)) throw error;
+      totals.exhausted = true;
+      report.metadata.diagnostics.push('analysis stopped early: the source is nested too deeply');
+      if (!isLayer && !rewritten.some((item) => item.chunk === chunk)) rewritten.push({ chunk, code: chunk.code });
+    }
+  }
+  report.metadata.parsed = parsed;
+
+  const deobfuscatedCode = input.kind === 'html'
+    ? rewritten.map((item) => `// ${item.chunk.label}, line ${position(item.chunk.base).line}\n${item.code.trim()}`).join('\n\n')
+    : rewritten[0]?.code ?? source;
+  report.input = { kind: input.kind, scripts: input.chunks.length, externalScripts: [...new Set(input.externalScripts)] };
+  report.deobfuscated = { code: deobfuscatedCode, changed: totals.changes > 0 || input.kind !== 'javascript', layers };
+
+  // How much of the code the rules could actually read.
+  const reasons = [];
+  const encoder = encoderSignature(source);
+  if (!parsed) reasons.push('Part of the source could not be parsed, so no rules ran on it.');
+  let opaque = false;
+  if (totals.unresolvedLookups > 0) { opaque = true; reasons.push('Strings are hidden behind lookups that could not be resolved.'); }
+  if (totals.hexIdentifiers >= 4 && totals.hexIdentifiers / Math.max(1, totals.identifiers) >= 0.3 && totals.opaqueCalls > 0) {
+    opaque = true;
+    reasons.push('Names are machine-generated and calls go through computed properties that could not be read.');
+  }
+  if (encoder && !layers.length && totals.changes === 0) { opaque = true; reasons.push(`The source is encoded with ${encoder} and its payload could not be recovered.`); }
+  if (totals.exhausted) reasons.push('The analysis budget ran out before every expression was evaluated.');
+  report.verdict = { confidence: opaque || !parsed ? 'low' : totals.exhausted ? 'medium' : 'high', reasons };
+  if (opaque) {
+    const { severity, title, description } = RULES['opaque-code'];
+    merged.set('opaque-code', { id: 'opaque-code', severity, title, description, location: { line: 1, column: 0 }, evidence: { snippet: source.trim().slice(0, 160), occurrences: [] } });
+  }
+
+  const findings = [...merged.values()].sort((a, b) => a.location.line - b.location.line || a.location.column - b.location.column);
+  for (const finding of findings) addFinding(report, finding);
+
+  report.indicators = extractIndicators([source, report.deobfuscated.changed ? deobfuscatedCode : '', ...layers.map((layer) => layer.code)].join('\n'));
+  report.scoreBreakdown = report.findings.map((item) => ({ id: item.id, points: RULES[item.id].points }));
   report.score = Math.min(100, report.scoreBreakdown.reduce((score, item) => score + item.points, 0));
-  report.risk = report.findings.some((item) => item.severity === 'critical')
-    ? 'critical' : report.findings.some((item) => item.severity === 'high') || report.score >= 60
-      ? 'high' : report.findings.some((item) => item.severity === 'medium') || report.score >= 30
-        ? 'medium' : report.score > 0 ? 'low' : 'none';
+  const worst = SEVERITIES.find((severity) => report.findings.some((item) => item.severity === severity));
+  report.risk = worst === 'critical' ? 'critical'
+    : worst === 'high' || report.score >= 60 ? 'high'
+      : worst === 'medium' || report.score >= 30 ? 'medium'
+        : report.score > 0 ? 'low' : 'none';
   return report;
+}
+
+/** The readable form of a script: folded strings, resolved lookups and every decoded layer. */
+export function deobfuscate(source, options = {}) {
+  const report = analyze(source, options);
+  return { code: report.deobfuscated.code, layers: report.deobfuscated.layers, diagnostics: report.metadata.diagnostics };
 }

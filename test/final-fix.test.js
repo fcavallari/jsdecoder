@@ -10,7 +10,7 @@ const cli = new URL('../bin/jsdecoder.js', import.meta.url).pathname;
 const run = (args, input) => spawnSync(process.execPath, [cli, ...args], { input, encoding: 'utf8' });
 
 test('public report shape and exports follow the documented contract', () => {
-  assert.deepEqual(Object.keys(publicApi).sort(), ['analyze', 'beautify', 'decodeStaticStrings']);
+  assert.deepEqual(Object.keys(publicApi).sort(), ['RULES', 'analyze', 'beautify', 'decodeStaticStrings', 'defang', 'deobfuscate', 'extractIndicators']);
   const report = analyze('eval(value)');
   assert.deepEqual(report.metadata, { sourceBytes: 11, parsed: true, diagnostics: [] });
   assert.deepEqual(Object.keys(report.findings[0]).filter((key) => !['location', 'evidence'].includes(key)).sort(),
