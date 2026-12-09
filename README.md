@@ -1,21 +1,55 @@
 # Embedded JavaScript Analyzer
 
-Analyze JavaScript text for suspicious behavior, format source, and decode printable static Base64 strings. This package treats submitted code as data; it parses source text and does not evaluate, import, or execute it.
+Analyze suspicious JavaScript without running it: deobfuscate it, find what it does, and list where it talks to. This package treats submitted code as data; it parses source text and does not evaluate, import, or execute it.
+
+Try it in the browser at <https://fcavallari.github.io/jsdecoder/>. The page analyzes in your browser and sends nothing anywhere.
+
+## What it does
+
+- **Reads what it is given.** A script, an HTML page (inline scripts, `on*` handlers, `javascript:` links, and the external scripts it loads) or a `javascript:` URL.
+- **Deobfuscates statically.** Constant expressions are folded by a small evaluator that models values instead of running code: joined strings, `atob`, `String.fromCharCode`, escapes, array tricks, obfuscator.io string arrays (plain, Base64 and RC4, with rotation), Dean Edwards' packer and JSFuck. Code passed to `eval`, `Function` or a string timer is decoded and analyzed again as a layer, up to five deep.
+- **Finds sinks through disguises.** Aliases (`const e = eval`), indirect calls (`(0, eval)(x)`), computed names (`window['ev' + 'al']`), and `x.constructor.constructor`.
+- **Follows data.** Cookies, storage, form values, keystrokes and clipboard text are tracked by variable name to `fetch`, XHR, `sendBeacon`, WebSocket, image beacons and redirects.
+- **Says how far to trust itself.** `report.verdict.confidence` is `low` when the code could not be parsed or stayed unreadable, and an `opaque-code` finding is raised so that an empty report is not mistaken for a clean one.
 
 ## Library API
 
 ```js
-import { analyze, beautify, decodeStaticStrings } from 'jsdecoder';
+import { analyze, deobfuscate, beautify, decodeStaticStrings, extractIndicators, defang, RULES } from 'jsdecoder';
 
 const report = analyze("fetch('https://example.test/upload', { body: document.cookie });");
-console.log(report.risk, report.findings);
+console.log(report.risk, report.verdict.confidence, report.findings);
 
+const { code, layers } = deobfuscate('window["ev" + "al"](atob("YWxlcnQoMSk="))');
 const formatted = await beautify('const value={answer:42};');
 const decoded = decodeStaticStrings("const payload='SGVsbG8gZnJvbSBzdGF0aWMgZGF0YQ==';");
-console.log(formatted, decoded.decodedStrings);
+console.log(defang('https://evil.example/x')); // hxxps://evil[.]example/x
 ```
 
-`analyze(source, { maxSourceBytes })` returns a JSON-serializable report containing findings, indicators, decoded strings, metadata, and a bounded score. The default source limit is 2 MiB measured as UTF-8 bytes. Metadata contains `sourceBytes`, `parsed`, and `diagnostics`. Each finding has a stable `id`, `severity`, `title`, `description`, and optional `location` and `evidence`. Finding IDs are `dynamic-code-execution`, `script-injection`, `websocket`, `network-request`, `sensitive-browser-data`, `obfuscation`, and `remote-code-execution-chain`. Risk labels are `none`, `low`, `medium`, `high`, and `critical`; a critical label indicates a detected combination of a WebSocket message callback and dynamic execution. These are static signals for review, not proof that code is malicious or safe.
+`analyze(source, { maxSourceBytes })` returns a JSON-serializable report. The default source limit is 2 MiB measured as UTF-8 bytes.
+
+| Field | Contents |
+| --- | --- |
+| `risk`, `score`, `scoreBreakdown` | One of `none`, `low`, `medium`, `high`, `critical`; a score capped at 100; the points each finding added. |
+| `verdict` | `{ confidence: 'high' \| 'medium' \| 'low', reasons }`. How much of the code the rules could read. |
+| `findings` | Each has a stable `id`, `severity`, `title`, `description`, a `location` (first occurrence) and `evidence.occurrences`: up to 50 places, each with `line`, `column`, `start`, `end`, a `snippet`, and for data flow a `detail` such as `cookies → https://… (fetch)`. Positions refer to the text you passed in, including for HTML. An occurrence found inside decoded code carries `layer` and points at the call that ran it. |
+| `deobfuscated` | `{ code, changed, layers }`. The source with everything foldable folded, and each decoded layer as `{ depth, via, line, code }`. |
+| `indicators` | `urls`, `websocketUrls`, `domains`, `ipAddresses`, taken from the source, the deobfuscated code and every layer. |
+| `input` | `{ kind: 'javascript' \| 'html' \| 'javascript-url', scripts, externalScripts }`. |
+| `decodedStrings` | Printable Base64 literals and what they decode to. |
+| `metadata` | `sourceBytes`, `parsed`, `diagnostics`. |
+
+`RULES` is the rule table itself (`severity`, `points`, `category`, `title`, `description`, `example`), exported so that documentation and interfaces can be generated from it.
+
+### Finding IDs
+
+| Category | IDs |
+| --- | --- |
+| Execution | `remote-code-execution-chain` (the only critical one: a WebSocket message handler that reaches an execution sink), `dynamic-code-execution`, `script-injection`, `dom-injection`, `remote-import`, `blob-code-execution` |
+| Data theft | `data-exfiltration`, `form-capture`, `keystroke-capture`, `clipboard-access`, `clipboard-hijack`, `sensitive-browser-data` |
+| Network | `websocket`, `network-request`, `redirect` |
+| Abuse | `wallet-interaction`, `crypto-mining` |
+| Evasion | `anti-debugging`, `fingerprinting`, `obfuscation`, `opaque-code` |
 
 ## CLI
 
@@ -23,15 +57,38 @@ console.log(formatted, decoded.decodedStrings);
 jsdecoder analyze suspicious.js
 jsdecoder analyze suspicious.js --json
 jsdecoder analyze suspicious.js --pretty
+jsdecoder analyze suspicious.js --defang
 jsdecoder analyze suspicious.js --max-bytes 1048576
 cat suspicious.js | jsdecoder analyze - --json
+jsdecoder deobfuscate packed.js
+jsdecoder deobfuscate page.html --json
 jsdecoder beautify input.js
 jsdecoder decode input.js
 jsdecoder decode input.js --json
 ```
 
-Commands read a UTF-8 file or stdin (`-`, also the default). `analyze --json` writes compact JSON and `analyze --pretty` writes indented JSON. They can be combined. The default analyze output is a concise human-readable summary. `beautify` writes formatted source (or the original source if it cannot be formatted). `decode` writes each printable decoded string to stdout; `decode --json` writes a JSON object with `decodedStrings` and `diagnostics`. Diagnostics go to stderr, including in JSON modes, and never include stack traces. A source larger than its configured limit is rejected with exit code 2; usage and read errors exit with code 1; successful commands exit with code 0.
+Commands read a UTF-8 file or stdin (`-`, also the default). `analyze` prints a readable summary with the confidence, each finding's occurrences and the indicators; `--json` writes compact JSON and `--pretty` indented JSON; `--defang` rewrites indicators as `hxxp://` and `[.]` in either format. `deobfuscate` prints the readable source followed by each decoded layer, or the `deobfuscated` object with `--json`. `beautify` writes formatted source (or the original source if it cannot be formatted). `decode` writes each printable decoded string to stdout; `decode --json` writes a JSON object with `decodedStrings` and `diagnostics`. Diagnostics go to stderr, including in JSON modes, and never include stack traces. A source larger than its configured limit is rejected with exit code 2; usage and read errors exit with code 1; successful commands exit with code 0.
+
+## What it misses, and what it over-reports
+
+These are static signals for review, not proof that code is malicious or safe.
+
+**Misses.**
+- Anything that depends on a value known only at run time: a key fetched from a server, the page URL, the date, user input.
+- Custom decoding routines. The evaluator knows the standard library and the encoders listed above; it does not interpret arbitrary functions, loops or control-flow flattening. JJEncode and AAEncode are recognised but not decoded. When this happens the report says so (`opaque-code`, low confidence).
+- Virtual-machine obfuscation, WebAssembly, and code loaded from another URL. External scripts are listed, never fetched.
+- Data that flows through object properties, closures, or across separate scripts. Flow tracking is by variable name within one script.
+
+**Over-reports.**
+- Flow tracking is not path-sensitive: a variable that ever held a cookie is treated as holding it everywhere, so a request may be flagged although the sensitive value was not in it.
+- Any `.value` read counts as a form value, and it is reported only when it leaves for an absolute URL.
+- `dynamic-code-execution`, `network-request` and `sensitive-browser-data` are common in legitimate code. Read them with the destinations and the rest of the report.
+- Bare domains are taken only from string literals and only for well-known top-level domains, so unusual ones are missed unless they appear in a URL.
+
+The test suite keeps both sides honest: `test/corpus.test.js` holds hostile snippets that must be caught, real encoder output under `test/fixtures/encoded/` that must be unpacked, and benign code that must not raise a high finding.
 
 ## Safety boundary
 
-The CLI reads source as UTF-8 text and passes it to static analysis or formatting routines. It does not run the submitted JavaScript. Input is capped at 2 MiB, each decoded literal at 256 KiB, and total decoded output at 1 MiB. Do not treat static-analysis results as a sandbox or as a substitute for reviewing code in a controlled environment.
+Source is read as text and passed to a parser. The deobfuscator never calls `eval`, `Function`, `vm`, a DOM parser, or any host function chosen by the source: it works on its own model of strings, numbers and arrays, with limits on steps, depth, string size and layer count. Analysis that runs out of budget stops and lowers the confidence instead of failing. Input is capped at 2 MiB, each decoded literal at 256 KiB, and total decoded output at 1 MiB.
+
+The web page is served with a Content Security Policy that allows only its own files and forbids every network connection (`connect-src 'none'`). A shared link carries the source in the URL fragment, which browsers do not send to servers. Do not treat static-analysis results as a sandbox or as a substitute for reviewing code in a controlled environment.

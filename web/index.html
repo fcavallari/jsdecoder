@@ -36,12 +36,22 @@
               <span id="status" role="status">Ready</span>
             </div>
             <div class="editor">
-              <textarea id="source" spellcheck="false" autocapitalize="off" autocomplete="off" aria-label="JavaScript source" placeholder="Paste JavaScript here"></textarea>
+              <textarea id="source" spellcheck="false" autocapitalize="off" autocomplete="off" aria-label="JavaScript or HTML source" placeholder="Paste JavaScript, an HTML page or a javascript: URL, or drop a file here"></textarea>
               <span class="scan" aria-hidden="true"></span>
             </div>
             <div class="actions">
               <button id="analyze-button" class="primary" type="button">Analyze</button>
-              <button id="sample-button" class="quiet" type="button">Load the sample</button>
+              <button id="file-button" class="quiet" type="button">Open a file</button>
+              <input id="file-input" type="file" hidden accept=".js,.mjs,.cjs,.html,.htm,.txt,text/*" />
+              <select id="sample-select" class="quiet" aria-label="Load a sample">
+                <option value="">Load a sample</option>
+                <option value="backdoor">WebSocket backdoor</option>
+                <option value="skimmer">Checkout skimmer</option>
+                <option value="string-array">Obfuscated string array</option>
+                <option value="injected-page">Injected HTML page</option>
+                <option value="clipper">Clipboard hijacker</option>
+              </select>
+              <button id="format-button" class="quiet" type="button">Format</button>
               <button id="clear-button" class="quiet" type="button">Clear</button>
               <small>Up to 2 MiB. Read as text, never evaluated.</small>
             </div>
@@ -54,6 +64,11 @@
           <h3>Risk</h3>
           <strong id="risk">No report yet</strong>
           <p><span id="score" class="num"></span><span id="score-note"></span></p>
+          <p id="confidence"></p>
+          <div id="report-actions" class="tools" hidden>
+            <button id="download-report" class="tool" type="button">Download report</button>
+            <button id="share-report" class="tool" type="button">Copy share link</button>
+          </div>
         </article>
 
         <article class="tile findings rise" data-ui>
@@ -61,9 +76,22 @@
           <ul id="findings"></ul>
         </article>
 
+        <article class="tile readable rise" data-ui>
+          <div class="tile-head"><h3>Readable source</h3><span id="readable-count" class="num"></span></div>
+          <div id="readable"></div>
+          <div id="readable-tools" class="tools" hidden>
+            <button id="copy-readable" class="tool" type="button">Copy</button>
+          </div>
+        </article>
+
         <article class="tile indicators rise" data-ui>
           <div class="tile-head"><h3>Indicators</h3><span id="indicators-count" class="num"></span></div>
           <div id="indicators"></div>
+          <div id="indicator-tools" class="tools" hidden>
+            <label class="check"><input id="defang" type="checkbox" /> Defang</label>
+            <button id="copy-indicators" class="tool" type="button">Copy</button>
+            <button id="csv-indicators" class="tool" type="button">Download CSV</button>
+          </div>
         </article>
 
         <article class="tile decoded rise" data-ui>
@@ -73,17 +101,17 @@
       </section>
 
       <section id="signals" class="mosaic" aria-labelledby="signals-title">
-        <div class="tile m-head rise"><h2 id="signals-title">Seven signals, one score</h2><p>Each finding adds its points once. The total stops at 100.</p></div>
+        <div class="tile m-head rise"><h2 id="signals-title">Signals, one score</h2><p>Each finding adds its points once. The total stops at 100.</p></div>
 
         <article class="tile m-chain rise" data-ui>
           <code class="big" aria-hidden="true">socket.onmessage =<br />&nbsp;&nbsp;(e) =&gt; eval(e.data)</code>
           <span class="sev" data-level="critical">critical</span>
-          <div class="cap"><b>Remote code execution chain <span class="num">+70</span></b><span>A WebSocket message callback that calls an execution sink directly. The only critical signal.</span></div>
+          <div class="cap"><b>Remote code execution chain <span class="num">+70</span></b><span>A WebSocket message callback that calls an execution sink, inline or through a named handler. The only critical signal.</span></div>
         </article>
 
         <article class="tile m-dyn rise" data-ui>
           <span class="figure num" aria-hidden="true">+25</span>
-          <div class="cap"><b>Dynamic code execution</b><span>eval, Function, and string timers.</span></div>
+          <div class="cap"><b>Dynamic code execution</b><span>eval, Function and string timers, aliased or spelled out of pieces.</span></div>
         </article>
 
         <article class="tile m-inject rise" data-ui>
@@ -112,8 +140,15 @@
         </article>
       </section>
 
+      <section class="board catalogue" aria-labelledby="catalogue-title">
+        <div class="tile rules rise">
+          <h2 id="catalogue-title">Every rule</h2>
+          <div id="rule-list"></div>
+        </div>
+      </section>
+
       <section id="how" class="grow" aria-labelledby="how-title">
-        <h2 id="how-title" class="rise">Parse, match, score</h2>
+        <h2 id="how-title" class="rise">Parse, fold, match, score</h2>
 
         <div class="stage s1 rise">
           <div class="tile" data-ui>
@@ -132,7 +167,7 @@
   loc  line 5, column 2</code></pre>
           </div>
           <h3>Parsed into a tree</h3>
-          <p>Acorn turns the text into a syntax tree, as a module first and as a script if that fails.</p>
+          <p>Acorn turns the text into a syntax tree. Constant expressions are then folded on paper: joined strings, decoded Base64, string-array lookups, packed and JSFuck payloads.</p>
         </div>
 
         <div class="stage s3 rise">
@@ -145,7 +180,7 @@
             <p class="total"><span>Score</span><b class="num">100/100</b></p>
           </div>
           <h3>Matched and scored</h3>
-          <p>Rules walk the tree for sinks, sockets, storage access and encoded strings. Their points add up to a score and a risk label.</p>
+          <p>Rules walk the tree and every decoded layer for sinks, sockets and data that leaves the page. Their points add up to a score and a risk label.</p>
         </div>
       </section>
 
@@ -158,8 +193,16 @@
               <div><dt><code>jsdecoder analyze suspicious.js</code></dt><dd>A short readable summary</dd></div>
               <div><dt><code>jsdecoder analyze suspicious.js --json</code></dt><dd>Compact JSON</dd></div>
               <div><dt><code>jsdecoder analyze suspicious.js --pretty</code></dt><dd>Indented JSON</dd></div>
+              <div><dt><code>jsdecoder analyze suspicious.js --defang</code></dt><dd>Indicators as hxxp and [.]</dd></div>
               <div><dt><code>jsdecoder analyze suspicious.js --max-bytes 1048576</code></dt><dd>A lower input cap</dd></div>
               <div><dt><code>cat suspicious.js | jsdecoder analyze - --json</code></dt><dd>From stdin</dd></div>
+            </dl>
+          </details>
+          <details name="cli">
+            <summary>Deobfuscate</summary>
+            <dl>
+              <div><dt><code>jsdecoder deobfuscate packed.js</code></dt><dd>Readable source, then each decoded layer</dd></div>
+              <div><dt><code>jsdecoder deobfuscate page.html --json</code></dt><dd>The same as JSON</dd></div>
             </dl>
           </details>
           <details name="cli">
@@ -181,17 +224,19 @@
           </details>
           <details name="cli">
             <summary>As a library</summary>
-            <pre><code>import { analyze, beautify, decodeStaticStrings } from 'jsdecoder';
+            <pre><code>import { analyze, deobfuscate, defang } from 'jsdecoder';
 
 const report = analyze(source);
-console.log(report.risk, report.findings);</code></pre>
+console.log(report.risk, report.verdict.confidence);
+console.log(report.findings, report.deobfuscated.layers);</code></pre>
           </details>
         </div>
 
-        <div class="tile verdict rise">
+        <div class="tile verdict">
           <h2>Evidence, not a verdict</h2>
           <p>Findings are leads for a controlled investigation. They are not proof that a file is malicious, and a clean report is not proof that it is safe.</p>
-          <p>The critical chain is matched lexically: an execution sink inside a WebSocket message callback. It does not follow aliases, so read the source as well as the report.</p>
+          <p>The analyzer folds only what is constant. Values that arrive at run time, custom decoders and virtualised code stay unread; when that happens the report says its confidence is low instead of calling the code clean.</p>
+          <p>Data flow is tracked by variable name within one script, so it can miss a path and can flag a harmless one. Read the source as well as the report.</p>
           <dl class="limits">
             <div><dt>Source</dt><dd class="num">2 MiB</dd></div>
             <div><dt>Each decoded literal</dt><dd class="num">256 KiB</dd></div>

@@ -1,6 +1,6 @@
 import { parse } from 'acorn';
 import { createReport, addFinding } from './report.js';
-import { validateSource } from './source.js';
+import { validateSource } from './validate.js';
 import { extractIndicators } from './indicators.js';
 import { decodeStaticStrings } from './decode.js';
 import { collectFindings, RULES } from './rules.js';

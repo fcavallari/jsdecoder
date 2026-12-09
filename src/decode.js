@@ -1,4 +1,4 @@
-import { validateSource } from './source.js';
+import { validateSource } from './validate.js';
 import { decodeBase64 } from './bytes.js';
 
 const MAX_LITERAL_BYTES = 256 * 1024;

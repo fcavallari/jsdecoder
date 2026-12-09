@@ -2,8 +2,18 @@ import '@fontsource/league-spartan/latin-700.css';
 import '@fontsource/figtree/latin-400.css';
 import '@fontsource/figtree/latin-600.css';
 import './style.css';
-import { analyze } from '../src/index.js';
-import sample from './sample.txt?raw';
+import { analyze } from '../src/analyze.js';
+import { defang } from '../src/indicators.js';
+import { RULES } from '../src/rules.js';
+import backdoor from './samples/websocket-backdoor.txt?raw';
+import skimmer from './samples/skimmer.txt?raw';
+import stringArray from './samples/string-array.txt?raw';
+import injectedPage from './samples/injected-page.txt?raw';
+import clipper from './samples/clipper.txt?raw';
+
+const SAMPLES = { backdoor, skimmer, 'string-array': stringArray, 'injected-page': injectedPage, clipper };
+const MAX_BYTES = 2 * 1024 * 1024;
+const MAX_SHARE = 24000;
 
 const $ = (selector) => document.querySelector(selector);
 const source = $('#source');
@@ -12,18 +22,29 @@ const riskTile = $('.risk');
 const risk = $('#risk');
 const score = $('#score');
 const scoreNote = $('#score-note');
+const confidence = $('#confidence');
 const findings = $('#findings');
 const indicators = $('#indicators');
 const decoded = $('#decoded');
+const readable = $('#readable');
 const editor = $('.editor');
+const reportActions = $('#report-actions');
 
 const SEVERITY_ORDER = ['critical', 'high', 'medium', 'low'];
 const INDICATOR_GROUPS = [
   ['urls', 'URLs'],
   ['websocketUrls', 'WebSocket endpoints'],
-  ['domains', 'Domain-shaped strings'],
+  ['domains', 'Domains'],
   ['ipAddresses', 'IPv4 addresses'],
 ];
+const CONFIDENCE = {
+  high: 'The analyzer could read this code.',
+  medium: 'Part of this code was not evaluated.',
+  low: 'Low confidence: much of this code could not be read.',
+};
+
+let current; // the report on screen, and the exact text it was made from
+let analyzedText = '';
 
 // Everything derived from pasted source is written with textContent only.
 function el(tag, className, text) {
@@ -36,6 +57,13 @@ function el(tag, className, text) {
 const plural = (count, word) => `${count} ${word}${count === 1 ? '' : 's'}`;
 const formatBytes = (bytes) => bytes < 1024 ? `${plural(bytes, 'byte')}` : `${(bytes / 1024).toFixed(1)} KiB`;
 const empty = (text) => el('p', 'empty', text);
+const shown = (value) => ($('#defang').checked ? defang(value) : value);
+
+function say(text, state) {
+  status.textContent = text;
+  if (state) status.dataset.state = state;
+  else delete status.dataset.state;
+}
 
 function renderFindings(report) {
   const points = new Map(report.scoreBreakdown.map((item) => [item.id, item.points]));
@@ -47,7 +75,8 @@ function renderFindings(report) {
     button.type = 'button';
     button.setAttribute('aria-expanded', String(item === open));
     button.setAttribute('aria-controls', `finding-${index}`);
-    const where = item.location ? `line ${item.location.line}:${item.location.column}` : '';
+    const occurrences = item.evidence?.occurrences ?? [];
+    const where = occurrences.length > 1 ? `${occurrences.length} places` : item.location ? `line ${item.location.line}` : '';
     button.append(
       el('span', 'row-title', item.title),
       el('span', 'row-where num', where),
@@ -56,9 +85,28 @@ function renderFindings(report) {
     const severity = el('span', 'sev', item.severity);
     severity.dataset.level = item.severity;
     button.append(severity);
-    const detail = el('p', 'row-detail', item.description);
+    const detail = el('div', 'row-detail');
     detail.id = `finding-${index}`;
-    detail.dataset.where = `${where} · +${points.get(item.id) ?? 0} points`;
+    const text = el('p', '', item.description);
+    text.dataset.where = `${where} · +${points.get(item.id) ?? 0} points`;
+    detail.append(text);
+    if (occurrences.length) {
+      const list = el('ul', 'places');
+      for (const occurrence of occurrences) {
+        const place = el('button', 'place');
+        place.type = 'button';
+        place.dataset.start = occurrence.start;
+        place.dataset.end = occurrence.end;
+        place.title = 'Select this code in the source';
+        const label = occurrence.layer ? `line ${occurrence.line}, decoded layer ${occurrence.layer}` : `line ${occurrence.line}`;
+        place.append(el('span', 'num', label), el('code', '', occurrence.snippet));
+        const entry = el('li');
+        entry.append(place);
+        if (occurrence.detail) entry.append(el('span', 'flow', occurrence.detail));
+        list.append(entry);
+      }
+      detail.append(list);
+    }
     row.append(button, detail);
     row.style.setProperty('--i', index);
     return row;
@@ -73,6 +121,20 @@ function renderFindings(report) {
 }
 
 findings.addEventListener('click', (event) => {
+  const place = event.target.closest('.place');
+  if (place) {
+    // Offsets belong to the text that was analyzed; if it was edited since, analyze again first.
+    if (source.value !== analyzedText) { run(); return; }
+    const start = Number(place.dataset.start);
+    source.focus({ preventScroll: true });
+    source.setSelectionRange(start, Number(place.dataset.end));
+    const line = source.value.slice(0, start).split('\n').length;
+    source.scrollTop = Math.max(0, (line - 4) * parseFloat(getComputedStyle(source).lineHeight));
+    if (source.getBoundingClientRect().top < 0 || source.getBoundingClientRect().bottom > innerHeight) {
+      source.scrollIntoView({ block: 'center', behavior: 'smooth' });
+    }
+    return;
+  }
   const button = event.target.closest('.row-head');
   if (!button) return;
   const wasOpen = button.getAttribute('aria-expanded') === 'true';
@@ -93,15 +155,29 @@ function renderIndicators(report) {
       const list = el('ul');
       list.append(...values.map((value) => {
         const item = el('li');
-        item.append(el('code', '', value));
+        item.append(el('code', '', shown(value)));
         return item;
       }));
       group.append(list);
     }
     return group;
   });
+  if (report.input.externalScripts.length) {
+    const group = el('div', 'group');
+    const head = el('h4');
+    head.append('Scripts loaded by the page', el('span', 'num', String(report.input.externalScripts.length)));
+    const list = el('ul');
+    list.append(...report.input.externalScripts.map((value) => {
+      const item = el('li');
+      item.append(el('code', '', shown(value)));
+      return item;
+    }));
+    group.append(head, list);
+    groups.push(group);
+  }
   indicators.replaceChildren(...groups);
   $('#indicators-count').textContent = String(total);
+  $('#indicator-tools').hidden = total === 0;
 }
 
 function renderDecoded(report) {
@@ -115,6 +191,27 @@ function renderDecoded(report) {
   $('#decoded-count').textContent = items.length ? String(items.length) : '';
 }
 
+function renderReadable(report) {
+  const { code, changed, layers } = report.deobfuscated;
+  const blocks = [];
+  if (changed) {
+    const block = el('div', 'layer');
+    block.append(el('h4', '', report.input.kind === 'html' ? 'Scripts found in the page' : 'Source with strings and lookups resolved'));
+    block.append(el('pre', '', code));
+    blocks.push(block);
+  }
+  for (const layer of layers) {
+    const block = el('div', 'layer');
+    block.append(el('h4', '', `Code passed to ${layer.via} on line ${layer.line}`));
+    block.append(el('pre', '', layer.code));
+    blocks.push(block);
+  }
+  readable.replaceChildren(...blocks);
+  if (!blocks.length) readable.replaceChildren(empty('Nothing was hidden: no folded strings, resolved lookups or code built at run time.'));
+  $('#readable-count').textContent = layers.length ? plural(layers.length, 'decoded layer') : '';
+  $('#readable-tools').hidden = !blocks.length;
+}
+
 function renderRisk(report) {
   const raw = report.scoreBreakdown.reduce((sum, item) => sum + item.points, 0);
   risk.textContent = report.risk;
@@ -123,63 +220,216 @@ function renderRisk(report) {
   score.textContent = `${report.score}/100`;
   scoreNote.textContent = raw > 100 ? ` · ${raw} points, capped at 100`
     : report.findings.length ? ` · from ${plural(report.findings.length, 'finding')}` : '';
+  confidence.replaceChildren(el('b', '', CONFIDENCE[report.verdict.confidence]),
+    ...report.verdict.reasons.map((reason) => el('span', '', reason)));
+  if (report.verdict.confidence === 'high' && report.risk === 'none') {
+    confidence.append(el('span', '', 'No rule matched. That is not proof the code is safe.'));
+  }
+  confidence.dataset.level = report.verdict.confidence;
 }
 
 function showEmpty() {
+  current = undefined;
   risk.textContent = 'No report yet';
   delete risk.dataset.level;
   riskTile.dataset.level = 'none';
   score.textContent = '';
   scoreNote.textContent = '';
+  confidence.replaceChildren();
   findings.replaceChildren(el('li', 'empty', 'Nothing analyzed yet. Paste a script and press Analyze.'));
   indicators.replaceChildren(empty('URLs, endpoints and addresses found in the text are listed here.'));
   decoded.replaceChildren(empty('Printable Base64 literals are decoded here.'));
-  for (const id of ['findings-count', 'indicators-count', 'decoded-count']) $(`#${id}`).textContent = '';
+  readable.replaceChildren(empty('Folded strings, resolved lookups and code built at run time are shown here.'));
+  for (const id of ['findings-count', 'indicators-count', 'decoded-count', 'readable-count']) $(`#${id}`).textContent = '';
+  for (const id of ['indicator-tools', 'readable-tools']) $(`#${id}`).hidden = true;
+  reportActions.hidden = true;
 }
 
 function run() {
   if (!source.value.trim()) {
     showEmpty();
-    status.textContent = 'Nothing to analyze yet';
-    delete status.dataset.state;
+    say('Nothing to analyze yet');
     return;
   }
   try {
     const report = analyze(source.value);
+    current = report;
+    analyzedText = source.value;
     renderRisk(report);
     renderFindings(report);
     renderIndicators(report);
     renderDecoded(report);
-    const parsed = report.metadata.parsed ? 'Parsed' : report.metadata.diagnostics.at(-1) ?? 'Not parsed';
-    status.textContent = `${parsed} · ${formatBytes(report.metadata.sourceBytes)} · ${plural(report.findings.length, 'finding')}`;
-    status.dataset.state = report.metadata.parsed ? 'ok' : 'error';
+    renderReadable(report);
+    reportActions.hidden = false;
+    const kind = report.input.kind === 'html' ? `HTML with ${plural(report.input.scripts, 'script')}`
+      : report.input.kind === 'javascript-url' ? 'javascript: URL' : 'Parsed';
+    const parsed = report.metadata.parsed ? kind : report.metadata.diagnostics.at(-1) ?? 'Not parsed';
+    say(`${parsed} · ${formatBytes(report.metadata.sourceBytes)} · ${plural(report.findings.length, 'finding')}`,
+      report.metadata.parsed ? 'ok' : 'error');
     editor.classList.remove('scanning');
     void editor.offsetWidth;
     editor.classList.add('scanning');
   } catch (error) {
     // Never leave a previous script's report beside a failed run.
     showEmpty();
-    status.textContent = error.message;
-    status.dataset.state = 'error';
+    say(error.message, 'error');
   }
 }
 
+function load(text) {
+  source.value = text;
+  source.scrollTop = 0;
+  run();
+}
+
+async function readFile(file) {
+  if (!file) return;
+  if (file.size > MAX_BYTES) { showEmpty(); say(`${file.name} is over the 2 MiB limit`, 'error'); return; }
+  load(await file.text());
+}
+
+function download(name, type, text) {
+  const link = document.createElement('a');
+  link.href = URL.createObjectURL(new Blob([text], { type }));
+  link.download = name;
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+}
+
+async function copy(text, done) {
+  try {
+    await navigator.clipboard.writeText(text);
+    say(done, 'ok');
+  } catch {
+    say('The browser did not allow copying', 'error');
+  }
+}
+
+function indicatorRows() {
+  const rows = [];
+  for (const [key, label] of INDICATOR_GROUPS) for (const value of current.indicators[key]) rows.push([label, shown(value)]);
+  for (const value of current.input.externalScripts) rows.push(['Scripts loaded by the page', shown(value)]);
+  return rows;
+}
+
+// A shared link carries the source in the fragment, which browsers never send to a server.
+async function pack(text) {
+  const stream = new Blob([text]).stream().pipeThrough(new CompressionStream('deflate-raw'));
+  const bytes = new Uint8Array(await new Response(stream).arrayBuffer());
+  let binary = '';
+  for (const byte of bytes) binary += String.fromCharCode(byte);
+  return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+async function unpack(packed) {
+  const binary = atob(packed.replace(/-/g, '+').replace(/_/g, '/'));
+  const bytes = Uint8Array.from(binary, (char) => char.charCodeAt(0));
+  const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream('deflate-raw'));
+  const reader = stream.getReader();
+  const chunks = [];
+  let size = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    size += value.length;
+    if (size > MAX_BYTES) { await reader.cancel(); throw new RangeError('The shared source is over the 2 MiB limit'); }
+    chunks.push(value);
+  }
+  return new TextDecoder().decode(await new Blob(chunks).arrayBuffer());
+}
+
 $('#analyze-button').addEventListener('click', run);
-$('#sample-button').addEventListener('click', () => { source.value = sample; run(); });
+$('#sample-select').addEventListener('change', (event) => {
+  if (SAMPLES[event.target.value]) load(SAMPLES[event.target.value]);
+  event.target.value = '';
+});
 $('#clear-button').addEventListener('click', () => {
   source.value = '';
   showEmpty();
-  status.textContent = 'Ready';
-  delete status.dataset.state;
+  say('Ready');
+  history.replaceState(null, '', location.pathname);
   source.focus();
+});
+$('#file-button').addEventListener('click', () => $('#file-input').click());
+$('#file-input').addEventListener('change', (event) => { readFile(event.target.files[0]); event.target.value = ''; });
+editor.addEventListener('dragover', (event) => { event.preventDefault(); editor.classList.add('dropping'); });
+editor.addEventListener('dragleave', () => editor.classList.remove('dropping'));
+editor.addEventListener('drop', (event) => {
+  event.preventDefault();
+  editor.classList.remove('dropping');
+  readFile(event.dataTransfer.files[0]);
+});
+$('#format-button').addEventListener('click', async () => {
+  if (!source.value.trim()) return;
+  say('Formatting');
+  try {
+    // The formatter is large, so it is fetched only when asked for. It parses the text; it does not run it.
+    const [prettier, babel, estree, html] = await Promise.all([
+      import('prettier/standalone'), import('prettier/plugins/babel'), import('prettier/plugins/estree'), import('prettier/plugins/html'),
+    ]);
+    const parser = current?.input.kind === 'html' ? 'html' : 'babel';
+    load(await prettier.format(source.value, { parser, plugins: [babel, estree, html], printWidth: 100 }));
+  } catch {
+    say('This source could not be formatted', 'error');
+  }
 });
 source.addEventListener('keydown', (event) => {
   if (event.key === 'Enter' && (event.metaKey || event.ctrlKey)) run();
 });
 
-// The board opens on a real report: the bundled sample, analyzed in this browser.
-source.value = sample;
-run();
+$('#defang').addEventListener('change', () => { if (current) renderIndicators(current); });
+$('#copy-indicators').addEventListener('click', () => {
+  copy(indicatorRows().map((row) => row[1]).join('\n'), 'Indicators copied');
+});
+$('#csv-indicators').addEventListener('click', () => {
+  const cell = (value) => `"${String(value).replace(/"/g, '""').replace(/^([=+\-@])/, "'$1")}"`;
+  download('jsdecoder-indicators.csv', 'text/csv',
+    [['type', 'value'], ...indicatorRows()].map((row) => row.map(cell).join(',')).join('\r\n'));
+});
+$('#copy-readable').addEventListener('click', () => {
+  const { code, changed, layers } = current.deobfuscated;
+  copy([changed ? code : '', ...layers.map((layer) => `// via ${layer.via}, line ${layer.line}\n${layer.code}`)].filter(Boolean).join('\n\n'),
+    'Readable source copied');
+});
+$('#download-report').addEventListener('click', () => {
+  download('jsdecoder-report.json', 'application/json', JSON.stringify(current, null, 2));
+});
+$('#share-report').addEventListener('click', async () => {
+  if (!('CompressionStream' in window)) { say('This browser cannot build share links', 'error'); return; }
+  const packed = await pack(analyzedText);
+  if (packed.length > MAX_SHARE) { say('This source is too large for a link. Download the report instead.', 'error'); return; }
+  history.replaceState(null, '', `#src=${packed}`);
+  copy(location.href, 'Link copied. The source travels inside the link and is never uploaded.');
+});
+
+// Rules are listed from the analyzer's own table, so the page cannot drift from the code.
+const ruleList = $('#rule-list');
+const ids = Object.keys(RULES);
+$('#signals-title').textContent = `${ids.length} signals, one score`;
+ruleList.replaceChildren(...[...new Set(ids.map((id) => RULES[id].category))].map((category) => {
+  const group = el('div', 'rule-group');
+  group.append(el('h3', '', category));
+  const list = el('ul');
+  for (const id of ids.filter((item) => RULES[item].category === category)) {
+    const rule = RULES[id];
+    const item = el('li');
+    const head = el('div', 'rule-head');
+    const severity = el('span', 'sev', rule.severity);
+    severity.dataset.level = rule.severity;
+    head.append(el('b', '', rule.title), el('span', 'num', `+${rule.points}`), severity);
+    item.append(head, el('p', '', rule.description), el('code', '', rule.example));
+    list.append(item);
+  }
+  group.append(list);
+  return group;
+}));
+
+// The board opens on a real report: a shared one if the link carries it, otherwise the bundled sample.
+const shared = /^#src=([\w-]+)$/.exec(location.hash);
+if (shared && 'DecompressionStream' in window) {
+  unpack(shared[1]).then(load, () => { load(backdoor); say('The shared link could not be read; showing the sample', 'error'); });
+} else {
+  load(backdoor);
+}
 
 // Motion is switched on from here, so nothing is ever hidden if this script fails.
 document.documentElement.classList.add('motion');

