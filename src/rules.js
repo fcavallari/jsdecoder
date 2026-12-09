@@ -107,8 +107,11 @@ export function collectFindings(ast, source, evaluator, locate) {
   };
 
   const documentObject = (node) => browserObject(node, 'document');
-  const scriptCreation = (node) => node?.type === 'CallExpression' &&
-    property(node.callee) === 'createElement' && documentObject(node.callee.object) &&
+  // With the chain of enclosing nodes, a second name for the document counts too: var d = document, or
+  // the parameter of a function called on the spot with it, which is how packed loaders receive it.
+  const scriptCreation = (node, ancestors) => node?.type === 'CallExpression' &&
+    property(node.callee) === 'createElement' &&
+    (documentObject(node.callee.object) || Boolean(ancestors && boundDocument(node.callee.object, ancestors))) &&
     (literal(node.arguments[0], 'script') || evaluator.string(node.arguments[0]) === 'script');
   const nativeCallee = (node) => name(node) ?? undefined;
   const sinkName = (callee) => {
@@ -180,10 +183,33 @@ export function collectFindings(ast, source, evaluator, locate) {
     const changes = firstReassignment.get(resolved.scope)?.get(identifier);
     return !ancestors.filter(isExecutionScope).some((scope) => (changes?.get(scope) ?? Infinity) < node.start);
   };
+  const assignmentsTo = new Map();
+  // (function (d) { ... })(document): the parameter is the document inside the function.
+  const bindParameters = (node, _state, ancestors) => {
+    const call = ancestors.at(-2);
+    const immediate = call?.type === 'CallExpression' && call.callee === node;
+    node.params.forEach((param, index) => bind(node, param, immediate && documentObject(call.arguments[index]) ? { document: true } : false));
+  };
   const boundSocket = boundAs('websocket');
   const boundScript = boundAs('script');
+  const boundDocument = boundAs('document');
+  // element = document.createElement('script') with no declaration: a parameter or a global reused as
+  // the variable. The name holds a script element when the last value assigned to it before this
+  // point, in the same scope, is one.
+  const assignedScript = (node, ancestors) => {
+    const identifier = name(node);
+    if (!identifier) return false;
+    const scope = resolveBinding(identifier, ancestors)?.scope;
+    let latest;
+    for (const assignment of assignmentsTo.get(identifier) ?? []) {
+      if (assignment.start >= node.start || (latest && assignment.start < latest.start)) continue;
+      if (!('scope' in assignment)) assignment.scope = resolveBinding(identifier, assignment.ancestors)?.scope;
+      if (assignment.scope === scope) latest = assignment;
+    }
+    return Boolean(latest) && scriptCreation(latest.right, latest.ancestors);
+  };
   const websocketReceiver = (node, ancestors) => isNew(node, 'WebSocket') || boundSocket(node, ancestors);
-  const scriptReceiver = (node, ancestors) => scriptCreation(node) || boundScript(node, ancestors);
+  const scriptReceiver = (node, ancestors) => scriptCreation(node, ancestors) || boundScript(node, ancestors) || assignedScript(node, ancestors);
 
   const blobUrl = (node, depth = 0) => {
     if (!node || depth > 3) return false;
@@ -199,16 +225,21 @@ export function collectFindings(ast, source, evaluator, locate) {
   ancestor(ast, {
     VariableDeclarator(node, _state, ancestors) {
       const declaration = ancestors.at(-2);
+      const chain = ancestors.slice(0, -1);
+      // Whether it is a script element is asked later: the names in scope are not all bound yet.
       bind(scopeOf(ancestors.slice(0, -2), declaration.kind !== 'var'), node.id,
-        { websocket: isNew(node.init, 'WebSocket'), script: scriptCreation(node.init) });
+        { websocket: isNew(node.init, 'WebSocket'), document: documentObject(node.init), get script() { return scriptCreation(node.init, chain); } });
     },
     AssignmentExpression(node, _state, ancestors) {
       if (!name(node.left)) return;
-      assignments.push({ identifier: node.left.name, start: node.start, ancestors: ancestors.slice(0, -1) });
+      const assignment = { identifier: node.left.name, start: node.start, right: node.right, ancestors: ancestors.slice(0, -1) };
+      assignments.push(assignment);
+      if (!assignmentsTo.has(assignment.identifier)) assignmentsTo.set(assignment.identifier, []);
+      assignmentsTo.get(assignment.identifier).push(assignment);
     },
     FunctionDeclaration(node) { for (const param of node.params) bind(node, param, false); },
-    FunctionExpression(node) { for (const param of node.params) bind(node, param, false); },
-    ArrowFunctionExpression(node) { for (const param of node.params) bind(node, param, false); },
+    FunctionExpression: bindParameters,
+    ArrowFunctionExpression: bindParameters,
   });
 
   for (const assignment of assignments) {
