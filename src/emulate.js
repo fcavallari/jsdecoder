@@ -1,0 +1,284 @@
+// Opt-in dynamic analysis. The sample is run by QuickJS, a JavaScript interpreter compiled to WebAssembly,
+// inside a pretend browser (guest.js). The guest has its own heap and no bindings to this process or page:
+// the two functions it can call take strings and return strings. What it records is treated as data and
+// given to the static analyzer; nothing the guest produces is ever evaluated on the host.
+//
+// The interpreter polls its deadline only between interpreted steps, so one long native operation can
+// overrun it. Callers who need a hard bound run this in a worker they can terminate (the CLI and the
+// page both do).
+import { parse } from 'acorn';
+import { ancestor } from 'acorn-walk';
+import { newQuickJSWASMModuleFromVariant } from 'quickjs-emscripten-core';
+import variant from '#quickjs-variant';
+import { analyze } from './analyze.js';
+import { extractScripts } from './html.js';
+import { validateSource } from './validate.js';
+import { GUEST_ENVIRONMENT } from './guest.js';
+
+const DEFAULTS = { timeoutMs: 2000, memoryBytes: 64 * 1024 * 1024, stackBytes: 160 * 1024 };
+// QuickJS's own limit counts about eight bytes per allocation in this build, so it bounds the number of
+// objects rather than their size. The real bound is on the growth of the WebAssembly memory, see below.
+const ALLOCATION_LIMIT = 48 * 1024 * 1024;
+const MAX_EVENTS = 500;
+const MAX_FIELD = 64 * 1024;
+const MAX_RECORDED = 2 * 1024 * 1024;
+const MAX_INSTRUMENTED = 8 * 1024 * 1024;
+const DRAIN_ROUNDS = 30;
+const FIELDS = ['url', 'method', 'body', 'code', 'html'];
+const KINDS = new Set(['eval', 'Function', 'timer', 'fetch', 'xhr', 'beacon', 'websocket', 'websocket-send', 'worker',
+  'image', 'script', 'frame', 'markup', 'document.write', 'redirect', 'clipboard-write']);
+
+/**
+ * Rewrites mentions of eval so the guest can record what is evaluated without changing what it means.
+ * A direct call keeps its callee, so it still sees local variables: eval(x) becomes eval(__jsd_e(x)).
+ * Any other reference becomes the recording indirect eval. The text is only parsed here, never run.
+ */
+export function instrument(code) {
+  if (typeof code !== 'string' || !code.includes('eval')) return code;
+  let ast;
+  try {
+    ast = parse(code, { ecmaVersion: 'latest', sourceType: 'script', allowReturnOutsideFunction: true, allowHashBang: true });
+  } catch {
+    return code;
+  }
+  const edits = [];
+  const direct = new Set();
+  try {
+    ancestor(ast, {
+      CallExpression(node) {
+        if (node.callee.type !== 'Identifier' || node.callee.name !== 'eval' || !node.arguments.length) return;
+        if (node.arguments[0].type === 'SpreadElement') return;
+        direct.add(node.callee);
+        edits.push({ at: node.arguments[0].start, text: '__jsd_e(' }, { at: node.arguments[0].end, text: ')' });
+      },
+      Identifier(node, _state, ancestors) {
+        if (node.name !== 'eval' || direct.has(node)) return;
+        const parent = ancestors.at(-2);
+        if (parent?.type === 'CallExpression' && parent.callee === node && parent.arguments.length) return;
+        if (['VariableDeclarator', 'FunctionDeclaration', 'FunctionExpression', 'ArrowFunctionExpression', 'AssignmentPattern', 'RestElement', 'ArrayPattern', 'CatchClause'].includes(parent?.type) && parent.init !== node && parent.right !== node) return;
+        if (parent?.type === 'Property' && parent.shorthand) { edits.push({ at: node.end, text: ': __jsd_ie' }); return; }
+        if (parent?.type === 'AssignmentExpression' && parent.left === node) return;
+        edits.push({ at: node.start, end: node.end, text: '__jsd_ie' });
+      },
+    });
+  } catch {
+    return code;
+  }
+  if (!edits.length) return code;
+  edits.sort((a, b) => a.at - b.at || (a.text === ')' ? -1 : 1));
+  let out = '';
+  let cursor = 0;
+  for (const edit of edits) {
+    if (edit.at < cursor) return code;
+    out += code.slice(cursor, edit.at) + edit.text;
+    cursor = edit.end ?? edit.at;
+  }
+  return out + code.slice(cursor);
+}
+
+/**
+ * Runs source in the sandbox and returns what it tried to do.
+ * `source` is one script, or a list of scripts that share one page.
+ */
+export async function emulate(source, options = {}) {
+  const scripts = Array.isArray(source) ? source : [source];
+  for (const script of scripts) validateSource(script, options);
+  const { timeoutMs, memoryBytes, stackBytes } = { ...DEFAULTS, ...options };
+  const result = { ran: true, stopped: 'completed', truncated: false, events: [], diagnostics: [] };
+  let recorded = 0;
+  let instrumented = 0;
+  let halted; // set by the host when it interrupts the guest; the guest cannot fake it
+  const seen = new Set(); // anti-debugging loops repeat one action thousands of times; keep each once
+  let runtime;
+  let context;
+  try {
+    // A fresh interpreter instance for every run: nothing carries over, and its memory is released after.
+    const QuickJS = await newQuickJSWASMModuleFromVariant(variant);
+    const memory = QuickJS.getWasmMemory();
+    const deadline = Date.now() + timeoutMs;
+    const ceiling = memory.buffer.byteLength + memoryBytes;
+    // The interpreter asks the host to enlarge its memory. Refusing here is a hard cap that holds even
+    // inside one native operation, where the deadline below is not polled.
+    const grow = memory.grow;
+    memory.grow = function (pages) {
+      if (this.buffer.byteLength + pages * 65536 > ceiling) {
+        halted ??= 'memory';
+        throw new RangeError('sandbox memory cap reached');
+      }
+      return grow.call(this, pages);
+    };
+    const overBudget = () => {
+      if (Date.now() > deadline) halted ??= 'timeout';
+      return Boolean(halted);
+    };
+    runtime = QuickJS.newRuntime();
+    runtime.setMemoryLimit(ALLOCATION_LIMIT);
+    runtime.setMaxStackSize(stackBytes);
+    runtime.setInterruptHandler(overBudget);
+    context = runtime.newContext();
+
+    // The guest's two doors. Arguments are copied out as strings; one is parsed as JSON data, the other
+    // as JavaScript syntax. Neither is evaluated.
+    const record = context.newFunction('record', (kindHandle, jsonHandle) => {
+      let fields;
+      try {
+        const kind = context.getString(kindHandle);
+        if (!KINDS.has(kind)) return;
+        const json = context.getString(jsonHandle);
+        if (seen.has(json)) return;
+        if (result.events.length >= MAX_EVENTS || recorded >= MAX_RECORDED) { result.truncated = true; return; }
+        if (seen.size < 2000) seen.add(json);
+        fields = JSON.parse(json);
+        const event = { kind };
+        for (const name of FIELDS) {
+          if (typeof fields[name] !== 'string') continue;
+          event[name] = fields[name].slice(0, MAX_FIELD);
+          recorded += event[name].length;
+        }
+        event.sensitive = Array.isArray(fields.sensitive)
+          ? fields.sensitive.filter((item) => ['cookie', 'storage', 'form', 'clipboard', 'keys'].includes(item)) : [];
+        result.events.push(event);
+      } catch { /* a malformed record is dropped */ }
+    });
+    const prepare = context.newFunction('instrument', (codeHandle) => {
+      try {
+        const code = context.getString(codeHandle);
+        instrumented += code.length;
+        if (instrumented > MAX_INSTRUMENTED || overBudget()) return context.newString(code);
+        return context.newString(instrument(code));
+      } catch {
+        return context.undefined;
+      }
+    });
+
+    const fail = (error) => {
+      if (halted) { result.stopped = halted; return true; }
+      const message = `${error?.name ?? ''} ${error?.message ?? error}`.trim();
+      if (result.stopped === 'completed') result.stopped = 'error';
+      if (result.diagnostics.length < 10) result.diagnostics.push(`guest error: ${message.slice(0, 200) || 'unknown'}`);
+      return false;
+    };
+    const evaluate = (code, name) => {
+      const outcome = context.evalCode(code, name);
+      if (outcome.error) {
+        let error;
+        try { error = context.dump(outcome.error); } catch { error = 'unreadable error'; }
+        outcome.error.dispose();
+        return { fatal: fail(error) };
+      }
+      return { value: outcome.value };
+    };
+
+    const setup = evaluate(GUEST_ENVIRONMENT, 'environment.js');
+    if (!setup.value) throw new Error('the sandbox environment did not start');
+    const made = context.callFunction(setup.value, context.undefined, record, prepare);
+    setup.value.dispose();
+    record.dispose();
+    prepare.dispose();
+    const drain = context.unwrapResult(made);
+
+    let fatal = false;
+    for (const [index, script] of scripts.entries()) {
+      if (fatal) break;
+      const run = evaluate(instrument(script), `script-${index + 1}.js`);
+      run.value?.dispose();
+      fatal = Boolean(run.fatal);
+    }
+    // Timers, listeners and promise callbacks: give each a turn, a bounded number of times.
+    for (let round = 0; round < DRAIN_ROUNDS && !fatal; round++) {
+      const jobs = runtime.executePendingJobs(1000);
+      if (jobs.error) { fatal = fail(context.dump(jobs.error)); jobs.error.dispose(); }
+      if (fatal) break;
+      const limit = context.newNumber(40);
+      const left = context.callFunction(drain, context.undefined, limit);
+      limit.dispose();
+      if (left.error) { fatal = fail(context.dump(left.error)); left.error.dispose(); break; }
+      const waiting = context.getNumber(left.value);
+      left.value.dispose();
+      if (!waiting && !runtime.hasPendingJob()) break;
+    }
+    drain.dispose();
+  } catch (error) {
+    if (halted) result.stopped = halted;
+    else {
+      result.stopped = 'error';
+      result.diagnostics.push(`sandbox error: ${String(error?.message ?? error).slice(0, 200)}`);
+    }
+  } finally {
+    // An interrupted or exhausted guest may not tear down cleanly. The instance is dropped either way.
+    try { context?.dispose(); runtime?.dispose(); } catch { /* released with the instance */ }
+  }
+  return result;
+}
+
+const quote = (value) => JSON.stringify(value ?? '');
+const SOURCES = {
+  cookie: 'document.cookie',
+  storage: 'localStorage.getItem("item")',
+  form: 'document.querySelector("input").value',
+  keys: 'document.querySelector("input").value',
+  clipboard: 'navigator.clipboard.readText()',
+};
+const carried = (event) => event.sensitive.map((kind) => SOURCES[kind]).filter((item, index, all) => all.indexOf(item) === index);
+
+/** Describes each recorded action as a line of plain JavaScript text for the static rules to read. */
+export function describeEvents(events) {
+  const observed = [];
+  const add = (via, code) => observed.push({ via: `emulated ${via}`, code });
+  for (const event of events) {
+    const data = carried(event);
+    const payload = [...data, ...(event.body ? [quote(event.body)] : [])].join(' + ') || '""';
+    switch (event.kind) {
+      case 'eval': case 'Function': case 'timer':
+        add(event.kind, event.code);
+        break;
+      case 'fetch': case 'xhr': case 'beacon':
+        add('request', `fetch(${quote(event.url)}, { method: ${quote(event.method || 'GET')}, body: ${payload} });`);
+        break;
+      case 'websocket':
+        add('socket', `new WebSocket(${quote(event.url)});`);
+        break;
+      case 'websocket-send':
+        add('socket', `var socket = new WebSocket(${quote(event.url)}); socket.send(${payload});`);
+        break;
+      case 'image': case 'frame':
+        add('beacon', `new Image().src = ${[quote(event.url), ...data].join(' + ')};`);
+        break;
+      case 'script': case 'worker':
+        add('script', `document.head.insertAdjacentHTML("beforeend", ${quote(`<script src="${event.url}"></script>`)});`);
+        break;
+      case 'markup': case 'document.write':
+        add('markup', `document.write(${quote(event.html)});`);
+        for (const chunk of extractScripts(event.html ?? '').chunks) add('markup', chunk.code);
+        break;
+      case 'redirect':
+        add('redirect', `location.href = ${[quote(event.url), ...(data.length ? data : ['""'])].join(' + ')};`);
+        break;
+      default:
+        break;
+    }
+  }
+  return observed;
+}
+
+/** Static analysis, plus one sandboxed run whose observations are analyzed as extra layers. */
+export async function analyzeWithEmulation(source, options = {}) {
+  const first = analyze(source, options);
+  const scripts = first.input.kind === 'javascript' ? [source] : extractScripts(source).chunks.map((chunk) => chunk.code);
+  const emulation = scripts.length ? await emulate(scripts, options)
+    : { ran: false, stopped: 'completed', truncated: false, events: [], diagnostics: ['no script to run'] };
+  const report = analyze(source, { ...options, observed: describeEvents(emulation.events) });
+  report.emulation = emulation;
+  const { reasons } = report.verdict;
+  const seenActions = `${emulation.events.length} action${emulation.events.length === 1 ? '' : 's'}`;
+  if (emulation.stopped === 'timeout') reasons.push('Emulation ran out of time; later behaviour was not seen.');
+  if (emulation.stopped === 'memory') reasons.push('Emulation ran out of memory; later behaviour was not seen.');
+  if (emulation.stopped === 'error') reasons.push(`The sample stopped with an error in the sandbox (${emulation.diagnostics[0] ?? 'unknown'}); later behaviour was not seen.`);
+  if (emulation.truncated) reasons.push('The sandbox recorded more actions than it keeps; the list is cut short.');
+  if (report.verdict.confidence === 'low' && emulation.events.length) {
+    // Seeing some behaviour is better than none, but only a clean run says the visible path was followed to its end.
+    if (emulation.stopped === 'completed') report.verdict.confidence = 'medium';
+    reasons.push(`Emulation observed ${seenActions}. Code that did not run in the sandbox is still unread.`);
+  }
+  return report;
+}

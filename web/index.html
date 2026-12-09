@@ -4,7 +4,7 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>JSDecoder — Static JavaScript analysis</title>
-    <meta name="description" content="Analyze suspicious JavaScript locally in your browser. Nothing is uploaded and nothing is executed." />
+    <meta name="description" content="Analyze suspicious JavaScript locally in your browser. Nothing is uploaded, and code runs only on request, inside a sandboxed interpreter." />
     <meta name="theme-color" content="#0f1f10" />
     <script type="module" src="/main.js"></script>
   </head>
@@ -24,7 +24,7 @@
         <div class="tile statement rise">
           <p>Reads hostile JavaScript without running it.</p>
           <div class="note">
-            <p>Paste a script and the board fills with evidence: sinks, sockets, encoded strings and where they sit. Your code stays in this browser. No uploads, no execution.</p>
+            <p>Paste a script and the board fills with evidence: sinks, sockets, encoded strings and where they sit. Your code stays in this browser and is never uploaded. It runs only if you press Emulate, and then only inside a sandbox.</p>
             <a class="primary dark" href="#analyze">Analyze a script</a>
           </div>
         </div>
@@ -41,6 +41,7 @@
             </div>
             <div class="actions">
               <button id="analyze-button" class="primary" type="button">Analyze</button>
+              <button id="emulate-button" class="quiet" type="button">Emulate</button>
               <button id="file-button" class="quiet" type="button">Open a file</button>
               <input id="file-input" type="file" hidden accept=".js,.mjs,.cjs,.html,.htm,.txt,text/*" />
               <select id="sample-select" class="quiet" aria-label="Load a sample">
@@ -50,10 +51,11 @@
                 <option value="string-array">Obfuscated string array</option>
                 <option value="injected-page">Injected HTML page</option>
                 <option value="clipper">Clipboard hijacker</option>
+                <option value="runtime-key">Run-time keyed loader</option>
               </select>
               <button id="format-button" class="quiet" type="button">Format</button>
               <button id="clear-button" class="quiet" type="button">Clear</button>
-              <small>Up to 2 MiB. Read as text, never evaluated.</small>
+              <small>Up to 2 MiB. Analyze only reads the text. Emulate also runs it, inside a sandboxed interpreter.</small>
             </div>
           </div>
         </section>
@@ -99,6 +101,12 @@
           <div id="decoded"></div>
         </article>
       </section>
+
+      <div class="guide">
+      <div class="guide-open">
+        <h2>How it decides</h2>
+        <p>Your report ends above. From here down is the manual: what gets scored, every rule, and how a script is read.</p>
+      </div>
 
       <section id="signals" class="mosaic" aria-labelledby="signals-title">
         <div class="tile m-head rise"><h2 id="signals-title">Signals, one score</h2><p>Each finding adds its points once. The total stops at 100.</p></div>
@@ -155,7 +163,7 @@
             <pre><code>eval(payload);</code></pre>
           </div>
           <h3>Read as text</h3>
-          <p>The source is a string of at most 2 MiB. It is never imported, evaluated or run.</p>
+          <p>The source is a string of at most 2 MiB. Your browser never imports, evaluates or runs it.</p>
         </div>
 
         <div class="stage s2 rise">
@@ -194,6 +202,7 @@
               <div><dt><code>jsdecoder analyze suspicious.js --json</code></dt><dd>Compact JSON</dd></div>
               <div><dt><code>jsdecoder analyze suspicious.js --pretty</code></dt><dd>Indented JSON</dd></div>
               <div><dt><code>jsdecoder analyze suspicious.js --defang</code></dt><dd>Indicators as hxxp and [.]</dd></div>
+              <div><dt><code>jsdecoder analyze suspicious.js --emulate</code></dt><dd>Also run it in the sandbox</dd></div>
               <div><dt><code>jsdecoder analyze suspicious.js --max-bytes 1048576</code></dt><dd>A lower input cap</dd></div>
               <div><dt><code>cat suspicious.js | jsdecoder analyze - --json</code></dt><dd>From stdin</dd></div>
             </dl>
@@ -237,6 +246,7 @@ console.log(report.findings, report.deobfuscated.layers);</code></pre>
           <p>Findings are leads for a controlled investigation. They are not proof that a file is malicious, and a clean report is not proof that it is safe.</p>
           <p>The analyzer folds only what is constant. Values that arrive at run time, custom decoders and virtualised code stay unread; when that happens the report says its confidence is low instead of calling the code clean.</p>
           <p>Data flow is tracked by variable name within one script, so it can miss a path and can flag a harmless one. Read the source as well as the report.</p>
+          <p>Emulate runs the sample in QuickJS, a separate JavaScript interpreter compiled to WebAssembly, against a pretend browser. It cannot reach this page, your files or the network. It runs the code once for up to two seconds and calls every callback it is handed, click and error handlers included, so it shows what ran there, not what a real visit would do. A value the page never defined appears as {unknown:name}.</p>
           <dl class="limits">
             <div><dt>Source</dt><dd class="num">2 MiB</dd></div>
             <div><dt>Each decoded literal</dt><dd class="num">256 KiB</dd></div>
@@ -244,6 +254,7 @@ console.log(report.findings, report.deobfuscated.layers);</code></pre>
           </dl>
         </div>
       </section>
+      </div>
     </main>
 
     <footer>

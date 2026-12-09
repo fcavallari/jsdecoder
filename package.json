@@ -6,7 +6,14 @@
     "node": ">=20"
   },
   "exports": {
-    ".": "./src/index.js"
+    ".": "./src/index.js",
+    "./emulate": "./src/emulate.js"
+  },
+  "imports": {
+    "#quickjs-variant": {
+      "browser": "@jitl/quickjs-singlefile-browser-release-sync",
+      "default": "@jitl/quickjs-singlefile-mjs-release-sync"
+    }
   },
   "bin": {
     "jsdecoder": "./bin/jsdecoder.js"
@@ -16,9 +23,12 @@
     "build:pages": "vite build"
   },
   "dependencies": {
+    "@jitl/quickjs-singlefile-browser-release-sync": "0.32.0",
+    "@jitl/quickjs-singlefile-mjs-release-sync": "0.32.0",
     "acorn": "8.19.0",
     "acorn-walk": "8.3.5",
-    "prettier": "3.6.2"
+    "prettier": "3.6.2",
+    "quickjs-emscripten-core": "0.32.0"
   },
   "devDependencies": {
     "@fontsource/figtree": "^5.3.1",

@@ -85,6 +85,15 @@ export function analyze(source, options = {}) {
   };
 
   const queue = input.chunks.map((chunk) => ({ ...chunk, depth: 0 }));
+  // Text handed over by the emulator: code and actions it observed. It is only ever parsed, like any layer.
+  for (const item of options.observed ?? []) {
+    if (typeof item?.code !== 'string' || !item.code.trim() || seenLayers.has(item.code) || layers.length >= MAX_LAYERS) continue;
+    if (layerBytes + item.code.length > MAX_LAYER_BYTES) break;
+    seenLayers.add(item.code);
+    layerBytes += item.code.length;
+    layers.push({ depth: 1, via: String(item.via), line: 1, code: item.code });
+    queue.push({ code: item.code, base: 0, end: source.length, exact: false, label: String(item.via), depth: 1 });
+  }
   while (queue.length) {
     const chunk = queue.shift();
     const isLayer = chunk.depth > 0;
