@@ -11,6 +11,13 @@ function copyJsonValue(value, label) {
         (Array.isArray(item) && Object.keys(item).length !== item.length)) {
       throw new TypeError(`${label} must be JSON-serializable`);
     }
+    if (Array.isArray(item)) {
+      for (let index = 0; index < item.length; index += 1) {
+        if (!Object.hasOwn(item, index)) {
+          throw new TypeError(`${label} must be JSON-serializable`);
+        }
+      }
+    }
     seen.add(item);
     for (const key of Object.keys(item)) check(item[key]);
     seen.delete(item);

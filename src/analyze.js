@@ -19,7 +19,7 @@ export function analyze(source, options = {}) {
   validateSource(source, options);
   const report = createReport(source, options.metadata ?? {}, options);
   report.indicators = extractIndicators(source);
-  const decoded = decodeStaticStrings(source);
+  const decoded = decodeStaticStrings(source, options);
   report.decodedStrings = decoded.decodedStrings;
   report.metadata.diagnostics = [...decoded.diagnostics];
   try {

@@ -24,6 +24,13 @@ test('configurable byte bound measures UTF-8 bytes exactly', () => {
   assert.throws(() => analyze('x', { maxSourceBytes: 0 }), /0 bytes/);
 });
 
+test('analysis applies an explicitly raised source bound to static decoding', () => {
+  const source = ' '.repeat(2 * 1024 * 1024 + 1);
+  const report = analyze(source, { maxSourceBytes: source.length });
+  assert.equal(report.metadata.sourceBytes, source.length);
+  assert.equal(report.metadata.parsed, true);
+});
+
 test('report helpers reject nested values that JSON would omit or coerce', () => {
   assert.throws(() => createReport('', { nested: { bad: undefined } }), TypeError);
   assert.throws(() => createReport('', { nested: [NaN] }), TypeError);
@@ -32,6 +39,10 @@ test('report helpers reject nested values that JSON would omit or coerce', () =>
   assert.throws(() => addFinding(report, { nested: { symbol: Symbol('x') } }), TypeError);
   assert.throws(() => addFinding(report, { nested: { [Symbol('key')]: 'hidden' } }), TypeError);
   assert.throws(() => addFinding(report, { nested: new Array(1) }), TypeError);
+  const sparseWithProperty = [];
+  sparseWithProperty.length = 1;
+  sparseWithProperty.extra = 'value';
+  assert.throws(() => createReport('', { nested: sparseWithProperty }), TypeError);
 });
 
 test('risk reflects the highest finding severity', () => {

@@ -13,8 +13,8 @@ function isPrintable(text) {
   return !/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/u.test(text);
 }
 
-export function decodeStaticStrings(source) {
-  validateSource(source);
+export function decodeStaticStrings(source, options = {}) {
+  validateSource(source, options);
   const decodedStrings = [];
   const diagnostics = [];
   let totalBytes = 0;
@@ -24,7 +24,7 @@ export function decodeStaticStrings(source) {
 
   for (const match of source.matchAll(QUOTED_TEXT_RE)) {
     const value = match[2];
-    if (value.length < 16 || !/^[A-Za-z0-9+/=]+$/.test(value) ||
+    if (!/^[A-Za-z0-9+/=]+$/.test(value) ||
         !(value.length >= 128 ||
           (/[A-Z]/.test(value) && /[a-z]/.test(value) && /[0-9+/=]/.test(value)))) continue;
     if (decodedStrings.length >= MAX_ITEMS) {

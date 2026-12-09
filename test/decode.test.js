@@ -14,6 +14,12 @@ test("decodes printable Base64 literals as static text", () => {
   assert.deepEqual(result.diagnostics, []);
 });
 
+test("decodes short valid Base64 without diagnosing ordinary words", () => {
+  const result = decodeStaticStrings("const short = 'SGVsbG8='; const word = 'ordinarywords';");
+  assert.deepEqual(result.decodedStrings.map(({ decoded }) => decoded), ["Hello"]);
+  assert.deepEqual(result.diagnostics, []);
+});
+
 test("skips invalid and oversized Base64 candidates with diagnostics", () => {
   const oversized = Buffer.alloc(256 * 1024 + 1, 65).toString("base64");
   const result = decodeStaticStrings(
