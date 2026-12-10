@@ -38,6 +38,8 @@ const MAX_BYTES = 32 * 1024 * 1024; // text and array slots the evaluator may pr
 const MAX_ROTATION_TRIES = 20_000;
 const PRODUCERS = new Set(['CallExpression', 'NewExpression', 'BinaryExpression', 'TemplateLiteral', 'ArrayExpression']);
 const OBFUSCATOR_ALPHABET = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+/=';
+// Releases of the encoder before 2020 used the ordinary alphabet, in an atob of their own.
+const STANDARD_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=';
 
 const isObject = (value) => value !== null && typeof value === 'object';
 export const isPrimitive = (value) => value !== UNKNOWN && !isObject(value);
@@ -88,13 +90,14 @@ function latin1FromBase64(text) {
   return out;
 }
 
-// obfuscator.io stores its strings in Base64 with a lowercase-first alphabet, UTF-8 inside.
-function obfuscatorBase64(text) {
+// obfuscator.io stores its strings in Base64, UTF-8 inside: with a lowercase-first alphabet today, and
+// with the ordinary one in its older releases.
+function obfuscatorBase64(text, alphabet = OBFUSCATOR_ALPHABET) {
   let bits = 0;
   let count = 0;
   const bytes = [];
   for (const char of text) {
-    const index = OBFUSCATOR_ALPHABET.indexOf(char);
+    const index = alphabet.indexOf(char);
     if (index < 0 || index === 64) continue;
     bits = count % 4 ? bits * 64 + index : index;
     if (count++ % 4) bytes.push(0xff & (bits >> ((-2 * count) & 6)));
@@ -128,9 +131,28 @@ function rc4(text, key) {
 
 const name = (node) => (node?.type === 'Identifier' ? node.name : undefined);
 const isFunction = (node) => ['FunctionExpression', 'ArrowFunctionExpression', 'FunctionDeclaration'].includes(node?.type);
-const numeric = (node) => (node?.type === 'Literal' && typeof node.value === 'number' ? node.value
-  : node?.type === 'UnaryExpression' && node.operator === '-' && typeof node.argument?.value === 'number' ? -node.argument.value
-    : undefined);
+// A number written as a literal or as arithmetic on literals: the encoder can spell 0xa2 as
+// -0x3*0x2ca+0xe9f+-0x59f. Nothing but numbers and + - * / % is read, so this cannot recurse into code.
+const numeric = (node, depth = 0) => {
+  if (!node || depth > 40) return undefined;
+  if (node.type === 'Literal') return typeof node.value === 'number' ? node.value : undefined;
+  if (node.type === 'UnaryExpression' && (node.operator === '-' || node.operator === '+')) {
+    const value = numeric(node.argument, depth + 1);
+    return value === undefined ? undefined : node.operator === '-' ? -value : value;
+  }
+  if (node.type !== 'BinaryExpression') return undefined;
+  const left = numeric(node.left, depth + 1);
+  const right = numeric(node.right, depth + 1);
+  if (left === undefined || right === undefined) return undefined;
+  switch (node.operator) {
+    case '+': return left + right;
+    case '-': return left - right;
+    case '*': return left * right;
+    case '/': return left / right;
+    case '%': return left % right;
+    default: return undefined;
+  }
+};
 
 function patternNames(pattern, out) {
   if (!pattern) return;
@@ -278,7 +300,7 @@ export function createEvaluator(ast, source) {
   for (const [id, entry] of definitions) {
     if (entry.unstable || entry.nodes.length !== 1) continue;
     const items = literalStrings(entry.nodes[0]);
-    if (items && items.length >= 3) stringArrays.set(id, { items, rotation: 0, node: null, call: false });
+    if (items && items.length >= 3) stringArrays.set(id, { items, rotation: 0, node: null, call: false, literal: entry.nodes[0] });
   }
 
   // Reads the index offset and the array out of the first statements of an accessor body. `held` maps a
@@ -319,6 +341,10 @@ export function createEvaluator(ast, source) {
     }
     return undefined;
   };
+  // Values of `var x = ...` declarations that are plumbing: an accessor written as a function expression,
+  // and a string array written as a literal once nothing but its accessor and its turning reads it.
+  const plumbingValues = new Set();
+  const turned = []; // rotation calls that were read
   const selfReplacing = new Map(); // accessor name -> its declaration, when the only other definition is its own replacement
   const findAccessor = (fn) => {
     if (!fn.params.length || fn.body.type !== 'BlockStatement') return undefined;
@@ -336,12 +362,17 @@ export function createEvaluator(ast, source) {
     }
     if (arrayName === undefined || offset === undefined) return undefined;
     const text = source.slice(fn.start, fn.end);
-    const encoding = !text.includes(OBFUSCATOR_ALPHABET) ? 'none' : /%\s*0x100|%\s*256/.test(text) ? 'rc4' : 'base64';
-    return { array: arrayName, offset, encoding };
+    // The RC4 decoder is the one that XORs; the Base64 one only shifts and masks. The modulus is not
+    // looked for as text, because the encoder can write 256 as arithmetic.
+    let xors = false;
+    full(fn, (node) => { if (node.type === 'BinaryExpression' && node.operator === '^') xors = true; });
+    const alphabet = text.includes(OBFUSCATOR_ALPHABET) ? OBFUSCATOR_ALPHABET : text.includes(STANDARD_ALPHABET) ? STANDARD_ALPHABET : undefined;
+    const encoding = !alphabet ? 'none' : xors || /%\s*0x100|%\s*256/.test(text) ? 'rc4' : 'base64';
+    return { array: arrayName, offset, encoding, alphabet };
   };
   const considerAccessor = (fn, owner) => {
     const found = findAccessor(fn);
-    if (found) { accessors.set(fn, found); if (owner) plumbing.push(owner); }
+    if (found) { accessors.set(fn, found); if (owner) plumbing.push(owner); else plumbingValues.add(fn); }
   };
   // The one expression a name stands for: its only definition, or the declaration of a self-replacing accessor.
   const soleDefinition = (id) => {
@@ -355,15 +386,29 @@ export function createEvaluator(ast, source) {
   }
   if (accessors.size) for (const entry of stringArrays.values()) if (entry.node) plumbing.push(entry.node);
 
+  const wrappers = new Map(); // wrapper function -> { call, params }
+  const forwardedCalls = new WeakSet();
+  /** The value a wrapper passes on, given the values it was called with. */
+  function forwarded(node, params, args) {
+    const constant = numeric(node);
+    if (constant !== undefined) return constant;
+    if (node.type === 'Identifier') { const index = params.indexOf(node.name); return index < args.length ? args[index] : UNKNOWN; }
+    if (node.type === 'UnaryExpression') { const value = forwarded(node.argument, params, args); return typeof value === 'number' ? -value : UNKNOWN; }
+    const left = forwarded(node.left, params, args);
+    const right = forwarded(node.right, params, args);
+    if (typeof left !== 'number' || typeof right !== 'number') return UNKNOWN;
+    return node.operator === '+' ? left + right : left - right;
+  }
+
   function accessorValue(fn, args) {
-    const { array: arrayName, offset, encoding } = accessors.get(fn);
+    const { array: arrayName, offset, encoding, alphabet } = accessors.get(fn);
     const store = stringArrays.get(arrayName);
     const index = toNum(args[0]);
     stats.accessorCalls++;
     if (store.unsolved || index === UNKNOWN || !Number.isInteger(index - offset)) { stats.unresolvedAccessorCalls++; return UNKNOWN; }
     const raw = store.items[(((index - offset + store.rotation) % store.items.length) + store.items.length) % store.items.length];
     let value = raw;
-    if (encoding !== 'none') value = obfuscatorBase64(raw);
+    if (encoding !== 'none') value = obfuscatorBase64(raw, alphabet);
     if (encoding === 'rc4' && value !== UNKNOWN) {
       const key = toStr(args[1]);
       value = key === UNKNOWN ? UNKNOWN : rc4(value, key);
@@ -512,6 +557,8 @@ export function createEvaluator(ast, source) {
     if (fn.t === 'code') return returnedBy(fn.code);
     if (fn.t === 'fn') {
       if (accessors.has(fn.node)) return accessorValue(fn.node, args);
+      const wrapper = wrappers.get(fn.node);
+      if (wrapper) return depth > MAX_DEPTH ? UNKNOWN : call(evaluate(wrapper.call.callee, depth + 1), wrapper.call.arguments.map((argument) => forwarded(argument, wrapper.params, args)), depth + 1);
       if (fn.node.params.length) return UNKNOWN;
       const body = fn.node.body;
       const returned = body.type !== 'BlockStatement' ? body
@@ -659,6 +706,9 @@ export function createEvaluator(ast, source) {
             ? unpack(packed.payload, packed.radix, packed.count, words.items) : UNKNOWN;
         }
         if (node.callee.type === 'Super' || node.arguments.some((argument) => argument.type === 'SpreadElement')) return UNKNOWN;
+        // The lookup inside a wrapper is written in terms of its parameters: it has no value of its own,
+        // and is not a lookup the analysis failed to read.
+        if (forwardedCalls.has(node)) return UNKNOWN;
         const callee = evaluate(node.callee, depth + 1);
         if (callee === UNKNOWN) return UNKNOWN;
         return call(callee, node.arguments.map((argument) => evaluate(argument, depth + 1)), depth);
@@ -698,6 +748,41 @@ export function createEvaluator(ast, source) {
     return value;
   }
 
+  // --- lookup wrappers ---------------------------------------------------------------------------
+  // function w(a, b, c, d, e) { return accessor(e - 0x133, d); }
+  // The encoder hides each lookup behind a function that reorders its arguments and shifts the index.
+  // Such a function is read by putting the caller's values in place of its parameters; its body is
+  // only ever parameters, numbers, + and -, so nothing of the script is run to do it.
+  const forwardable = (node, params, depth = 0) => depth < 8 && (
+    (node.type === 'Identifier' && params.includes(node.name)) || numeric(node) !== undefined ||
+    (node.type === 'UnaryExpression' && node.operator === '-' && forwardable(node.argument, params, depth + 1)) ||
+    (node.type === 'BinaryExpression' && (node.operator === '+' || node.operator === '-') &&
+      forwardable(node.left, params, depth + 1) && forwardable(node.right, params, depth + 1)));
+  if (accessors.size) {
+    const candidates = [];
+    full(ast, (node) => {
+      if (!isFunction(node) || accessors.has(node) || !node.params.length || node.body.type !== 'BlockStatement' || node.body.body.length !== 1) return;
+      const returned = node.body.body[0].type === 'ReturnStatement' ? node.body.body[0].argument : undefined;
+      const params = node.params.map(name);
+      if (returned?.type !== 'CallExpression' || returned.callee.type !== 'Identifier' || params.includes(undefined) || params.includes(returned.callee.name)) return;
+      if (!returned.arguments.length || !returned.arguments.every((argument) => forwardable(argument, params))) return;
+      candidates.push({ node, call: returned, params });
+    });
+    // A wrapper may forward to another wrapper, so keep going until a pass finds no new one.
+    for (let found = true; found;) {
+      found = false;
+      for (const candidate of candidates) {
+        if (wrappers.has(candidate.node)) continue;
+        const target = evaluate(candidate.call.callee);
+        if (!isObject(target) || target.t !== 'fn' || !(accessors.has(target.node) || wrappers.has(target.node))) continue;
+        wrappers.set(candidate.node, candidate);
+        forwardedCalls.add(candidate.call);
+        found = true;
+      }
+      memo.clear();
+    }
+  }
+
   // The rotation IIFE shuffles the array until a checksum of its entries matches a constant. Rather than
   // run it, try each rotation and keep the one whose checksum folds to the target.
   // The search has a budget of its own, so a decoy array cannot spend the steps the rest of the script
@@ -716,11 +801,91 @@ export function createEvaluator(ast, source) {
       test.consequent.type === 'BreakStatement' && shuffle(test.alternate) &&
       attempt.handler.body.body.length === 1 && shuffle(attempt.handler.body.body[0]);
   };
+  // Older releases of the encoder turn the array a fixed number of times instead:
+  //   (function (list, n) { var turn = function (k) { while (--k) { list.push(list.shift()); } }; turn(++n); }(ARRAY, 0x1dd));
+  // The self-defending form reaches the same call through function (f, m) { f(++m); }, from code that
+  // first checks it has not been reformatted. Either way the array ends up turned n times. This is
+  // only read when the one use of the turning function is that call, so nothing else can turn it too.
+  const isTurn = (fn, list) => {
+    if (fn?.type !== 'FunctionExpression' || fn.params.length !== 1 || fn.body.body.length !== 1) return false;
+    const counter = name(fn.params[0]);
+    const loop = fn.body.body[0];
+    const step = loop.type === 'WhileStatement' && loop.body.type === 'BlockStatement' && loop.body.body.length === 1 ? loop.body.body[0].expression : undefined;
+    const method = (call, key) => call?.type === 'CallExpression' && call.callee.type === 'MemberExpression' && name(call.callee.object) === list && staticKey(call.callee) === key;
+    return Boolean(counter) && loop.test?.type === 'UpdateExpression' && loop.test.prefix && loop.test.operator === '--' && name(loop.test.argument) === counter &&
+      method(step, 'push') && step.arguments.length === 1 && method(step.arguments[0], 'shift') && step.arguments[0].arguments.length === 0;
+  };
+  const increments = (node, id) => node?.type === 'UpdateExpression' && node.prefix && node.operator === '++' && name(node.argument) === id;
+  const fixedRotation = (call) => {
+    const fn = call.callee;
+    if (fn.params.length !== 2 || call.arguments.length !== 2 || fn.body.type !== 'BlockStatement') return undefined;
+    const [list, count] = fn.params.map(name);
+    const times = numeric(call.arguments[1]);
+    if (!list || !count || list === count || !Number.isInteger(times) || times < 0) return undefined;
+    let turn;
+    const passers = new Set(); // names of function (f, m) { f(++m); }
+    const seen = new Map();
+    full(fn.body, (node) => {
+      if (node.type === 'Identifier') seen.set(node.name, (seen.get(node.name) ?? 0) + 1);
+      if (node.type !== 'VariableDeclarator' || !name(node.id) || node.init?.type !== 'FunctionExpression') return;
+      if (isTurn(node.init, list)) turn = turn === undefined ? name(node.id) : null;
+      const [first, second] = node.init.params.map(name);
+      const only = node.init.body.body.length === 1 ? node.init.body.body[0].expression : undefined;
+      if (node.init.params.length === 2 && only?.type === 'CallExpression' && name(only.callee) === first && only.arguments.length === 1 && increments(only.arguments[0], second)) passers.add(name(node.id));
+    });
+    // The array is touched by the turning function alone, which is used once, as is the count.
+    if (!turn || seen.get(list) !== 2 || seen.get(turn) !== 2 || seen.get(count) !== 1) return undefined;
+    let reached = 0;
+    let direct;
+    full(fn.body, (node) => {
+      if (node.type !== 'CallExpression') return;
+      if (name(node.callee) === turn && node.arguments.length === 1 && increments(node.arguments[0], count)) { reached++; direct = node; }
+      if (passers.has(name(node.callee)) && node.arguments.length === 2 && name(node.arguments[0]) === turn && name(node.arguments[1]) === count) reached++;
+    });
+    if (reached !== 1) return undefined;
+    const [declared, called] = fn.body.body;
+    const plain = fn.body.body.length === 2 && declared.type === 'VariableDeclaration' && declared.declarations.length === 1 &&
+      called.type === 'ExpressionStatement' && called.expression === direct;
+    return { times, plain };
+  };
+
+  // Where each literal array's name is written, gathered once.
+  let written;
+  const usedOnlyBy = (id, call) => {
+    if (accessors.size > 64) return false;
+    if (!written) {
+      written = new Map();
+      full(ast, (node) => {
+        if (node.type !== 'Identifier' || !stringArrays.get(node.name)?.literal) return;
+        if (!written.has(node.name)) written.set(node.name, []);
+        written.get(node.name).push(node);
+      });
+    }
+    const owners = [...accessors.keys(), call];
+    let outside = 0;
+    for (const node of written.get(id) ?? []) {
+      if (!owners.some((owner) => node.start >= owner.start && node.end <= owner.end) && ++outside > 1) return false;
+    }
+    return outside === 1;
+  };
+
   for (const id of impure) { const store = stringArrays.get(id); if (store) store.unsolved = true; }
   full(ast, (node) => {
     if (node.type !== 'CallExpression' || node.callee.type !== 'FunctionExpression' || !node.arguments.length) return;
     const store = stringArrays.get(name(node.arguments[0]));
     if (!store || store.solved) return;
+    // Only for an array nothing else can have reordered: its name is used where it is declared, by its
+    // accessors and by this one call. Otherwise it is left unread, like any rotation that cannot be solved.
+    const fixed = store.tried || store.unsolved || !store.literal ? undefined : fixedRotation(node);
+    if (fixed && !usedOnlyBy(name(node.arguments[0]), node)) { store.tried = true; store.unsolved = true; return; }
+    if (fixed) {
+      store.tried = true;
+      store.rotation = fixed.times % store.items.length;
+      store.solved = true;
+      store.unsolved = false;
+      if (fixed.plain) { plumbing.push(node); turned.push(node); } else stats.plumbingKept = true;
+      return;
+    }
     const target = node.arguments.length === 2 ? numeric(node.arguments[1]) : undefined;
     let checksum;
     if (target !== undefined) {
@@ -754,6 +919,16 @@ export function createEvaluator(ast, source) {
     if (!store.solved) return;
     if (onlyRotates(node.callee)) plumbing.push(node); else stats.plumbingKept = true;
   });
+  // A literal array can go from the readable source when its name is used by its accessors and its
+  // turning call and by nothing else, since those go too.
+  const literalArrays = new Map();
+  for (const found of accessors.values()) { const store = stringArrays.get(found.array); if (store?.literal && !store.unsolved) literalArrays.set(found.array, store); }
+  if (literalArrays.size) {
+    for (const [id, store] of literalArrays) {
+      const call = turned.find((node) => name(node.arguments[0]) === id);
+      if (call && usedOnlyBy(id, call)) plumbingValues.add(store.literal);
+    }
+  }
   // window[expr] = value: the name being replaced is known only now that expr can be folded.
   for (const key of computedGlobalWrites) {
     const property = evaluate(key);
@@ -776,6 +951,8 @@ export function createEvaluator(ast, source) {
     definitionOf(id) { return soleDefinition(id); },
     isAccessor(node) { const fn = this.functionNode(node); return Boolean(fn && accessors.has(fn)); },
     plumbing,
+    /** Whether the value of a declaration is plumbing that goes once every lookup is resolved. */
+    isPlumbingValue(node) { return plumbingValues.has(node); },
     stats,
     hasStringArray: accessors.size > 0,
   };

@@ -7,11 +7,15 @@ import { collectFindings, RULES } from './rules.js';
 import { createEvaluator } from './fold.js';
 import { rewrite } from './deobfuscate.js';
 import { extractScripts, looksLikeHtml, startsLikeHtml } from './html.js';
+import { decodeJJEncode } from './jjencode.js';
+import { unflatten } from './unflatten.js';
+import { readPhp, startsLikePhp, phpScripts } from './php.js';
 
 const MAX_LAYER_DEPTH = 5;
 const MAX_LAYERS = 40;
 const MAX_LAYER_BYTES = 1024 * 1024;
 const MAX_OCCURRENCES = 50;
+const MAX_UNFLATTEN_ROUNDS = 6;
 const SEVERITIES = ['critical', 'high', 'medium', 'low'];
 
 function parseProgram(code, layer) {
@@ -23,6 +27,9 @@ function parseProgram(code, layer) {
     return parse(code, { ...options, sourceType: 'script' });
   }
 }
+
+// Starts at the "=": a pattern opening with the variable's name would rescan every long word in the source.
+const JJENCODE_START = /=\s*~\s*\[\s*\]\s*;\s*[\w$]{1,64}\s*=\s*\{\s*___\s*:/;
 
 function encoderSignature(source) {
   const dense = source.replace(/\s/g, '');
@@ -52,6 +59,7 @@ export function analyze(source, options = {}) {
   let input = { kind: 'javascript', chunks: [{ code: source, base: 0, end: source.length, exact: true, label: 'script' }], externalScripts: [] };
   let wholeAst;
   let wholeError;
+  let php;
   if (/^\s*javascript:/i.test(source)) {
     input = extractScripts(source);
   } else {
@@ -63,16 +71,22 @@ export function analyze(source, options = {}) {
     }
     // JavaScript treats a leading <!-- as a comment, so a page that opens with one parses as an empty
     // script. Text that opens like a document is read as one whenever it carries any script at all.
-    if (wholeError ? looksLikeHtml(source) : startsLikeHtml(source)) {
+    // A PHP file: the quoted text its blocks print is kept to be read as a layer, and the PHP itself is
+    // not analysed. Reading it this way only ever adds: see phpScripts.
+    php = wholeError && (startsLikePhp(source) || /<\?php\s/i.test(source)) ? readPhp(source) : undefined;
+    if (php) input = { kind: 'html', ...phpScripts(source, php, extractScripts) };
+    else if (wholeError ? looksLikeHtml(source) : startsLikeHtml(source)) {
       const extracted = extractScripts(source);
-      if (extracted.chunks.length || extracted.externalScripts.length) input = extracted;
+      // A page with no script at all is still a page, and is read as one, when the text opens with a tag.
+      // Text that only opens with a comment and holds no tag stays what it was: JavaScript that did not parse.
+      if (extracted.chunks.length || extracted.externalScripts.length || (wholeError && extracted.tags > 0 && startsLikeHtml(source))) input = extracted;
     }
   }
 
   const merged = new Map();
   const layers = [];
   const rewritten = [];
-  const totals = { calls: 0, opaqueCalls: 0, identifiers: 0, hexIdentifiers: 0, unresolvedLookups: 0, exhausted: false, changes: 0 };
+  const totals = { calls: 0, opaqueCalls: 0, tableCalls: 0, identifiers: 0, hexIdentifiers: 0, unresolvedLookups: 0, exhausted: false, changes: 0 };
   const seenLayers = new Set();
   let layerBytes = 0;
   let parsed = true;
@@ -86,9 +100,30 @@ export function analyze(source, options = {}) {
     }
   };
 
+  // Whether a text is missing from the source as given, so that only decoding brought it out. JSON-style
+  // escaped slashes and HTML entities in attributes are ordinary spellings, not concealment.
+  let spellings;
+  const concealed = (text) => {
+    if (source.includes(text)) return false;
+    spellings ??= source.replace(/\\\//g, '/').replace(/&amp;|&#0*38;|&#x0*26;/gi, '&');
+    return !spellings.includes(text);
+  };
+
+  // Markup that acts on its own, which the page scan picked out.
+  for (const element of input.elements ?? []) {
+    const id = element.kind === 'meta-refresh' ? 'meta-refresh-redirect' : 'hidden-frame';
+    const { severity, title, description } = RULES[id];
+    const place = position(element.base);
+    const snippet = source.slice(element.base, element.end).replace(/\s+/g, ' ').slice(0, 160);
+    mergeFinding({ id, severity, title, description, location: place, evidence: { snippet, occurrences: [{ ...place, start: element.base, end: element.end, snippet }] } });
+  }
+
   const queue = input.chunks.map((chunk) => ({ ...chunk, depth: 0 }));
-  // Text handed over by the emulator: code and actions it observed. It is only ever parsed, like any layer.
-  for (const item of options.observed ?? []) {
+  // Scripts a PHP file prints with echo are read as layers, as is text handed over by the emulator:
+  // code and actions it observed. All of it is only ever parsed.
+  const printedScripts = php?.printed.trim()
+    ? extractScripts(php.printed).chunks.map((chunk) => ({ code: chunk.code, via: `PHP output, ${chunk.label}` })) : [];
+  for (const item of [...printedScripts, ...(options.observed ?? [])]) {
     if (typeof item?.code !== 'string' || !item.code.trim() || seenLayers.has(item.code)) continue;
     if (layers.length >= MAX_LAYERS || layerBytes + item.code.length > MAX_LAYER_BYTES) { totals.skippedLayers = true; continue; }
     seenLayers.add(item.code);
@@ -100,6 +135,21 @@ export function analyze(source, options = {}) {
   for (let next = 0; next < queue.length; next++) {
     const chunk = queue[next];
     const isLayer = chunk.depth > 0;
+    // A JJEncode blob spells its payload from a fixed table, so the payload is read off and analysed as a layer.
+    if (JJENCODE_START.test(chunk.code)) {
+      const payload = decodeJJEncode(chunk.code);
+      if (!payload?.trim()) totals.encodedUnread = 'JJEncode';
+      else if (!seenLayers.has(payload)) {
+        if (chunk.depth >= MAX_LAYER_DEPTH || layers.length >= MAX_LAYERS || layerBytes + payload.length > MAX_LAYER_BYTES) totals.skippedLayers = true;
+        else {
+          seenLayers.add(payload);
+          layerBytes += payload.length;
+          layers.push({ depth: chunk.depth + 1, via: 'JJEncode', line: position(chunk.base).line, code: payload });
+          totals.unwrapped ??= { line: position(chunk.base).line, snippet: chunk.code.trim().slice(0, 160) };
+          queue.push({ code: payload, base: chunk.base, end: chunk.end, exact: false, label: 'JJEncode', depth: chunk.depth + 1 });
+        }
+      }
+    }
     let ast;
     try {
       ast = !isLayer && input.kind === 'javascript' && wholeAst ? wholeAst
@@ -110,7 +160,7 @@ export function analyze(source, options = {}) {
       // Acorn reports its own stack exhaustion as a syntax error; the code may well be valid.
       const tooDeep = error instanceof RangeError || /stack space/i.test(error.message);
       if (tooDeep) totals.aborted = true;
-      if (isLayer) continue;
+      if (isLayer || chunk.maybePhp) continue;
       parsed = false;
       const where = input.kind === 'javascript' ? '' : ` in ${chunk.label} at line ${position(chunk.base).line}`;
       report.metadata.diagnostics.push(tooDeep
@@ -120,16 +170,47 @@ export function analyze(source, options = {}) {
       continue;
     }
 
-    try {
-      const evaluator = createEvaluator(ast, chunk.code);
+    // Reads one text: runs the rules on it, folds it, and queues the code it hands to eval and the like.
+    // `known` names findings already reported for the same script, which a second reading must not repeat.
+    const study = (tree, code, exact, known) => {
+      const evaluator = createEvaluator(tree, code);
       const locate = (node) => {
-        const start = chunk.exact ? chunk.base + node.start : chunk.base;
-        const end = chunk.exact ? chunk.base + node.end : chunk.end;
+        const start = exact ? chunk.base + node.start : chunk.base;
+        const end = exact ? chunk.base + node.end : chunk.end;
         return { ...position(start), start, end };
       };
-      const result = collectFindings(ast, chunk.code, evaluator, locate);
-      for (const finding of result.findings) mergeFinding(finding, chunk.depth);
-      const output = rewrite(ast, chunk.code, evaluator);
+      const result = collectFindings(tree, code, evaluator, locate, { concealed });
+      for (const finding of result.findings) if (!known?.has(finding.id)) mergeFinding(finding, chunk.depth);
+      const output = rewrite(tree, code, evaluator);
+      totals.unresolvedLookups += evaluator.stats.unresolvedAccessorCalls;
+      totals.exhausted ||= evaluator.stats.exhausted;
+      return { result, output, locate };
+    };
+
+    try {
+      const first = study(ast, chunk.code, chunk.exact);
+      let { result, output, locate } = first;
+      let tableCalls = result.stats.tableCalls;
+      // Control-flow flattening is undone in the folded text, which is then read again: the calls it
+      // hid are plain calls there. The first reading keeps the exact positions of what it found.
+      // One table is often written in terms of another, so this is repeated while it still changes the text.
+      try {
+        const known = new Set(result.findings.map((finding) => finding.id));
+        const lax = isLayer || Boolean(chunk.body);
+        for (let round = 0; round < MAX_UNFLATTEN_ROUNDS; round++) {
+          const flat = unflatten(parseProgram(output.code, lax), output.code);
+          if (!flat.changes) break;
+          const again = study(parseProgram(flat.code, lax), flat.code, false, known);
+          for (const finding of again.result.findings) known.add(finding.id);
+          output = { code: again.output.code, changes: output.changes + flat.changes + again.output.changes };
+          tableCalls = again.result.stats.tableCalls;
+          result = { ...result, layers: [...result.layers.map((layer) => ({ ...layer, at: layer.at ?? locate(layer.node) })), ...again.result.layers.map((layer) => ({ ...layer, at: again.locate(layer.node) }))] };
+        }
+      } catch (error) {
+        // Folded text that no longer parses is shown as it is and not read again.
+        if (!(error instanceof SyntaxError) && !(error instanceof RangeError)) throw error;
+      }
+      totals.tableCalls += tableCalls;
       if (!isLayer) {
         rewritten.push({ chunk, code: output.code });
         totals.changes += output.changes;
@@ -138,8 +219,6 @@ export function analyze(source, options = {}) {
         totals.identifiers += result.stats.identifiers;
         totals.hexIdentifiers += result.stats.hexIdentifiers;
       }
-      totals.unresolvedLookups += evaluator.stats.unresolvedAccessorCalls;
-      totals.exhausted ||= evaluator.stats.exhausted;
 
       for (const layer of result.layers) {
         // `Function("return escape")()` is how encoders fetch a global, not a payload worth showing.
@@ -149,7 +228,7 @@ export function analyze(source, options = {}) {
         if (chunk.depth >= MAX_LAYER_DEPTH || layers.length >= MAX_LAYERS || layerBytes + layer.code.length > MAX_LAYER_BYTES) { totals.skippedLayers = true; continue; }
         seenLayers.add(layer.code);
         layerBytes += layer.code.length;
-        const anchor = locate(layer.node);
+        const anchor = layer.at ?? locate(layer.node);
         layers.push({ depth: chunk.depth + 1, via: layer.via, line: anchor.line, code: layer.code });
         queue.push({ code: layer.code, base: anchor.start, end: anchor.end, exact: false, label: layer.via, depth: chunk.depth + 1 });
       }
@@ -179,12 +258,23 @@ export function analyze(source, options = {}) {
     opaque = true;
     reasons.push('Names are machine-generated and calls go through computed properties that could not be read.');
   }
-  // JJEncode and AAEncode are never decoded here; JSFuck counts as unread only when no payload came out.
-  if (encoder && (encoder !== 'JSFuck' || !layers.length)) { opaque = true; reasons.push(`The source is encoded with ${encoder} and its payload could not be recovered.`); }
+  if (totals.tableCalls > 0) {
+    opaque = true;
+    reasons.push('Calls are routed through a table of helper functions (control-flow flattening), which is not followed; what they really call may be missed.');
+  }
+  // AAEncode is never decoded here; JSFuck and JJEncode count as unread only when no payload came out.
+  const unread = totals.encodedUnread ?? (encoder === 'AAEncode' || (encoder && !layers.length) ? encoder : undefined);
+  if (unread) { opaque = true; reasons.push(`The source is encoded with ${unread} and its payload could not be recovered.`); }
   if (totals.aborted) { opaque = true; reasons.push('Part of the code is nested too deeply to walk, so the rules did not run on it.'); }
   if (totals.exhausted) reasons.push('The analysis budget ran out before every expression was evaluated.');
   if (totals.skippedLayers) reasons.push('More decoded layers exist than were analysed; the ones past the limit are unread.');
-  report.verdict = { confidence: opaque || !parsed ? 'low' : totals.exhausted || totals.skippedLayers ? 'medium' : 'high', reasons };
+  // Code that had to be unwrapped from an encoder was hidden on purpose, whatever it turns out to do.
+  if (totals.unwrapped && !merged.has('obfuscation')) {
+    const { severity, title, description } = RULES.obfuscation;
+    merged.set('obfuscation', { id: 'obfuscation', severity, title, description, location: { line: totals.unwrapped.line, column: 0 }, evidence: { snippet: totals.unwrapped.snippet, occurrences: [] } });
+  }
+  if (php) reasons.push('This is a PHP file. Only the JavaScript between its PHP blocks, or printed by them as quoted text, was analysed; the PHP was not.');
+  report.verdict = { confidence: opaque || !parsed ? 'low' : totals.exhausted || totals.skippedLayers || php ? 'medium' : 'high', reasons };
   if (opaque) {
     const { severity, title, description } = RULES['opaque-code'];
     merged.set('opaque-code', { id: 'opaque-code', severity, title, description, location: { line: 1, column: 0 }, evidence: { snippet: source.trim().slice(0, 160), occurrences: [] } });

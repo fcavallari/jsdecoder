@@ -36,14 +36,15 @@
               <span id="status" role="status">Ready</span>
             </div>
             <div class="editor">
-              <textarea id="source" spellcheck="false" autocapitalize="off" autocomplete="off" aria-label="JavaScript or HTML source" placeholder="Paste JavaScript, an HTML page or a javascript: URL, or drop a file here"></textarea>
+              <textarea id="source" spellcheck="false" autocapitalize="off" autocomplete="off" aria-label="JavaScript or HTML source" placeholder="Paste JavaScript, an HTML page, a PHP file or a javascript: URL, or drop a file here"></textarea>
               <span class="scan" aria-hidden="true"></span>
             </div>
             <div class="actions">
               <button id="analyze-button" class="primary" type="button">Analyze</button>
               <button id="emulate-button" class="quiet" type="button">Emulate</button>
+              <input id="referrer" class="quiet" type="url" inputmode="url" spellcheck="false" autocomplete="off" aria-label="Referrer the sandboxed visit claims" placeholder="Referrer: https://www.google.com/" title="The page the sandboxed visit claims to come from. Type none for no referrer." />
               <button id="file-button" class="quiet" type="button">Open a file</button>
-              <input id="file-input" type="file" hidden accept=".js,.mjs,.cjs,.html,.htm,.txt,text/*" />
+              <input id="file-input" type="file" hidden accept=".js,.mjs,.cjs,.html,.htm,.php,.txt,text/*" />
               <select id="sample-select" class="quiet" aria-label="Load a sample">
                 <option value="">Load a sample</option>
                 <option value="backdoor">WebSocket backdoor</option>

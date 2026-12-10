@@ -6,8 +6,8 @@ Try it in the browser at <https://fcavallari.github.io/jsdecoder/>. The page ana
 
 ## What it does
 
-- **Reads what it is given.** A script, an HTML page (inline scripts, `on*` handlers, `javascript:` links, and the external scripts it loads) or a `javascript:` URL.
-- **Deobfuscates statically.** Constant expressions are folded by a small evaluator that models values instead of running code: joined strings, `atob`, `String.fromCharCode`, escapes, array tricks, obfuscator.io string arrays (plain, Base64 and RC4, with rotation), Dean Edwards' packer and JSFuck. Code passed to `eval`, `Function` or a string timer is decoded and analyzed again as a layer, up to five deep.
+- **Reads what it is given.** A script, an HTML page (inline scripts, `on*` handlers, `javascript:` links, and the external scripts it loads), a `javascript:` URL, or a PHP file: the scripts between its PHP blocks and the ones it prints with `echo` as quoted text are read, and the PHP itself is not. A page with no script is still read as a page: a meta refresh to another site and a hidden remote frame are reported from the markup alone.
+- **Deobfuscates statically.** Constant expressions are folded by a small evaluator that models values instead of running code: joined strings, `atob`, `String.fromCharCode`, escapes, array tricks, obfuscator.io string arrays (plain, Base64 and RC4, with rotation and lookup wrappers, in both its current format and the one used before 2020) and its control-flow flattening (helper tables and dispatch loops), Dean Edwards' packer, JSFuck and JJEncode. Code passed to `eval`, `Function` or a string timer is decoded and analyzed again as a layer, up to five deep.
 - **Finds sinks through disguises.** Aliases (`const e = eval`), indirect calls (`(0, eval)(x)`), computed names (`window['ev' + 'al']`), and `x.constructor.constructor`.
 - **Follows data.** Cookies, storage, form values, keystrokes and clipboard text are tracked by variable name to `fetch`, XHR, `sendBeacon`, WebSocket, image beacons and redirects.
 - **Says how far to trust itself.** `report.verdict.confidence` is `low` when the code could not be parsed or stayed unreadable, and an `opaque-code` finding is raised so that an empty report is not mistaken for a clean one.
@@ -45,15 +45,15 @@ console.log(defang('https://evil.example/x')); // hxxps://evil[.]example/x
 
 | Category | IDs |
 | --- | --- |
-| Execution | `remote-code-execution-chain` (the only critical one: a WebSocket message handler that reaches an execution sink), `dynamic-code-execution`, `script-injection`, `dom-injection`, `remote-import`, `blob-code-execution` |
+| Execution | `remote-code-execution-chain` (the only critical one: a WebSocket message handler that reaches an execution sink), `dynamic-code-execution`, `script-injection`, `hidden-script-source`, `hidden-frame`, `dom-injection`, `remote-import`, `blob-code-execution` |
 | Data theft | `data-exfiltration`, `form-capture`, `keystroke-capture`, `clipboard-access`, `clipboard-hijack`, `sensitive-browser-data` |
-| Network | `websocket`, `network-request`, `redirect` |
+| Network | `websocket`, `network-request`, `redirect`, `hidden-redirect`, `meta-refresh-redirect` |
 | Abuse | `wallet-interaction`, `crypto-mining` |
-| Evasion | `anti-debugging`, `fingerprinting`, `obfuscation`, `opaque-code` |
+| Evasion | `visitor-targeting`, `anti-debugging`, `fingerprinting`, `obfuscation`, `opaque-code` |
 
 ## Emulation
 
-Some code cannot be read: the key comes from the page URL, the decoder is a custom loop, the strings sit behind wrapper functions. For that there is a second, opt-in mode that runs the sample and records what it tries to do.
+Some code cannot be read: the key comes from the page URL, the decoder is a custom loop, the calls run through a helper table the code rewrites as it goes. For that there is a second, opt-in mode that runs the sample and records what it tries to do.
 
 ```js
 import { analyzeWithEmulation, emulate } from 'jsdecoder/emulate';
@@ -75,6 +75,8 @@ How it is kept safe:
 
 `emulation.stopped` is `completed`, `timeout`, `memory`, `limit` (callbacks were still queued, or had been dropped, when the run was ended), `error` (the sample threw; the message is in `diagnostics`) or `killed`. Anything but `completed` adds a reason to the verdict and means later behaviour was not seen.
 
+The sandboxed visit claims to come from `https://www.google.com/`, because injected loaders often act only for visitors arriving from elsewhere. A sample that branches on which site that was shows one path per run: pass `{ referrer }` to `emulate` or `analyzeWithEmulation` (an http or https address, or `''` for none), use `--referrer` on the command line, or fill in the field beside the Emulate button.
+
 What emulation does not give you: it runs the code once, with made-up values for everything the page would supply, for two seconds. It calls every callback it is handed, including click, error and timer handlers, so it can show behaviour a real visit would not trigger, and it misses code behind a check that the fake environment fails. A name the page never defined is a stand-in that prints as `{unknown:name}`, so a recorded URL such as `https://{unknown:host}/x` means that part was not recovered. `eval` called directly keeps access to local variables; the calls are found by parsing, so `with`-scoped or shadowed tricks around `eval` can be missed. Code reached as `this["ev" + "al"](…)` or `Function("return this")().eval(…)` still runs in the sandbox and its requests are recorded, but its text is not listed as a layer. A sample that reads its own source back (`fn.toString()`) sees the marked `eval` calls and may behave differently. It is a WebAssembly sandbox, not a virtual machine: its safety rests on QuickJS and the WebAssembly runtime having no escape bug. For samples you believe are actively dangerous, still use an isolated machine.
 
 ## CLI
@@ -82,6 +84,8 @@ What emulation does not give you: it runs the code once, with made-up values for
 ```sh
 jsdecoder analyze suspicious.js --emulate
 jsdecoder deobfuscate packed.js --emulate
+jsdecoder analyze suspicious.js --emulate --referrer https://www.facebook.com/
+jsdecoder analyze suspicious.js --emulate --referrer none
 jsdecoder analyze suspicious.js
 jsdecoder analyze suspicious.js --json
 jsdecoder analyze suspicious.js --pretty
@@ -103,7 +107,7 @@ These are static signals for review, not proof that code is malicious or safe.
 
 **Misses.**
 - Anything that depends on a value known only at run time: a key fetched from a server, the page URL, the date, user input.
-- Custom decoding routines. The evaluator knows the standard library and the encoders listed above; it does not interpret arbitrary functions, loops or control-flow flattening. obfuscator.io's heavier presets (string-array wrapper functions, control-flow flattening) are not resolved. JJEncode and AAEncode are recognised by their signatures but not decoded. When this happens the report says so (`opaque-code`, low confidence).
+- Custom decoding routines. The evaluator knows the standard library and the encoders listed above; it does not interpret arbitrary functions or loops. obfuscator.io's control-flow flattening is undone only in its standard shape: a helper table is written out when the code provably never changes it (declared once, every use a plain read of one key, no `eval` or `with` in its scope), and a dispatch loop is straightened when it is exactly `while (true) { switch (order[i++]) { … } break; }`. A table that is passed around, changed or shadowed is left alone, calls through it are not followed, and the report says so. AAEncode is recognised by its signature but not decoded, and a JJEncode blob that departs from the standard table is left unread. When this happens the report says so (`opaque-code`, low confidence).
 - Virtual-machine obfuscation, WebAssembly, and code loaded from another URL. External scripts are listed, never fetched.
 - Data that flows through object properties, closures, or across separate scripts. Flow tracking is by variable name within one script.
 

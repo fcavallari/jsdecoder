@@ -5,6 +5,10 @@ import { collectFlows } from './flow.js';
 export const RULES = {
   'remote-code-execution-chain': { severity: 'critical', points: 70, category: 'Execution', title: 'Remote code execution chain', description: 'A WebSocket message callback directly invokes a code execution sink.', example: 'socket.onmessage = (e) => eval(e.data)' },
   'dynamic-code-execution': { severity: 'high', points: 25, category: 'Execution', title: 'Dynamic code execution', description: 'Review code passed to a JavaScript execution sink.', example: 'eval(x) · new Function(x) · (0, eval)(x) · window["ev" + "al"](x)' },
+  'hidden-script-source': { severity: 'high', points: 30, category: 'Execution', title: 'Script loaded from a concealed address', description: 'A script element is pointed at a remote address that is not written in the source and only appears once the code is decoded. Ordinary loaders have no reason to hide where they load from.', example: 's.src = lookup(0x1f)  // decodes to "https://…"' },
+  'meta-refresh-redirect': { severity: 'medium', points: 15, category: 'Network', title: 'Page redirects to another site', description: 'A meta refresh tag sends the visitor to a remote address without any script. Doorway and hacked pages use it; so do some "this page has moved" notices.', example: '<meta http-equiv="refresh" content="0; url=https://…">' },
+  'hidden-frame': { severity: 'medium', points: 20, category: 'Execution', title: 'Hidden remote frame', description: 'A frame loads a remote page while being kept out of sight: zero-sized, not displayed or moved off screen. Injected frames look like this; so do some trackers and the hidden players that defaced pages use for music.', example: '<iframe src="https://…" width="0" height="0">' },
+  'hidden-redirect': { severity: 'high', points: 30, category: 'Network', title: 'Redirect to a concealed address', description: 'The page is sent to a remote address that is not written in the source and only appears once the code is decoded.', example: 'location.href = lookup(0x2a)  // decodes to "https://…"' },
   'script-injection': { severity: 'high', points: 15, category: 'Execution', title: 'Dynamic script source', description: 'Review the source assigned to a script element.', example: 'script.src = computedUrl' },
   'dom-injection': { severity: 'high', points: 20, category: 'Execution', title: 'Markup that runs code', description: 'Markup written into the page contains a script, a frame or an inline event handler.', example: 'document.write("<script src=…>")' },
   'remote-import': { severity: 'high', points: 20, category: 'Execution', title: 'Remote dynamic import', description: 'A module is imported at run time from an absolute, data: or blob: URL.', example: 'import("https://…/x.js")' },
@@ -20,6 +24,7 @@ export const RULES = {
   redirect: { severity: 'medium', points: 10, category: 'Network', title: 'Scripted redirect', description: 'The page is sent to a destination that is assembled at run time or carries visitor data.', example: 'location.href = "https://…/" + document.cookie' },
   'wallet-interaction': { severity: 'medium', points: 15, category: 'Abuse', title: 'Wallet transaction request', description: 'The script asks a crypto wallet to sign, send or approve. Review what is being authorised.', example: 'ethereum.request({ method: "eth_sendTransaction" })' },
   'crypto-mining': { severity: 'high', points: 40, category: 'Abuse', title: 'Cryptocurrency miner', description: 'Names or endpoints of a known in-browser miner are present.', example: 'new CoinHive.Anonymous(key).start()' },
+  'visitor-targeting': { severity: 'high', points: 30, category: 'Evasion', title: 'Acts only for selected visitors', description: 'A redirect or injected content is shown only to visitors who arrive from a search engine or another chosen site. The site owner, who visits directly, sees nothing.', example: 'if (document.referrer.indexOf("google") > 0) location.href = "https://…"' },
   'anti-debugging': { severity: 'medium', points: 15, category: 'Evasion', title: 'Anti-debugging', description: 'The script traps or detects developer tools.', example: 'setInterval(() => { debugger }, 100)' },
   fingerprinting: { severity: 'low', points: 5, category: 'Evasion', title: 'Device fingerprinting', description: 'Several device and browser traits are collected together.', example: 'userAgent + hardwareConcurrency + canvas.toDataURL()' },
   obfuscation: { severity: 'low', points: 10, category: 'Evasion', title: 'Obfuscated content', description: 'Review encoded or reconstructed strings.', example: 'atob("…") · String.fromCharCode(…) · "\\x65\\x76"' },
@@ -52,20 +57,31 @@ export function createHelpers(evaluator) {
   const property = (node) => (node?.type !== 'MemberExpression' ? undefined
     : node.computed ? (typeof node.property?.value === 'string' ? node.property.value : evaluator.string(node.property)) : name(node.property));
   const globalObject = (node) => ['window', 'globalThis', 'self', 'top', 'parent', 'frames'].includes(name(node));
-  const browserObject = (node, target) => name(node) === target || (property(node) === target && globalObject(node.object));
+  // Uses of another name for the document: var d = document, or the parameter of a function called
+  // on the spot with it. Filled once the names in scope are known, before any rule is applied.
+  const documentAliases = new WeakSet();
+  const browserObject = (node, target) => name(node) === target || (property(node) === target && globalObject(node.object)) ||
+    (target === 'document' && documentAliases.has(node));
   const isCall = (node, target) => node?.type === 'CallExpression' && name(node.callee) === target;
   const isNew = (node, target) => node?.type === 'NewExpression' &&
     (name(node.callee) === target || (property(node.callee) === target && globalObject(node.callee.object)));
   // String pieces that are visible in an expression: literals, template text and anything that folds.
-  const stringPieces = (node, out = []) => {
+  const stringPieces = (node, out = [], state = { follows: 0 }) => {
     if (!node || typeof node.type !== 'string' || isFunction(node)) return out;
     const folded = evaluator.string(node);
     if (folded !== undefined) { out.push(folded); return out; }
     if (node.type === 'TemplateLiteral') for (const quasi of node.quasis) out.push(quasi.value.cooked ?? '');
+    // var html = '<i' + tag + ' src="' + url + '">'; el.innerHTML += html;
+    // A name that does not fold whole, because one part of it is unknown, still has readable parts.
+    if (node.type === 'Identifier') {
+      const definition = state.follows++ < 16 ? evaluator.definitionOf(node.name) : undefined;
+      if (definition && definition !== node) stringPieces(definition, out, state);
+      return out;
+    }
     for (const [key, child] of Object.entries(node)) {
       if (key === 'loc' || key === 'type') continue;
-      if (Array.isArray(child)) for (const item of child) stringPieces(item, out);
-      else if (child && typeof child.type === 'string') stringPieces(child, out);
+      if (Array.isArray(child)) for (const item of child) stringPieces(item, out, state);
+      else if (child && typeof child.type === 'string') stringPieces(child, out, state);
     }
     return out;
   };
@@ -77,15 +93,19 @@ export function createHelpers(evaluator) {
     if (node?.type === 'TemplateLiteral') return node.quasis[0].value.cooked ?? undefined;
     return undefined;
   };
-  return { property, globalObject, browserObject, isCall, isNew, stringPieces, prefix };
+  return { property, globalObject, browserObject, isCall, isNew, stringPieces, prefix, documentAliases };
 }
 
-export function collectFindings(ast, source, evaluator, locate) {
+/**
+ * options.concealed(text) says whether a text is absent from the source as it was given, so that it
+ * only came to light through decoding.
+ */
+export function collectFindings(ast, source, evaluator, locate, options = {}) {
   const helpers = createHelpers(evaluator);
-  const { property, globalObject, browserObject, isCall, isNew, stringPieces } = helpers;
+  const { property, globalObject, browserObject, isCall, isNew, stringPieces, documentAliases } = helpers;
   const found = new Map();
   const layers = [];
-  const stats = { calls: 0, opaqueCalls: 0, identifiers: new Set(), hexIdentifiers: new Set() };
+  const stats = { calls: 0, opaqueCalls: 0, tableCalls: 0, identifiers: new Set(), hexIdentifiers: new Set() };
   const bindings = new WeakMap();
   const assignments = [];
   const firstReassignment = new WeakMap();
@@ -112,7 +132,9 @@ export function collectFindings(ast, source, evaluator, locate) {
   const scriptCreation = (node, ancestors) => node?.type === 'CallExpression' &&
     property(node.callee) === 'createElement' &&
     (documentObject(node.callee.object) || Boolean(ancestors && boundDocument(node.callee.object, ancestors))) &&
-    (literal(node.arguments[0], 'script') || evaluator.string(node.arguments[0]) === 'script');
+    (literal(node.arguments[0], 'script') || evaluator.string(node.arguments[0]) === 'script' ||
+      // (function (w, d, tag, url) { d.createElement(tag) })(window, document, 'script', '...')
+      Boolean(ancestors && boundText(node.arguments[0], ancestors) === 'script'));
   const nativeCallee = (node) => name(node) ?? undefined;
   const sinkName = (callee) => {
     const direct = nativeCallee(callee);
@@ -184,15 +206,24 @@ export function collectFindings(ast, source, evaluator, locate) {
     return !ancestors.filter(isExecutionScope).some((scope) => (changes?.get(scope) ?? Infinity) < node.start);
   };
   const assignmentsTo = new Map();
+  let aliasesDocument = false;
   // (function (d) { ... })(document): the parameter is the document inside the function.
   const bindParameters = (node, _state, ancestors) => {
     const call = ancestors.at(-2);
     const immediate = call?.type === 'CallExpression' && call.callee === node;
-    node.params.forEach((param, index) => bind(node, param, immediate && documentObject(call.arguments[index]) ? { document: true } : false));
+    node.params.forEach((param, index) => {
+      const argument = immediate ? call.arguments[index] : undefined;
+      const isDocument = Boolean(argument) && documentObject(argument);
+      const text = argument ? evaluator.string(argument) : undefined;
+      if (isDocument) aliasesDocument = true;
+      bind(node, param, isDocument || text !== undefined ? { document: isDocument, text } : false);
+    });
   };
   const boundSocket = boundAs('websocket');
   const boundScript = boundAs('script');
   const boundDocument = boundAs('document');
+  /** The text a parameter was given by the call that runs its function on the spot, if it still holds it. */
+  const boundText = (node, ancestors) => (boundAs('text')(node, ancestors) ? resolveBinding(name(node), ancestors).binding.value.text : undefined);
   // element = document.createElement('script') with no declaration: a parameter or a global reused as
   // the variable. The name holds a script element when the last value assigned to it before this
   // point, in the same scope, is one.
@@ -220,6 +251,37 @@ export function collectFindings(ast, source, evaluator, locate) {
     return false;
   };
   const markup = (node) => MARKUP_THAT_RUNS.test(stringPieces(node).join(''));
+
+  // Whether an expression looks at where the visitor came from: document.referrer itself, a variable
+  // set from it, or a parameter named for it.
+  const readsReferrer = (node, depth = 0, follows = 0) => {
+    if (!node || typeof node.type !== 'string' || isFunction(node) || depth > 24) return false;
+    if (node.type === 'MemberExpression' && property(node) === 'referrer') return true;
+    if (node.type === 'Identifier') {
+      if (/^_*refer+er\w{0,3}$/i.test(node.name)) return true;
+      const definition = follows < 2 ? evaluator.definitionOf(node.name) : undefined;
+      return Boolean(definition) && definition !== node && readsReferrer(definition, depth + 1, follows + 1);
+    }
+    return Object.entries(node).some(([key, child]) => key !== 'type' && key !== 'loc' &&
+      (Array.isArray(child) ? child.some((item) => readsReferrer(item, depth + 1, follows)) : readsReferrer(child, depth + 1, follows)));
+  };
+  /** Reports an action that only happens on a branch chosen by the visitor's referrer. */
+  const targeted = (node, ancestors) => {
+    for (let index = ancestors.length - 2; index >= 0; index--) {
+      const outer = ancestors[index];
+      const inner = ancestors[index + 1];
+      const test = (outer.type === 'IfStatement' || outer.type === 'ConditionalExpression') && inner !== outer.test ? outer.test
+        : outer.type === 'LogicalExpression' && inner === outer.right ? outer.left : undefined;
+      if (test && readsReferrer(test)) { add('visitor-targeting', node); return; }
+    }
+  };
+  // A fixed remote address that is not written in the source as given: it took decoding to see it.
+  const hiddenAddress = (node) => node?.type === 'Literal' && typeof node.value === 'string' &&
+    /^(?:https?:)?\/\/[^/\s]/i.test(node.value) && Boolean(options.concealed?.(node.value));
+  const locationTarget = (left) => {
+    const key = property(left);
+    return (name(left) ?? (key === 'href' ? property(left.object) ?? name(left.object) : key)) === 'location';
+  };
   const fingerprint = (key, node) => { if (!fingerprints.has(key)) fingerprints.set(key, node); };
 
   ancestor(ast, {
@@ -227,8 +289,10 @@ export function collectFindings(ast, source, evaluator, locate) {
       const declaration = ancestors.at(-2);
       const chain = ancestors.slice(0, -1);
       // Whether it is a script element is asked later: the names in scope are not all bound yet.
+      const isDocument = Boolean(node.init) && documentObject(node.init);
+      if (isDocument) aliasesDocument = true;
       bind(scopeOf(ancestors.slice(0, -2), declaration.kind !== 'var'), node.id,
-        { websocket: isNew(node.init, 'WebSocket'), document: documentObject(node.init), get script() { return scriptCreation(node.init, chain); } });
+        { websocket: isNew(node.init, 'WebSocket'), document: isDocument, get script() { return scriptCreation(node.init, chain); } });
     },
     AssignmentExpression(node, _state, ancestors) {
       if (!name(node.left)) return;
@@ -251,6 +315,9 @@ export function collectFindings(ast, source, evaluator, locate) {
     const byExecutionScope = byName.get(assignment.identifier);
     const executionScope = scopeOf(assignment.ancestors, false);
     byExecutionScope.set(executionScope, Math.min(byExecutionScope.get(executionScope) ?? Infinity, assignment.start));
+  }
+  if (aliasesDocument) {
+    ancestor(ast, { Identifier(node, _state, ancestors) { if (node.name !== 'document' && boundDocument(node, ancestors)) documentAliases.add(node); } });
   }
 
   const recordSink = (node) => {
@@ -284,6 +351,30 @@ export function collectFindings(ast, source, evaluator, locate) {
         (isFunction(parent) && ['setInterval', 'setTimeout'].includes(sinkName(ancestors[index - 1]?.callee ?? {})) && ancestors[index - 1].arguments?.[0] === parent));
       if (repeated) add('anti-debugging', node);
     },
+    ObjectExpression(node) {
+      // { QkZoN: function (a, b, c) { return a(b, c); }, aBTEN: function (a, b) { return a + b; } }
+      // Control-flow flattening routes every call and operator through a table like this one, as
+      // table.QkZoN(fetch, url, options). The call that really happens is an argument, which the
+      // rules do not follow, so the table's presence is counted and lowers the verdict's confidence.
+      const proxies = node.properties.filter((entry) => {
+        const key = entry.key?.type === 'Literal' ? entry.key.value : name(entry.key);
+        const fn = entry.value;
+        if (typeof key !== 'string' || !/^[A-Za-z]{5}$/.test(key) || !isFunction(fn) || fn.body.type !== 'BlockStatement' || !fn.body.body.length) return false;
+        // The return may follow the encoder's own lookup wrappers, which are function declarations.
+        const last = fn.body.body[fn.body.body.length - 1];
+        const returned = last.type === 'ReturnStatement' && fn.body.body.slice(0, -1).every((statement) => statement.type === 'FunctionDeclaration') ? last.argument : undefined;
+        const params = fn.params.map(name);
+        // Hand-written code has small helper objects too. The encoder's are told apart by its machine-made
+        // parameter names or, when it was set to emit short names, by keys that are random letters
+        // (QkZoN) where a person writes a word (total, getId, Apply).
+        if (!params.length || params.some((param) => typeof param !== 'string')) return false;
+        if (!params.every((param) => /^_0x[0-9a-f]+$/i.test(param)) && /^[A-Z]?[a-z]+(?:[A-Z][a-z]+)?$/.test(key)) return false;
+        const own = (item) => item?.type === 'Identifier' && params.includes(item.name);
+        if (returned?.type === 'CallExpression') return own(returned.callee) && returned.arguments.every(own);
+        return (returned?.type === 'BinaryExpression' || returned?.type === 'LogicalExpression') && own(returned.left) && own(returned.right);
+      });
+      if (proxies.length >= 2) stats.tableCalls++;
+    },
     BinaryExpression(node) {
       if (node.operator !== '-') return;
       const pair = [property(node.left), property(node.right)].sort().join(',');
@@ -309,8 +400,13 @@ export function collectFindings(ast, source, evaluator, locate) {
           (literal(node.arguments[0], 'message') || evaluator.string(node.arguments[0]) === 'message') && directSink(handler(node.arguments[1]))) {
         add('remote-code-execution-chain', node);
       }
-      if ((method === 'write' || method === 'writeln') && documentObject(callee.object) && node.arguments.some(markup)) add('dom-injection', node);
-      if (method === 'insertAdjacentHTML' && markup(node.arguments[1])) add('dom-injection', node);
+      if ((method === 'write' || method === 'writeln') && documentObject(callee.object) && node.arguments.some(markup)) { add('dom-injection', node); targeted(node, ancestors); }
+      if (method === 'insertAdjacentHTML' && markup(node.arguments[1])) { add('dom-injection', node); targeted(node, ancestors); }
+      if ((method === 'replace' || method === 'assign') && /location$/.test(property(callee.object) ?? name(callee.object) ?? '')) {
+        targeted(node, ancestors);
+        if (hiddenAddress(node.arguments[0])) add('hidden-redirect', node);
+      }
+      if (method === 'open' && globalObject(callee.object) && node.arguments.length) targeted(node, ancestors);
       if (isCall(node, 'importScripts') && node.arguments.some((arg) => blobUrl(arg))) add('blob-code-execution', node);
       if ((method === 'readText' || method === 'read') && property(callee.object) === 'clipboard') add('clipboard-access', node);
       if (method === 'getData' && property(callee.object) === 'clipboardData') add('clipboard-access', node);
@@ -349,10 +445,16 @@ export function collectFindings(ast, source, evaluator, locate) {
       if (key === 'onmessage' && websocketReceiver(node.left.object, ancestors) && directSink(handler(node.right))) {
         add('remote-code-execution-chain', node);
       }
-      if (key === 'src' && scriptReceiver(node.left.object, ancestors) && node.right.type !== 'Literal') {
-        add(blobUrl(node.right) ? 'blob-code-execution' : 'script-injection', node);
+      if (key === 'src' && scriptReceiver(node.left.object, ancestors)) {
+        if (node.right.type !== 'Literal') add(blobUrl(node.right) ? 'blob-code-execution' : 'script-injection', node);
+        // A fixed address is how ordinary loaders are written, unless it took decoding to see it.
+        else if (hiddenAddress(node.right)) add('hidden-script-source', node);
       }
-      if ((key === 'innerHTML' || key === 'outerHTML' || key === 'srcdoc') && markup(node.right)) add('dom-injection', node);
+      if ((key === 'innerHTML' || key === 'outerHTML' || key === 'srcdoc') && markup(node.right)) { add('dom-injection', node); targeted(node, ancestors); }
+      if (locationTarget(node.left)) {
+        targeted(node, ancestors);
+        if (hiddenAddress(node.right)) add('hidden-redirect', node);
+      }
     },
   });
 
@@ -363,5 +465,5 @@ export function collectFindings(ast, source, evaluator, locate) {
   for (const flow of collectFlows(ast, evaluator, helpers)) add(flow.id, flow.node, flow.detail);
 
   const findings = [...found.values()];
-  return { findings, layers, stats: { calls: stats.calls, opaqueCalls: stats.opaqueCalls, identifiers: stats.identifiers.size, hexIdentifiers: stats.hexIdentifiers.size } };
+  return { findings, layers, stats: { calls: stats.calls, opaqueCalls: stats.opaqueCalls, tableCalls: stats.tableCalls, identifiers: stats.identifiers.size, hexIdentifiers: stats.hexIdentifiers.size } };
 }
