@@ -5,6 +5,7 @@ import './style.css';
 import { analyze } from '../src/analyze.js';
 import { defang } from '../src/indicators.js';
 import { RULES } from '../src/rules.js';
+import { startSandboxRun, formatUnlessChanged, referrerOption } from './runs.js';
 import backdoor from './samples/websocket-backdoor.txt?raw';
 import skimmer from './samples/skimmer.txt?raw';
 import stringArray from './samples/string-array.txt?raw';
@@ -293,31 +294,23 @@ function emulateSource() {
   cancelSandbox();
   run();
   if (!current) return;
-  const worker = new Worker(new URL('./emulate-worker.js', import.meta.url), { type: 'module' });
   const button = $('#emulate-button');
   button.disabled = true;
   say('Running in the sandbox');
-  let done = false;
-  const finish = (message, state) => {
-    if (done) return;
-    done = true;
-    clearTimeout(timer);
-    worker.terminate();
-    cancelSandbox = () => {};
-    button.disabled = false;
-    if (message) say(message, state);
-  };
-  // Called when the text in the box stops being the text that is running: the run is ended, not left
-  // to finish against a script that is no longer there.
-  cancelSandbox = () => finish('The source changed, so the sandbox run was stopped.');
-  const timer = setTimeout(() => finish('The sandbox did not answer and was stopped. Static findings are shown.', 'error'), 12000);
-  worker.onmessage = (event) => {
-    if (source.value !== text) { cancelSandbox(); return; }
-    if (event.data.report) { finish(); present(event.data.report, text); }
-    else finish(`The sandbox failed: ${event.data.error}. Static findings are shown.`, 'error');
-  };
-  worker.onerror = () => finish('The sandbox could not start. Static findings are shown.', 'error');
-  worker.postMessage({ source: text });
+  // The returned function is called when the text in the box stops being the text that is running:
+  // the run is ended, not left to finish against a script that is no longer there.
+  cancelSandbox = startSandboxRun({
+    createWorker: () => new Worker(new URL('./emulate-worker.js', import.meta.url), { type: 'module' }),
+    text,
+    options: referrerOption($('#referrer').value),
+    currentText: () => source.value,
+    onReport: (report) => present(report, text),
+    onEnd: (message, state) => {
+      cancelSandbox = () => {};
+      button.disabled = false;
+      if (message) say(message, state);
+    },
+  });
 }
 source.addEventListener('input', () => cancelSandbox());
 
@@ -407,19 +400,23 @@ editor.addEventListener('drop', (event) => {
   readFile(event.dataTransfer.files[0]);
 });
 $('#format-button').addEventListener('click', async () => {
-  const before = source.value;
-  if (!before.trim()) return;
+  if (!source.value.trim()) return;
   say('Formatting');
   try {
-    // The formatter is large, so it is fetched only when asked for. It parses the text; it does not run it.
-    const [prettier, babel, estree, html] = await Promise.all([
-      import('prettier/standalone'), import('prettier/plugins/babel'), import('prettier/plugins/estree'), import('prettier/plugins/html'),
-    ]);
     const parser = current?.input.kind === 'html' ? 'html' : 'babel';
-    const formatted = await prettier.format(before, { parser, plugins: [babel, estree, html], printWidth: 100 });
     // The formatter is awaited; text typed or loaded in the meantime wins over its result.
-    if (source.value !== before) { say('The source changed while it was being formatted, so it was left as it is'); return; }
-    load(formatted);
+    const applied = await formatUnlessChanged({
+      currentText: () => source.value,
+      format: async (text) => {
+        // The formatter is large, so it is fetched only when asked for. It parses the text; it does not run it.
+        const [prettier, babel, estree, html] = await Promise.all([
+          import('prettier/standalone'), import('prettier/plugins/babel'), import('prettier/plugins/estree'), import('prettier/plugins/html'),
+        ]);
+        return prettier.format(text, { parser, plugins: [babel, estree, html], printWidth: 100 });
+      },
+      apply: load,
+    });
+    if (!applied) say('The source changed while it was being formatted, so it was left as it is');
   } catch {
     say('This source could not be formatted', 'error');
   }

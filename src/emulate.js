@@ -12,7 +12,8 @@ import { newQuickJSWASMModuleFromVariant } from 'quickjs-emscripten-core';
 import variant from '#quickjs-variant';
 import { analyze } from './analyze.js';
 import { extractScripts } from './html.js';
-import { validateSource } from './validate.js';
+import { readPhp, startsLikePhp, phpScripts } from './php.js';
+import { validateSource, checkReferrer, DEFAULT_REFERRER } from './validate.js';
 import { GUEST_ENVIRONMENT } from './guest.js';
 
 const DEFAULTS = { timeoutMs: 2000, memoryBytes: 64 * 1024 * 1024, stackBytes: 160 * 1024 };
@@ -80,10 +81,23 @@ export function instrument(code) {
  * Runs source in the sandbox and returns what it tried to do.
  * `source` is one script, or a list of scripts that share one page.
  */
+export { DEFAULT_REFERRER, checkReferrer };
+
+/** The scripts of a page. For a PHP file: the ones between its PHP blocks, then the ones it prints. */
+function pageScripts(source) {
+  const php = startsLikePhp(source) || /<\?php\s/i.test(source) ? readPhp(source) : undefined;
+  if (!php) return extractScripts(source).chunks;
+  // A chunk that may be PHP text is run only if it is JavaScript at all; see phpScripts.
+  const isScript = (code) => { try { parse(code, { ecmaVersion: 'latest', sourceType: 'script', allowReturnOutsideFunction: true }); return true; } catch { return false; } };
+  const inMarkup = phpScripts(source, php, extractScripts).chunks.filter((chunk) => !chunk.maybePhp || isScript(chunk.code));
+  return [...inMarkup, ...(php.printed.trim() ? extractScripts(php.printed).chunks : [])];
+}
+
 export async function emulate(source, options = {}) {
   const scripts = Array.isArray(source) ? source : [source];
   for (const script of scripts) validateSource(script, options);
   const { timeoutMs, memoryBytes, stackBytes } = { ...DEFAULTS, ...options };
+  const referrer = checkReferrer(options.referrer ?? DEFAULT_REFERRER);
   const result = { ran: true, stopped: 'completed', truncated: false, events: [], diagnostics: [] };
   let recorded = 0;
   let instrumented = 0;
@@ -171,7 +185,9 @@ export async function emulate(source, options = {}) {
 
     const setup = evaluate(GUEST_ENVIRONMENT, 'environment.js');
     if (!setup.value) throw new Error('the sandbox environment did not start');
-    const made = context.callFunction(setup.value, context.undefined, record, prepare);
+    const settings = context.newString(JSON.stringify({ referrer }));
+    const made = context.callFunction(setup.value, context.undefined, record, prepare, settings);
+    settings.dispose();
     setup.value.dispose();
     record.dispose();
     prepare.dispose();
@@ -274,7 +290,7 @@ export async function analyzeWithEmulation(source, options = {}) {
   options.onStatic?.(first); // a caller that may have to end the run early keeps this report to fall back on
   // A handler or javascript: URL is a function body: it may return, and it runs when its event fires.
   const scripts = first.input.kind === 'javascript' ? [source]
-    : extractScripts(source).chunks.map((chunk) => (chunk.body ? `(function () {\n${chunk.code}\n}).call(document);` : chunk.code));
+    : pageScripts(source).map((chunk) => (chunk.body ? `(function () {\n${chunk.code}\n}).call(document);` : chunk.code));
   const emulation = scripts.length ? await emulate(scripts, options)
     : { ran: false, stopped: 'completed', truncated: false, events: [], diagnostics: ['no script to run'] };
   const report = analyze(source, { ...options, observed: describeEvents(emulation.events) });

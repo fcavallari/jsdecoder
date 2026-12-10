@@ -19,7 +19,7 @@
     "jsdecoder": "./bin/jsdecoder.js"
   },
   "scripts": {
-    "test": "node --test",
+    "test": "node --test test/*.test.js",
     "build:pages": "vite build"
   },
   "dependencies": {

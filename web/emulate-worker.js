@@ -5,7 +5,7 @@ import { analyzeWithEmulation } from '../src/emulate.js';
 
 self.onmessage = async (event) => {
   try {
-    self.postMessage({ report: await analyzeWithEmulation(event.data.source) });
+    self.postMessage({ report: await analyzeWithEmulation(event.data.source, event.data.options ?? {}) });
   } catch (error) {
     self.postMessage({ error: String(error?.message ?? error) });
   }
