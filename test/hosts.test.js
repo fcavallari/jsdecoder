@@ -5,6 +5,7 @@ import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { analyzeInSandbox } from '../bin/sandbox-host.js';
+import { formatInWorker } from '../bin/format-host.js';
 import { startSandboxRun, formatUnlessChanged, referrerOption } from '../web/runs.js';
 import { emulate, analyzeWithEmulation } from '../src/emulate.js';
 
@@ -31,6 +32,42 @@ test('a worker that cannot start is reported as an error, with static findings',
   const report = await analyzeInSandbox('eval(x);', {}, 50, { workerUrl: new URL('./fixtures/no-such-worker.js', import.meta.url), killMarginMs: 5000 });
   assert.equal(report.emulation.stopped, 'error');
   assert.ok(report.findings.some((finding) => finding.id === 'dynamic-code-execution'));
+});
+
+// --- the CLI's format worker ---------------------------------------------------------------------
+
+// Stand-in workers written inline, so no file is added: each answers as told and then never yields.
+const inlineWorker = (body) => new URL(`data:text/javascript,${encodeURIComponent(`import { parentPort } from 'node:worker_threads';\n${body}`)}`);
+const unformatted = { code: 'var a=1', changed: false, layers: [{ depth: 1, via: 'eval', line: 1, code: 'var b=2' }, { depth: 1, via: 'eval', line: 1, code: 'var c=3' }] };
+
+test('a format worker that never answers is ended and the code is left unformatted', async () => {
+  const started = Date.now();
+  const result = await formatInWorker(unformatted, 'javascript', { timeoutMs: 100, workerUrl: inlineWorker('for (;;) {}') });
+  assert.equal(result.stopped, 'timeout');
+  assert.deepEqual(result.deobfuscated, unformatted);
+  assert.ok(Date.now() - started < 3000);
+});
+
+test('pieces that arrived before the format deadline are kept', async () => {
+  const body = "parentPort.postMessage({ piece: { index: -1, code: 'var a = 1;' } });\nparentPort.postMessage({ piece: { index: 1, code: 'var c = 3;' } });\nfor (;;) {}";
+  const result = await formatInWorker(unformatted, 'javascript', { timeoutMs: 1500, workerUrl: inlineWorker(body) });
+  assert.equal(result.stopped, 'timeout');
+  assert.equal(result.deobfuscated.code, 'var a = 1;');
+  assert.deepEqual(result.deobfuscated.layers.map((layer) => layer.code), ['var b=2', 'var c = 3;']);
+  assert.deepEqual(unformatted.layers.map((layer) => layer.code), ['var b=2', 'var c=3'], 'the input is not changed');
+});
+
+test('a format worker that fails is reported as an error, with the code unformatted', async () => {
+  const result = await formatInWorker(unformatted, 'javascript', { timeoutMs: 5000, workerUrl: inlineWorker("throw new Error('boom');") });
+  assert.equal(result.stopped, 'error');
+  assert.deepEqual(result.deobfuscated, unformatted);
+});
+
+test('the format worker formats every piece within its budget', async () => {
+  const result = await formatInWorker({ code: 'function f(a,b){return a}', changed: false, layers: [{ depth: 1, via: 'eval', line: 1, code: 'function g(x){return x}' }] }, 'javascript');
+  assert.equal(result.stopped, false);
+  assert.ok(result.deobfuscated.code.includes('function f(a, b) {'));
+  assert.ok(result.deobfuscated.layers[0].code.includes('function g(x) {'));
 });
 
 // --- the page's sandbox run ----------------------------------------------------------------------

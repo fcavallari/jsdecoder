@@ -19,11 +19,11 @@ async function inTempDir(run) {
   }
 }
 
-function invoke(args, input) {
+function invoke(args, input, timeout = 10_000) {
   return spawnSync(process.execPath, [cli, ...args], {
     input,
     encoding: 'utf8',
-    timeout: 10_000,
+    timeout,
     maxBuffer: 16 * 1024 * 1024,
   });
 }
@@ -153,7 +153,23 @@ test('analyze --json carries formatted deobfuscated code, findings unchanged', (
 test('deobfuscate formats a large minified input in time', () => {
   const count = 44_000;
   const input = Array.from({ length: count }, (_, index) => `function f${index}(a,b){return a+b};`).join('');
-  const result = invoke(['deobfuscate', '-'], input);
+  const result = invoke(['deobfuscate', '-'], input, 30_000); // analysis plus the formatting budget
   assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stderr, '');
   assert.ok(result.stdout.split('\n').length > count);
+});
+
+test('formatting that overruns its budget is stopped and the run still succeeds', () => {
+  // Deep nesting that the formatter is slow on but the analyzer reads quickly.
+  const piece = `${'f(()=>'.repeat(50)}1${')'.repeat(50)};`;
+  const input = piece.repeat(Math.ceil(200_000 / piece.length));
+  const started = Date.now();
+  const result = invoke(['analyze', '-', '--json'], input, 30_000); // the formatting budget plus analysis
+  const elapsed = Date.now() - started;
+  assert.equal(result.status, 0, result.stderr);
+  const report = JSON.parse(result.stdout);
+  assert.ok(report.deobfuscated.code === input, 'the readable code is left unformatted');
+  // Whichever ends the worker first, its deadline or its memory cap; the timer itself is tested in hosts.test.js.
+  assert.match(result.stderr, /^formatting stopped \((timeout|error)\); some readable code is shown unformatted$/m);
+  assert.ok(elapsed < 20_000, `took ${elapsed} ms`);
 });
