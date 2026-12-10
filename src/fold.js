@@ -945,6 +945,32 @@ export function createEvaluator(ast, source) {
   }
   if (computedGlobalWrites.length) memo.clear();
 
+  // Every use of the accessor, or of a wrapper of it, must be one this evaluator reads: a call by name, or
+  // handing it to an alias that can be followed. Any other use (an alias given a value twice, a ternary,
+  // an object or array, an argument, .call) passes it somewhere the evaluator cannot follow, so the strings
+  // read through it stay hidden. Each counts as a lookup left unresolved, which also keeps the accessor and
+  // its array in the readable code for that use to reach. Uses inside the plumbing itself do not count.
+  if (accessors.size) {
+    const lookupFn = (target) => isObject(target) && target.t === 'fn' && (accessors.has(target.node) || wrappers.has(target.node));
+    const lookups = new Set();
+    for (const [id, entry] of definitions) {
+      if (entry.nodes.some((node) => node.type === 'Identifier' || isFunction(node)) && lookupFn(identifier(id, 0))) lookups.add(id);
+    }
+    const inside = [...accessors.keys(), ...wrappers.keys(), ...[...stringArrays.values()].map((entry) => entry.node).filter(Boolean)];
+    const accounted = new Set();
+    full(ast, (node) => {
+      if (node.type === 'CallExpression') accounted.add(node.callee);
+      else if (node.type === 'VariableDeclarator') { accounted.add(node.id); if (lookups.has(name(node.id))) accounted.add(node.init); }
+      else if (node.type === 'AssignmentExpression' && node.left.type === 'Identifier') { accounted.add(node.left); if (node.operator === '=' && lookups.has(name(node.left))) accounted.add(node.right); }
+      else if (isFunction(node)) { accounted.add(node.id); for (const param of node.params) accounted.add(param); }
+    });
+    full(ast, (node) => {
+      if (node.type !== 'Identifier' || accounted.has(node) || !lookups.has(name(node))) return;
+      if (inside.some((fn) => node.start >= fn.start && node.end <= fn.end)) return;
+      stats.unresolvedAccessorCalls++;
+    });
+  }
+
   const value = (node) => evaluate(node);
   return {
     value,
