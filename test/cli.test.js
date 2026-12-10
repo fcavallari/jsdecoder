@@ -6,6 +6,8 @@ import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
+import { analyze } from '../src/index.js';
+
 const cli = fileURLToPath(new URL('../bin/jsdecoder.js', import.meta.url));
 
 async function inTempDir(run) {
@@ -22,6 +24,7 @@ function invoke(args, input) {
     input,
     encoding: 'utf8',
     timeout: 10_000,
+    maxBuffer: 16 * 1024 * 1024,
   });
 }
 
@@ -124,4 +127,33 @@ test('--defang makes indicators unclickable in both output formats', () => {
   const report = JSON.parse(invoke(['analyze', '-', '--json', '--defang'], source).stdout);
   assert.deepEqual(report.indicators.urls, ['hxxps://c[.]example[.]net/x']);
   assert.deepEqual(report.indicators.domains, ['c[.]example[.]net']);
+});
+
+test('deobfuscate formats minified source with nothing to decode', () => {
+  const result = invoke(['deobfuscate', '-'], 'function f(a,b){if(a){return b}return a+b}');
+  assert.equal(result.status, 0, result.stderr);
+  assert.ok(result.stdout.includes('function f(a, b) {\n  if (a) {'), result.stdout);
+});
+
+test('deobfuscate --json carries formatted code', () => {
+  const result = invoke(['deobfuscate', '-', '--json'], 'function f(a,b){if(a){return b}return a+b}');
+  assert.equal(result.status, 0, result.stderr);
+  assert.ok(JSON.parse(result.stdout).code.includes('function f(a, b) {'));
+});
+
+test('analyze --json carries formatted deobfuscated code, findings unchanged', () => {
+  const input = 'eval(x);function f(a,b){return a}';
+  const result = invoke(['analyze', '-', '--json'], input);
+  assert.equal(result.status, 0, result.stderr);
+  const report = JSON.parse(result.stdout);
+  assert.ok(report.deobfuscated.code.includes('function f(a, b) {'));
+  assert.deepEqual(report.findings[0].location, analyze(input).findings[0].location);
+});
+
+test('deobfuscate formats a large minified input in time', () => {
+  const count = 44_000;
+  const input = Array.from({ length: count }, (_, index) => `function f${index}(a,b){return a+b};`).join('');
+  const result = invoke(['deobfuscate', '-'], input);
+  assert.equal(result.status, 0, result.stderr);
+  assert.ok(result.stdout.split('\n').length > count);
 });

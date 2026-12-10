@@ -2,7 +2,7 @@ import { format } from 'prettier/standalone';
 import * as babel from 'prettier/plugins/babel';
 import * as estree from 'prettier/plugins/estree';
 
-const OPTIONS = { parser: 'babel', plugins: [babel, estree], printWidth: 100 };
+const OPTIONS = { parser: 'babel', plugins: [babel, estree], printWidth: 100, endOfLine: 'auto' };
 
 // An HTML page's code is a set of scripts, each introduced by a header line.
 const SECTION_BREAK = /\n\n(?=\/\/ [^\n]*, line \d+(?:\n|$))/;

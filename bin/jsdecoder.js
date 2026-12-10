@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { createReadStream } from 'node:fs';
 import { stdin, stdout, stderr } from 'node:process';
-import { analyze, beautify, decodeStaticStrings, defang } from '../src/index.js';
+import { analyze, beautify, decodeStaticStrings, defang, formatReadable } from '../src/index.js';
 import { checkReferrer } from '../src/validate.js';
 import { analyzeInSandbox, EMULATION_MS } from './sandbox-host.js';
 
@@ -141,11 +141,14 @@ async function main(args) {
     const source = await readSource(inputPath ?? '-', maxSourceBytes);
     if (command === 'analyze') {
       const report = sandbox ? await analyzeInSandbox(source, sandboxOptions, sandboxMs) : analyze(source, { maxSourceBytes });
+      if (json || pretty) report.deobfuscated = await formatReadable(report.deobfuscated);
       if (safe) defangReport(report);
       stdout.write(json || pretty ? `${JSON.stringify(report, null, pretty ? 2 : 0)}\n` : humanReport(report));
       for (const diagnostic of report.metadata.diagnostics) stderr.write(`${printable(diagnostic)}\n`);
     } else if (command === 'deobfuscate') {
-      const { deobfuscated, metadata } = sandbox ? await analyzeInSandbox(source, sandboxOptions, sandboxMs) : analyze(source, { maxSourceBytes });
+      const report = sandbox ? await analyzeInSandbox(source, sandboxOptions, sandboxMs) : analyze(source, { maxSourceBytes });
+      const { metadata } = report;
+      const deobfuscated = await formatReadable(report.deobfuscated);
       if (json) stdout.write(`${JSON.stringify(deobfuscated)}\n`);
       else {
         stdout.write(`${onScreen(deobfuscated.code.trimEnd())}\n`);
