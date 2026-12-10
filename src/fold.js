@@ -945,6 +945,26 @@ export function createEvaluator(ast, source) {
   }
   if (computedGlobalWrites.length) memo.clear();
 
+  // A name given the accessor more than once, or the accessor and something else, cannot be followed, so
+  // a call through it reads no string. It is a lookup all the same: it counts as one left unresolved, which
+  // also keeps the accessor and its array in the readable code for that call to reach.
+  if (accessors.size) {
+    const isLookup = (node) => { const target = evaluate(node); return isObject(target) && target.t === 'fn' && (accessors.has(target.node) || wrappers.has(target.node)); };
+    const mayHold = new Set();
+    for (let grew = true; grew;) {
+      grew = false;
+      for (const [id, entry] of definitions) {
+        if (mayHold.has(id)) continue;
+        if (entry.nodes.some((node) => node.type === 'Identifier' && (mayHold.has(name(node)) || isLookup(node)))) { mayHold.add(id); grew = true; }
+      }
+    }
+    if (mayHold.size) {
+      full(ast, (node) => {
+        if (node.type === 'CallExpression' && node.arguments.length && node.callee.type === 'Identifier' && mayHold.has(name(node.callee)) && !isLookup(node.callee)) stats.unresolvedAccessorCalls++;
+      });
+    }
+  }
+
   const value = (node) => evaluate(node);
   return {
     value,

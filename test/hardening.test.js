@@ -450,6 +450,24 @@ test('a string array whose rotation cannot be solved makes the report say it cou
   assert.ok(ids(report).includes('opaque-code'), ids(report).join());
 });
 
+test('a lookup through an alias of the accessor that cannot be followed counts as unread', () => {
+  // One alias is given its value twice, so the evaluator cannot say which function it holds. The rest of
+  // the strings still decode, but the ones read through that alias do not, and the report must say so.
+  for (const changed of ['let h=A;h=A;', 'let h=A;if(X)h=G;']) {
+    const source = mangledLoader().replace('const h=A;', changed);
+    assert.notEqual(source, mangledLoader());
+    const report = analyze(source);
+    const { code } = report.deobfuscated;
+    assert.match(code, /new WebSocket\("wss:\/\/relay\.collect\.example\.net\/socket"\)/);
+    assert.equal(report.verdict.confidence, 'low', report.verdict.reasons.join(' | '));
+    assert.ok(ids(report).includes('opaque-code'), ids(report).join());
+    // The lookups left behind still call the accessor, so it and its array stay in the readable code.
+    assert.match(code, /function a0c\(/);
+    assert.match(code, /function a0d\(/);
+    assert.ok(parses(code));
+  }
+});
+
 test('variables spelled the same are told apart only where they really are different variables', () => {
   const layerCodes = (source) => analyze(source).deobfuscated.layers.map((layer) => layer.code);
   // Two functions each with their own k: each is read on its own.
