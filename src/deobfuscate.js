@@ -145,19 +145,27 @@ export function rewrite(ast, source, evaluator) {
   if (resolved) edits.push(...removable);
 
   edits.sort((a, b) => a.start - b.start || b.end - a.end);
-  let code = '';
+  // The output is gathered as pieces and joined once. Reading the last character of a string that is
+  // being appended to makes the engine flatten it every time, which is quadratic over many edits.
+  const pieces = [];
+  let last = '';
+  const put = (text) => {
+    if (!text) return;
+    pieces.push(text);
+    last = text.charAt(text.length - 1);
+  };
   let cursor = 0;
   let changes = 0;
   for (const edit of edits) {
     if (edit.start < cursor) continue;
-    code += source.slice(cursor, edit.start);
+    put(source.slice(cursor, edit.start));
     // return!![] must not become returntrue, nor typeof(x) typeof"y" glued to a name on either side.
-    // Single characters are tested: a pattern anchored at the end would scan the whole output each time.
-    const glued = WORD.test(code.charAt(code.length - 1)) && WORD.test(edit.text.charAt(0));
-    code += (glued ? ' ' : '') + edit.text + (WORD.test(edit.text.charAt(edit.text.length - 1)) && WORD.test(source.charAt(edit.end)) ? ' ' : '');
+    if (WORD.test(last) && WORD.test(edit.text.charAt(0))) put(' ');
+    put(edit.text);
+    if (WORD.test(edit.text.charAt(edit.text.length - 1)) && WORD.test(source.charAt(edit.end))) put(' ');
     cursor = edit.end;
     changes++;
   }
-  code += source.slice(cursor);
-  return { code: changes ? code.replace(/^[\s;]+/, '') : source, changes };
+  put(source.slice(cursor));
+  return { code: changes ? pieces.join('').replace(/^[\s;]+/, '') : source, changes };
 }
