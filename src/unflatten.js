@@ -362,17 +362,25 @@ function rewriteFlattened(ast, source) {
     edit(node, edits);
     if (!edits.length) return source.slice(node.start, node.end);
     edits.sort((a, b) => a.start - b.start);
-    let text = '';
+    // Pieces are joined once: reading the end of a string that is being appended to flattens it each time.
+    const pieces = [];
+    let last = '';
+    const put = (text) => {
+      if (!text) return;
+      pieces.push(text);
+      last = text.charAt(text.length - 1);
+    };
     let cursor = node.start;
     for (const item of edits) {
-      text += source.slice(cursor, item.start);
+      put(source.slice(cursor, item.start));
       // A replacement must not run into a word beside it: `return` and `fetch(x)` are not `returnfetch(x)`.
-      const before = WORD.test(text.charAt(text.length - 1)) && WORD.test(item.text.charAt(0));
-      const after = WORD.test(item.text.charAt(item.text.length - 1)) && WORD.test(source.charAt(item.end));
-      text += (before ? ' ' : '') + item.text + (after ? ' ' : '');
+      if (WORD.test(last) && WORD.test(item.text.charAt(0))) put(' ');
+      put(item.text);
+      if (WORD.test(item.text.charAt(item.text.length - 1)) && WORD.test(source.charAt(item.end))) put(' ');
       cursor = item.end;
     }
-    return text + source.slice(cursor, node.end);
+    put(source.slice(cursor, node.end));
+    return pieces.join('');
   }
 
   if (!uses.size && !calls.size && !dropped.size) return { code: source, changes: 0 };
