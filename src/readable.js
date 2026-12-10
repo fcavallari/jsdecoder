@@ -2,6 +2,7 @@ import { format } from 'prettier/standalone';
 import * as babel from 'prettier/plugins/babel';
 import * as estree from 'prettier/plugins/estree';
 
+// endOfLine 'auto': each piece keeps its own line endings (so CRLF input stays CRLF), while the section headers and separators analyze writes are LF.
 const OPTIONS = { parser: 'babel', plugins: [babel, estree], printWidth: 100, endOfLine: 'auto' };
 
 // An HTML page's code is a set of scripts, each introduced by a header line.

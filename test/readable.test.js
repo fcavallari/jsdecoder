@@ -41,7 +41,20 @@ test('formats each script of an HTML page on its own', async () => {
   assert.ok(formatted.code.includes('function h() {\n  return a;'));
 });
 
-test('formatting keeps string contents', async () => {
+test('formatReadable keeps CRLF and splits a CRLF HTML page', async () => {
+  const page = '<script>\r\nlet a=1;\r\nfunction h(){return a}\r\n</script>\r\n<script>\r\nlet b=2;\r\nfunction k(){return b}\r\n</script>';
+  const { deobfuscated } = analyze(page);
+  const isHeader = (line) => /^\/\/ .*, line \d+$/.test(line);
+  assert.equal(deobfuscated.code.split('\n').filter(isHeader).length, 2);
+  const formatted = await formatReadable(deobfuscated);
+  assert.equal(formatted.code.split('\n').filter(isHeader).length, 2);
+  assert.ok(formatted.code.includes('function h() {'));
+  assert.ok(formatted.code.includes('function k() {'));
+  const body = formatted.code.split('\n\n').find((section) => section.includes('function h() {'));
+  assert.ok(body.includes('\r\n'), JSON.stringify(body));
+});
+
+test('formatting keeps string contents',async () => {
   const formatted = await formatReadable({ code: '', changed: true, layers: [{ depth: 1, via: 'eval', line: 1, code: "fetch('https://example.test/a?b=1')" }] });
   assert.ok(formatted.layers[0].code.includes('"https://example.test/a?b=1"'));
 });
