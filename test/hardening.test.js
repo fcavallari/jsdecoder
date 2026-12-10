@@ -22,7 +22,11 @@ function growth(make, size) {
   const small = make(size);
   const large = make(size * 4);
   analyze(small); // warm the code paths before anything is measured
-  return best(() => analyze(large)) / Math.max(best(() => analyze(small)), 5);
+  const measure = () => best(() => analyze(large)) / Math.max(best(() => analyze(small)), 5);
+  // Measured again when it looks slow: a busy machine can stretch one measurement of a few
+  // milliseconds past the limit, but quadratic work is over it every time.
+  const first = measure();
+  return first < LINEAR ? first : Math.min(first, measure(), measure());
 }
 const LINEAR = 9; // between the 4 of linear work and the 16 of quadratic work
 const HANG = 60_000; // not a speed limit: only tells a finished run from one that would never end
