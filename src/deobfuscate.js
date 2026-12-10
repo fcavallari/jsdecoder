@@ -8,6 +8,7 @@ const FOLDABLE = new Set([
   'LogicalExpression', 'ConditionalExpression',
 ]);
 const IDENTIFIER = /^[A-Za-z_$][\w$]*$/;
+const WORD = /^[\w$]$/;
 const SKIP_KEYS = new Set(['type', 'start', 'end', 'loc', 'range']);
 
 function literalText(value) {
@@ -50,7 +51,10 @@ export function rewrite(ast, source, evaluator) {
     while (node.type === 'UnaryExpression') node = node.argument;
     return plumbing.has(node);
   };
-  const isAccessorAlias = (declarator) => declarator.init?.type === 'Identifier' && evaluator.isAccessor(declarator.init);
+  // Declarators that go with the plumbing: an alias of the accessor, an accessor written as a function
+  // expression, and a string array written as a literal.
+  const isAccessorAlias = (declarator) => Boolean(declarator.init) && declarator.id.type === 'Identifier' &&
+    ((declarator.init.type === 'Identifier' && evaluator.isAccessor(declarator.init)) || evaluator.isPlumbingValue(declarator.init));
   const GAP = String.raw`(?:\s|/\*[^]*?\*/|//[^\n]*\n)*`;
   const COMMA_GAP = new RegExp(`^${GAP},${GAP}$`);
   const commaOnly = (from, to) => COMMA_GAP.test(source.slice(from.end, to.start));
@@ -146,7 +150,11 @@ export function rewrite(ast, source, evaluator) {
   let changes = 0;
   for (const edit of edits) {
     if (edit.start < cursor) continue;
-    code += source.slice(cursor, edit.start) + edit.text;
+    code += source.slice(cursor, edit.start);
+    // return!![] must not become returntrue, nor typeof(x) typeof"y" glued to a name on either side.
+    // Single characters are tested: a pattern anchored at the end would scan the whole output each time.
+    const glued = WORD.test(code.charAt(code.length - 1)) && WORD.test(edit.text.charAt(0));
+    code += (glued ? ' ' : '') + edit.text + (WORD.test(edit.text.charAt(edit.text.length - 1)) && WORD.test(source.charAt(edit.end)) ? ' ' : '');
     cursor = edit.end;
     changes++;
   }

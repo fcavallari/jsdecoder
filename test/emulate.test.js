@@ -148,16 +148,20 @@ test('a script that expects a full browser does not stop at the first missing AP
 });
 
 for (const name of ['obfuscator-medium', 'obfuscator-high']) {
-  test(`${name}: emulation recovers what static reading could not`, async () => {
+  test(`${name}: emulation agrees with what static reading finds`, async () => {
     const source = read(`./fixtures/encoded/${name}.js.txt`);
-    assert.ok(!analyze(source).indicators.urls.includes('https://collect.example.net/log'));
+    // Static reading undoes the flattening and finds the request; running the code must show the same one.
+    const statically = analyze(source);
+    assert.ok(statically.indicators.urls.includes('https://collect.example.net/log'));
+    assert.ok(statically.findings.some((finding) => finding.id === 'data-exfiltration'));
+    assert.equal(statically.verdict.confidence, 'high');
     const report = await analyzeWithEmulation(source);
     const ids = report.findings.map((finding) => finding.id);
     assert.ok(report.indicators.urls.includes('https://collect.example.net/log'), JSON.stringify(report.indicators.urls));
     for (const id of ['network-request', 'data-exfiltration', 'dynamic-code-execution']) assert.ok(ids.includes(id), `${id} in ${ids}`);
     assert.equal(report.emulation.ran, true);
-    assert.equal(report.verdict.confidence, 'medium');
-    assert.ok(report.deobfuscated.layers.some((layer) => layer.via.startsWith('emulated')));
+    assert.equal(report.verdict.confidence, 'high');
+    assert.ok(report.emulation.events.some((event) => event.kind === 'fetch' && event.url === 'https://collect.example.net/log'));
   });
 }
 

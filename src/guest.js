@@ -2,8 +2,9 @@
 // host: every object below lives in the guest's own heap. The only way out is `record`, which hands the
 // host two strings.
 export const GUEST_ENVIRONMENT = String.raw`
-(function (record, instrument) {
+(function (record, instrument, settings) {
   var G = globalThis;
+  var CONFIG = JSON.parse(settings); // chosen by the host: where the pretend visit came from
   var MARK = { cookie: '__JSD_COOKIE__', storage: '__JSD_STORAGE__', form: '__JSD_FORM__', clipboard: '__JSD_CLIPBOARD__', keys: '__JSD_KEY__' };
   var encoded = []; // Base64 of marked text, so a value is still recognised after btoa
   var tasks = [];
@@ -133,7 +134,8 @@ export const GUEST_ENVIRONMENT = String.raw`
       if (key === 'createElement') return function (tag) { return tagged(text(tag).toLowerCase()); };
       if (key === 'location') return location;
       // Injected loaders often act only for visitors arriving from elsewhere, so the visit has a referrer.
-      if (key === 'referrer') return 'https://www.google.com/';
+      // Some branch on which site that was, so the host can choose it, or choose none.
+      if (key === 'referrer') return CONFIG.referrer;
       if (key === 'domain') return place.hostname;
       if (key === 'URL' || key === 'documentURI') return href;
       if (key === 'readyState') return 'complete';
