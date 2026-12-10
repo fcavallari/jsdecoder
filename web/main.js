@@ -196,9 +196,10 @@ function renderDecoded(report) {
 function renderReadable(report) {
   const { code, changed, layers } = report.deobfuscated;
   const blocks = [];
-  if (changed) {
+  if (code) {
     const block = el('div', 'layer');
-    block.append(el('h4', '', report.input.kind === 'html' ? 'Scripts found in the page' : 'Source with strings and lookups resolved'));
+    block.append(el('h4', '', report.input.kind === 'html' ? 'Scripts found in the page'
+      : changed ? 'Source with strings and lookups resolved' : 'Source, formatted'));
     block.append(el('pre', '', code));
     blocks.push(block);
   }
@@ -211,7 +212,7 @@ function renderReadable(report) {
     blocks.push(block);
   }
   readable.replaceChildren(...blocks);
-  if (!blocks.length) readable.replaceChildren(empty('Nothing was hidden: no folded strings, resolved lookups or code built at run time.'));
+  if (!blocks.length) readable.replaceChildren(empty('There is no source to show.'));
   $('#readable-count').textContent = layers.length ? plural(layers.length, 'decoded layer') : '';
   $('#readable-tools').hidden = !blocks.length;
 }
@@ -283,6 +284,22 @@ function present(report, text) {
   editor.classList.remove('scanning');
   void editor.offsetWidth;
   editor.classList.add('scanning');
+  formatReadableLater(report);
+}
+
+// The readable panel shows the unformatted text at once; the formatter is large, so it is fetched after
+// the report is on screen. A result for a report that is no longer shown is dropped, and a failure leaves
+// the unformatted text in place.
+async function formatReadableLater(report) {
+  try {
+    const { formatReadable } = await import('../src/readable.js');
+    const formatted = await formatReadable(report.deobfuscated);
+    if (current !== report) return;
+    report.deobfuscated = formatted;
+    renderReadable(report);
+  } catch {
+    // The unformatted readable text stays.
+  }
 }
 
 // Emulation is opt-in. The sample runs in a WebAssembly interpreter hosted by a worker; the worker is
@@ -435,8 +452,8 @@ $('#csv-indicators').addEventListener('click', () => {
     [['type', 'value'], ...indicatorRows()].map((row) => row.map(cell).join(',')).join('\r\n'));
 });
 $('#copy-readable').addEventListener('click', () => {
-  const { code, changed, layers } = current.deobfuscated;
-  copy([changed ? code : '', ...layers.map((layer) => `// via ${layer.via}, line ${layer.line}\n${layer.code}`)].filter(Boolean).join('\n\n'),
+  const { code, layers } = current.deobfuscated;
+  copy([code, ...layers.map((layer) => `// via ${layer.via}, line ${layer.line}\n${layer.code}`)].filter(Boolean).join('\n\n'),
     'Readable source copied');
 });
 $('#download-report').addEventListener('click', () => {
