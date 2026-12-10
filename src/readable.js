@@ -1,42 +1,99 @@
 import { format } from 'prettier/standalone';
 import * as babel from 'prettier/plugins/babel';
 import * as estree from 'prettier/plugins/estree';
+import { parseProgram } from './parse.js';
 
-// endOfLine 'auto': each piece keeps its own line endings (so CRLF input stays CRLF), while the section headers and separators analyze writes are LF.
+// endOfLine 'auto': each piece keeps its own line endings, so CRLF input stays CRLF.
 const OPTIONS = { parser: 'babel', plugins: [babel, estree], printWidth: 100, endOfLine: 'auto' };
 
-// An HTML page's code is a set of scripts, each introduced by a header line.
-const SECTION_BREAK = /\n\n(?=\/\/ [^\n]*, line \d+(?:\n|$))/;
-const SECTION_HEADER = /^(\/\/ [^\n]*, line \d+)(?:\n([\s\S]*))?$/;
+// What may differ between two spellings of one program: positions, and a literal's raw text.
+const IGNORED = new Set(['start', 'end', 'loc', 'range']);
+// Lists of statements, where prettier drops a stray `;` (an empty statement that does nothing).
+const STATEMENT_LISTS = { Program: 'body', BlockStatement: 'body', StaticBlock: 'body', SwitchCase: 'consequent' };
+// Nodes whose plain key prettier may unquote: `{'a': 1}` is printed `{ a: 1 }`, `'1'` as `1`.
+const KEYED = new Set(['Property', 'MethodDefinition', 'PropertyDefinition']);
 
-async function formatPiece(code) {
+const keyName = (key) => (key.type === 'Identifier' ? key.name : key.type === 'Literal' ? String(key.value) : key);
+
+// The parts of one node, or of a plain object inside one, that carry meaning.
+function view(node) {
+  const parts = {};
+  for (const key of Object.keys(node)) if (!IGNORED.has(key)) parts[key] = node[key];
+  if (node.type === 'Literal') {
+    delete parts.raw;
+    // A regex is compared by its source and flags, not the RegExp object; a bigint by its value.
+    if (node.regex) parts.value = undefined;
+    delete parts.bigint;
+  }
+  const list = STATEMENT_LISTS[node.type];
+  if (list && Array.isArray(node[list])) parts[list] = node[list].filter((statement) => statement.type !== 'EmptyStatement');
+  if (KEYED.has(node.type) && !node.computed && node.key) parts.key = keyName(node.key);
+  return parts;
+}
+
+/** Whether two trees from parseProgram describe the same program. Walks both at once and stops at the first difference. */
+function sameProgram(first, second) {
+  const pending = [[first, second]];
+  while (pending.length) {
+    const [a, b] = pending.pop();
+    if (a === b) continue;
+    if (typeof a !== 'object' || typeof b !== 'object' || a === null || b === null) return false;
+    if (Array.isArray(a) !== Array.isArray(b)) return false;
+    if (Array.isArray(a)) {
+      if (a.length !== b.length) return false;
+      for (let index = 0; index < a.length; index++) pending.push([a[index], b[index]]);
+      continue;
+    }
+    const left = view(a);
+    const right = view(b);
+    const keys = Object.keys(left);
+    if (keys.length !== Object.keys(right).length) return false;
+    for (const key of keys) {
+      if (!Object.hasOwn(right, key)) return false;
+      pending.push([left[key], right[key]]);
+    }
+  }
+  return true;
+}
+
+// Formats one piece. The result is kept only when the analyzer's own parser reads it as the same program
+// it read in the original; otherwise, or if anything fails, the original text is returned.
+async function formatPiece(code, layer) {
   if (!code.trim()) return code;
   try {
-    return (await format(code, OPTIONS)).trimEnd();
+    const formatted = (await format(code, OPTIONS)).trimEnd();
+    if (formatted === code) return code;
+    return sameProgram(parseProgram(code, layer), parseProgram(formatted, layer)) ? formatted : code;
   } catch {
     return code;
   }
 }
 
-async function formatSection(section) {
-  const header = SECTION_HEADER.exec(section);
-  if (!header) return formatPiece(section);
-  const [, line, body = ''] = header;
-  return body.trim() ? `${line}\n${await formatPiece(body)}` : line;
-}
-
-async function formatCode(code) {
-  return (await Promise.all(code.split(SECTION_BREAK).map(formatSection))).join('\n\n');
+/**
+ * Formats `deobfuscated` ({ code, changed, layers }) one piece at a time: the main code first, then each
+ * layer in order. `onPiece({ index, code })` is called as each piece is done; index -1 is the main code
+ * and 0..n-1 are the layers. The main code is formatted only when `inputKind` is 'javascript' or
+ * 'javascript-url'; an HTML page's code is left as analyze built it, and no main piece is handed back.
+ * Returns a new object; a piece that does not parse, or would not mean the same, keeps its original text.
+ */
+export async function formatEach(deobfuscated, inputKind, onPiece = () => {}) {
+  let { code } = deobfuscated;
+  if (inputKind === 'javascript' || inputKind === 'javascript-url') {
+    code = await formatPiece(code, false);
+    onPiece({ index: -1, code });
+  }
+  const layers = [];
+  for (const [index, layer] of deobfuscated.layers.entries()) {
+    layers.push({ ...layer, code: await formatPiece(layer.code, true) });
+    onPiece({ index, code: layers[index].code });
+  }
+  return { ...deobfuscated, code, layers };
 }
 
 /**
- * Format `deobfuscated` ({ code, changed, layers }) for people to read.
- * Returns a new object; a piece that does not parse keeps its original text.
+ * Formats `deobfuscated` for people to read; see formatEach. `inputKind` is the report's `input.kind`.
+ * This runs in-process: for untrusted input, run it in a worker that can be ended, as the CLI does.
  */
-export async function formatReadable(deobfuscated) {
-  const [code, layers] = await Promise.all([
-    formatCode(deobfuscated.code),
-    Promise.all(deobfuscated.layers.map(async (layer) => ({ ...layer, code: await formatPiece(layer.code) }))),
-  ]);
-  return { ...deobfuscated, code, layers };
+export function formatReadable(deobfuscated, inputKind) {
+  return formatEach(deobfuscated, inputKind);
 }

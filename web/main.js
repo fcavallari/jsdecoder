@@ -293,7 +293,7 @@ function present(report, text) {
 async function formatReadableLater(report) {
   try {
     const { formatReadable } = await import('../src/readable.js');
-    const formatted = await formatReadable(report.deobfuscated);
+    const formatted = await formatReadable(report.deobfuscated, report.input.kind);
     if (current !== report) return;
     report.deobfuscated = formatted;
     renderReadable(report);

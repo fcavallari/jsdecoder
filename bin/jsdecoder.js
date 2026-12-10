@@ -141,14 +141,14 @@ async function main(args) {
     const source = await readSource(inputPath ?? '-', maxSourceBytes);
     if (command === 'analyze') {
       const report = sandbox ? await analyzeInSandbox(source, sandboxOptions, sandboxMs) : analyze(source, { maxSourceBytes });
-      if (json || pretty) report.deobfuscated = await formatReadable(report.deobfuscated);
+      if (json || pretty) report.deobfuscated = await formatReadable(report.deobfuscated, report.input.kind);
       if (safe) defangReport(report);
       stdout.write(json || pretty ? `${JSON.stringify(report, null, pretty ? 2 : 0)}\n` : humanReport(report));
       for (const diagnostic of report.metadata.diagnostics) stderr.write(`${printable(diagnostic)}\n`);
     } else if (command === 'deobfuscate') {
       const report = sandbox ? await analyzeInSandbox(source, sandboxOptions, sandboxMs) : analyze(source, { maxSourceBytes });
       const { metadata } = report;
-      const deobfuscated = await formatReadable(report.deobfuscated);
+      const deobfuscated = await formatReadable(report.deobfuscated, report.input.kind);
       if (json) stdout.write(`${JSON.stringify(deobfuscated)}\n`);
       else {
         stdout.write(`${onScreen(deobfuscated.code.trimEnd())}\n`);
