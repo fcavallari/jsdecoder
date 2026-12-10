@@ -6,7 +6,7 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { analyzeInSandbox } from '../bin/sandbox-host.js';
 import { formatInWorker } from '../bin/format-host.js';
-import { startSandboxRun, formatUnlessChanged, referrerOption } from '../web/runs.js';
+import { startSandboxRun, startFormatRun, formatUnlessChanged, referrerOption } from '../web/runs.js';
 import { emulate, analyzeWithEmulation } from '../src/emulate.js';
 
 const cli = fileURLToPath(new URL('../bin/jsdecoder.js', import.meta.url));
@@ -126,6 +126,68 @@ test('a sandbox that fails, cannot start or never answers ends as an error', asy
   await new Promise((resolve) => setTimeout(resolve, 80));
   assert.match(silent.log.ended[0][0], /did not answer/);
   assert.equal(silent.log.terminated, 1);
+});
+
+// --- the page's format run -----------------------------------------------------------------------
+
+function fakeFormatRun(overrides = {}) {
+  const log = { pieces: [], ended: [], terminated: 0, posted: [] };
+  const worker = { terminate() { log.terminated++; }, postMessage(message) { log.posted.push(message); } };
+  const cancel = startFormatRun({
+    createWorker: () => worker,
+    deobfuscated: unformatted,
+    inputKind: 'javascript',
+    onPiece: (piece) => log.pieces.push(piece),
+    onEnd: (stopped) => log.ended.push(stopped),
+    ...overrides,
+  });
+  return { log, worker, cancel };
+}
+
+test('a format run applies pieces as they arrive and ends its worker when done', () => {
+  const { log, worker } = fakeFormatRun();
+  assert.deepEqual(log.posted, [{ deobfuscated: unformatted, inputKind: 'javascript' }]);
+  worker.onmessage({ data: { piece: { index: -1, code: 'var a = 1;' } } });
+  assert.deepEqual(log.pieces, [{ index: -1, code: 'var a = 1;' }], 'a piece is applied before the run is over');
+  assert.deepEqual(log.ended, []);
+  worker.onmessage({ data: { piece: { index: 0, code: 'var b = 2;' } } });
+  worker.onmessage({ data: { done: true } });
+  worker.onmessage({ data: { piece: { index: 1, code: 'late' } } }); // ignored after the end
+  assert.deepEqual(log.pieces.map((piece) => piece.index), [-1, 0]);
+  assert.deepEqual(log.ended, [false]);
+  assert.equal(log.terminated, 1);
+});
+
+test('cancelling a format run ends its worker and ignores what it sends later', () => {
+  const { log, worker, cancel } = fakeFormatRun();
+  worker.onmessage({ data: { piece: { index: -1, code: 'var a = 1;' } } });
+  cancel();
+  cancel();
+  worker.onmessage({ data: { piece: { index: 0, code: 'var b = 2;' } } });
+  worker.onmessage({ data: { done: true } });
+  assert.equal(log.pieces.length, 1);
+  assert.deepEqual(log.ended, ['cancelled']);
+  assert.equal(log.terminated, 1);
+});
+
+test('a format run that overruns its time is ended and ignores what it sends later', async () => {
+  const { log, worker } = fakeFormatRun({ timeoutMs: 20 });
+  await new Promise((resolve) => setTimeout(resolve, 80));
+  assert.deepEqual(log.ended, ['timeout']);
+  assert.equal(log.terminated, 1);
+  worker.onmessage({ data: { piece: { index: -1, code: 'var a = 1;' } } });
+  assert.deepEqual(log.pieces, []);
+});
+
+test('a format run that fails or cannot start ends as an error', () => {
+  const failed = fakeFormatRun();
+  failed.worker.onmessage({ data: { error: 'boom' } });
+  assert.deepEqual(failed.log.ended, ['error']);
+  assert.equal(failed.log.terminated, 1);
+  const broken = fakeFormatRun();
+  broken.worker.onerror();
+  assert.deepEqual(broken.log.ended, ['error']);
+  assert.equal(broken.log.terminated, 1);
 });
 
 test('a format result is applied only to the text it was made from', async () => {

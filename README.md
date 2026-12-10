@@ -22,7 +22,7 @@ console.log(report.risk, report.verdict.confidence, report.findings);
 
 const { code, layers } = deobfuscate('window["ev" + "al"](atob("YWxlcnQoMSk="))');
 const formatted = await beautify('const value={answer:42};');
-const readable = await formatReadable(report.deobfuscated);
+const readable = await formatReadable(report.deobfuscated, report.input.kind);
 const decoded = decodeStaticStrings("const payload='SGVsbG8gZnJvbSBzdGF0aWMgZGF0YQ==';");
 console.log(defang('https://evil.example/x')); // hxxps://evil[.]example/x
 ```
@@ -40,7 +40,7 @@ console.log(defang('https://evil.example/x')); // hxxps://evil[.]example/x
 | `decodedStrings` | Printable Base64 literals and what they decode to. |
 | `metadata` | `sourceBytes`, `parsed`, `diagnostics`. |
 
-`formatReadable(report.deobfuscated)` formats the readable code and every layer for people to read, leaves the analysis untouched, and leaves anything that does not parse as it was.
+`formatReadable(deobfuscated, inputKind)` formats the readable code and every layer for people to read and returns a new object; pass `report.deobfuscated` and `report.input.kind`. The main code is formatted only when `inputKind` is `javascript` or `javascript-url`: an HTML or PHP page's code is left as `analyze` built it, while the layers decoded from it are formatted. Each formatted piece is parsed again the way the analyzer reads it, and kept only if it means the same; a piece that does not parse, or would read differently, is left as it was. The analysis is untouched. It formats in-process, and the formatter can take far longer than the analysis on crafted input, so for untrusted input run it in a worker you can end, as the CLI does.
 
 `RULES` is the rule table itself (`severity`, `points`, `category`, `title`, `description`, `example`), exported so that documentation and interfaces can be generated from it.
 
@@ -102,7 +102,7 @@ jsdecoder decode input.js
 jsdecoder decode input.js --json
 ```
 
-Commands read a UTF-8 file or stdin (`-`, also the default). `analyze` prints a readable summary with the confidence, each finding's occurrences and the indicators; `--json` writes compact JSON and `--pretty` indented JSON; `--defang` rewrites indicators as `hxxp://` and `[.]` in either format. `--emulate` also runs the source in the sandbox and adds what it observed; without it nothing is ever run. `--emulate-ms <n>` changes the two-second run limit (50 to 60000). `deobfuscate` prints the readable source, formatted, followed by each decoded layer, or the `deobfuscated` object with `--json`. In `analyze`, `--json` and `--pretty` carry the same formatted `deobfuscated` code; findings, positions and indicators come from the original source and are not affected, and the human summary is unchanged. `beautify` writes formatted source (or the original source if it cannot be formatted). `decode` writes each printable decoded string to stdout; `decode --json` writes a JSON object with `decodedStrings` and `diagnostics`. Diagnostics go to stderr, including in JSON modes, and never include stack traces. A source larger than its configured limit is rejected with exit code 2; usage and read errors exit with code 1; successful commands exit with code 0.
+Commands read a UTF-8 file or stdin (`-`, also the default). `analyze` prints a readable summary with the confidence, each finding's occurrences and the indicators; `--json` writes compact JSON and `--pretty` indented JSON; `--defang` rewrites indicators as `hxxp://` and `[.]` in either format. `--emulate` also runs the source in the sandbox and adds what it observed; without it nothing is ever run. `--emulate-ms <n>` changes the two-second run limit (50 to 60000). `deobfuscate` prints the readable source followed by each decoded layer, or the `deobfuscated` object with `--json`. In `analyze`, `--json` and `--pretty` carry the same `deobfuscated` code; findings, positions and indicators come from the original source and are not affected, and the human summary is unchanged. That readable code is formatted as `formatReadable` does it: plain JavaScript and every decoded layer are formatted, and an HTML or PHP page's scripts are shown as they were read. Formatting runs in a worker thread with a memory cap and a deadline of a few seconds; whatever is not formatted by then is shown unformatted, stderr says `formatting stopped (timeout)` or `(error)`, and the command still succeeds. `beautify` writes formatted source (or the original source if it cannot be formatted). `decode` writes each printable decoded string to stdout; `decode --json` writes a JSON object with `decodedStrings` and `diagnostics`. Diagnostics go to stderr, including in JSON modes, and never include stack traces. A source larger than its configured limit is rejected with exit code 2; usage and read errors exit with code 1; successful commands exit with code 0.
 
 ## What it misses, and what it over-reports
 
