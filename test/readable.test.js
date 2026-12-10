@@ -2,7 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { parse } from 'acorn';
 import { analyze, formatReadable } from '../src/index.js';
-import { formatEach } from '../src/readable.js';
+import { formatEach, sameProgram } from '../src/readable.js';
+import { parseProgram } from '../src/parse.js';
 
 const minified = 'function f(a,b){if(a){return b}return a+b}';
 const base64 = (text) => Buffer.from(text).toString('base64');
@@ -96,10 +97,23 @@ test('a layer that reads as JSX is kept unchanged', async () => {
 
 test("prettier's harmless rewrites still come back formatted", async () => {
   // Quotes dropped from keys, stray semicolons removed, number and bigint spellings normalized.
-  const input = "var o={'a':1,'1':2};class K{'m'(){}};function f(){};;var n=0XFFn,r=/a/gi,d=1.50";
+  // Regex flags sorted, and a chain of one logical operator regrouped.
+  const input = "var o={'a':1,'1':2};class K{'m'(){}};function f(){};;var n=0XFFn,r=/a/ig,d=1.50;if(a&&(b&&c)){}";
   const formatted = await formatReadable({ code: input, changed: false, layers: [] }, 'javascript');
   assert.ok(formatted.code.includes('var o = { a: 1, 1: 2 };'), formatted.code);
   assert.ok(formatted.code.includes('0xffn'), formatted.code);
+});
+
+test('the meaning check tells a harmless rewrite from a change', () => {
+  const same = (a, b) => sameProgram(parseProgram(a, false), parseProgram(b, false));
+  for (const [a, b] of [
+    ["({'a':1})", '({a:1})'], ['/a/ig', '/a/gi'], ['a&&(b&&c)', 'a&&b&&c'], ['a??(b??c)', '(a??b)??c'],
+    ['function f(){};', 'function f(){}'], ['x = 0XFFn', 'x = 0xffn'], ["'use strict'", '"use strict"'],
+  ]) assert.ok(same(a, b), `${a} and ${b} should be the same program`);
+  for (const [a, b] of [
+    ['a+b', 'a-b'], ['if(a);', 'if(a){}'], ["({['a']:1})", '({a:1})'], [";'use strict'", "'use strict'"],
+    ['a&&(b||c)', 'a&&b||c'], ['/a/g', '/a/i'], ['x = 1n', 'x = 2n'], ['a.b', "a['b']"], ['`\\x41`', '`A`'],
+  ]) assert.ok(!same(a, b), `${a} and ${b} should differ`);
 });
 
 test('formatReadable keeps CRLF in plain JavaScript', async () => {

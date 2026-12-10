@@ -17,12 +17,28 @@ const keyName = (key) => (key.type === 'Identifier' ? key.name : key.type === 'L
 
 // The parts of one node, or of a plain object inside one, that carry meaning.
 function view(node) {
+  // `a && (b && c)` and `(a && b) && c` evaluate the same operands in the same order, and prettier
+  // regroups such chains; so a chain of one logical operator is compared as its list of operands.
+  if (node.type === 'LogicalExpression') {
+    const operands = [];
+    const pending = [node];
+    while (pending.length) {
+      const item = pending.pop();
+      if (item.type === 'LogicalExpression' && item.operator === node.operator) pending.push(item.right, item.left);
+      else operands.push(item);
+    }
+    return { type: node.type, operator: node.operator, operands };
+  }
   const parts = {};
   for (const key of Object.keys(node)) if (!IGNORED.has(key)) parts[key] = node[key];
   if (node.type === 'Literal') {
     delete parts.raw;
-    // A regex is compared by its source and flags, not the RegExp object; a bigint by its value.
-    if (node.regex) parts.value = undefined;
+    // A regex is compared by its source and its set of flags, which prettier sorts, not the RegExp
+    // object; a bigint by its value.
+    if (node.regex) {
+      parts.value = undefined;
+      parts.regex = { pattern: node.regex.pattern, flags: [...node.regex.flags].sort().join('') };
+    }
     delete parts.bigint;
   }
   const list = STATEMENT_LISTS[node.type];
@@ -32,7 +48,7 @@ function view(node) {
 }
 
 /** Whether two trees from parseProgram describe the same program. Walks both at once and stops at the first difference. */
-function sameProgram(first, second) {
+export function sameProgram(first, second) {
   const pending = [[first, second]];
   while (pending.length) {
     const [a, b] = pending.pop();
