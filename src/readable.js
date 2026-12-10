@@ -1,7 +1,7 @@
 import { format } from 'prettier/standalone';
 import * as babel from 'prettier/plugins/babel';
 import * as estree from 'prettier/plugins/estree';
-import { parseProgram } from './parse.js';
+import { parseProgram, parseScript } from './parse.js';
 
 // endOfLine 'auto': each piece keeps its own line endings, so CRLF input stays CRLF.
 const OPTIONS = { parser: 'babel', plugins: [babel, estree], printWidth: 100, endOfLine: 'auto' };
@@ -72,14 +72,33 @@ export function sameProgram(first, second) {
   return true;
 }
 
+// Whether code that parsed as a module also parses as a classic script; the script tree, or null.
+function asScript(code, layer) {
+  try {
+    return parseScript(code, layer);
+  } catch (error) {
+    if (error instanceof SyntaxError) return null;
+    throw error;
+  }
+}
+
 // Formats one piece. The result is kept only when the analyzer's own parser reads it as the same program
-// it read in the original; otherwise, or if anything fails, the original text is returned.
+// it read in the original, and, when the original is also a valid classic script, only when it reads as
+// the same script too: the analyzer reads module first, but a page or an eval layer runs as a script, and
+// the two can differ (`await(x)` is a call in a script; `<!--` starts a comment only in a script).
+// Otherwise, or if anything fails, the original text is returned.
 async function formatPiece(code, layer) {
   if (!code.trim()) return code;
   try {
     const formatted = (await format(code, OPTIONS)).trimEnd();
     if (formatted === code) return code;
-    return sameProgram(parseProgram(code, layer), parseProgram(formatted, layer)) ? formatted : code;
+    const original = parseProgram(code, layer);
+    if (!sameProgram(original, parseProgram(formatted, layer))) return code;
+    // A tree read as a script was compared as one above (sourceType is part of the comparison).
+    if (original.sourceType === 'script') return formatted;
+    const script = asScript(code, layer);
+    if (!script) return formatted;
+    return sameProgram(script, parseScript(formatted, layer)) ? formatted : code;
   } catch {
     return code;
   }
