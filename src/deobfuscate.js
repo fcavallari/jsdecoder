@@ -8,6 +8,7 @@ const FOLDABLE = new Set([
   'LogicalExpression', 'ConditionalExpression',
 ]);
 const IDENTIFIER = /^[A-Za-z_$][\w$]*$/;
+const WORD = /^[\w$]$/;
 const SKIP_KEYS = new Set(['type', 'start', 'end', 'loc', 'range']);
 
 function literalText(value) {
@@ -50,7 +51,10 @@ export function rewrite(ast, source, evaluator) {
     while (node.type === 'UnaryExpression') node = node.argument;
     return plumbing.has(node);
   };
-  const isAccessorAlias = (declarator) => declarator.init?.type === 'Identifier' && evaluator.isAccessor(declarator.init);
+  // Declarators that go with the plumbing: an alias of the accessor, an accessor written as a function
+  // expression, and a string array written as a literal.
+  const isAccessorAlias = (declarator) => Boolean(declarator.init) && declarator.id.type === 'Identifier' &&
+    ((declarator.init.type === 'Identifier' && evaluator.isAccessor(declarator.init)) || evaluator.isPlumbingValue(declarator.init));
   const GAP = String.raw`(?:\s|/\*[^]*?\*/|//[^\n]*\n)*`;
   const COMMA_GAP = new RegExp(`^${GAP},${GAP}$`);
   const commaOnly = (from, to) => COMMA_GAP.test(source.slice(from.end, to.start));
@@ -141,15 +145,27 @@ export function rewrite(ast, source, evaluator) {
   if (resolved) edits.push(...removable);
 
   edits.sort((a, b) => a.start - b.start || b.end - a.end);
-  let code = '';
+  // The output is gathered as pieces and joined once. Reading the last character of a string that is
+  // being appended to makes the engine flatten it every time, which is quadratic over many edits.
+  const pieces = [];
+  let last = '';
+  const put = (text) => {
+    if (!text) return;
+    pieces.push(text);
+    last = text.charAt(text.length - 1);
+  };
   let cursor = 0;
   let changes = 0;
   for (const edit of edits) {
     if (edit.start < cursor) continue;
-    code += source.slice(cursor, edit.start) + edit.text;
+    put(source.slice(cursor, edit.start));
+    // return!![] must not become returntrue, nor typeof(x) typeof"y" glued to a name on either side.
+    if (WORD.test(last) && WORD.test(edit.text.charAt(0))) put(' ');
+    put(edit.text);
+    if (WORD.test(edit.text.charAt(edit.text.length - 1)) && WORD.test(source.charAt(edit.end))) put(' ');
     cursor = edit.end;
     changes++;
   }
-  code += source.slice(cursor);
-  return { code: changes ? code.replace(/^[\s;]+/, '') : source, changes };
+  put(source.slice(cursor));
+  return { code: changes ? pieces.join('').replace(/^[\s;]+/, '') : source, changes };
 }

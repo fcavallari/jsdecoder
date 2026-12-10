@@ -65,13 +65,21 @@ for (const source of [
   });
 }
 
-// Wrapper functions and control-flow flattening are beyond the evaluator. The report must say so.
+// Lookup wrappers are read and control-flow flattening is undone, so these presets are read as fully as
+// the default one: the same request, with the same data, is found without running anything.
 for (const name of ['obfuscator-medium', 'obfuscator-high']) {
-  test(`${name} preset is reported as unreadable, never as clean`, () => {
+  test(`${name} preset is read statically as fully as the default preset`, () => {
     const report = analyze(read(`./fixtures/encoded/${name}.js.txt`));
-    assert.equal(report.verdict.confidence, 'low');
-    assert.ok(report.findings.some((finding) => finding.id === 'opaque-code'));
-    assert.ok(['medium', 'high', 'critical'].includes(report.risk));
+    const plain = analyze(read('./fixtures/encoded/obfuscator-default.js.txt'));
+    const found = report.findings.map((finding) => finding.id);
+    for (const finding of plain.findings) assert.ok(found.includes(finding.id), `${finding.id} in ${found}`);
+    assert.ok(found.includes('data-exfiltration') && found.includes('network-request'), found.join());
+    assert.ok(report.indicators.urls.includes('https://collect.example.net/log'));
+    assert.match(report.deobfuscated.code, /fetch\(endpoint, ?\{'method':"POST",'body':document\.cookie \+ \w+\}\)/);
+    assert.doesNotMatch(report.deobfuscated.code, /'[A-Za-z]{5}':function/, 'no helper table is left');
+    assert.equal(report.verdict.confidence, 'high', report.verdict.reasons.join(' | '));
+    assert.ok(!found.includes('opaque-code'));
+    assert.equal(report.risk, 'high');
   });
 }
 
@@ -90,12 +98,10 @@ test('a string array with a corrupted entry does not throw', () => {
   assert.ok(['none', 'low', 'medium', 'high', 'critical'].includes(report.risk));
 });
 
-test('a page of a hundred thousand script tags is analyzed quickly', () => {
+test('a page of a hundred thousand script tags is analyzed to the end', () => {
+  // That its cost grows in step with the page is measured in hardening.test.js, without a limit in seconds.
   const source = `<html>${'<script>a()</script>'.repeat(100000)}<script>eval(x)</script></html>`;
-  const started = Date.now();
   const report = analyze(source);
-  // About 6 s alone; the bound leaves room for a busy machine and still catches the quadratic version (21 s).
-  assert.ok(Date.now() - started < 15000, `took ${Date.now() - started}ms`);
   assert.equal(report.input.kind, 'html');
   assert.ok(report.findings.some((finding) => finding.id === 'dynamic-code-execution'));
 });

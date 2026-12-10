@@ -2,14 +2,17 @@
 import { createReadStream } from 'node:fs';
 import { stdin, stdout, stderr } from 'node:process';
 import { analyze, beautify, decodeStaticStrings, defang } from '../src/index.js';
+import { checkReferrer } from '../src/validate.js';
+import { analyzeInSandbox, EMULATION_MS } from './sandbox-host.js';
 
 const MAX_SOURCE_BYTES = 2 * 1024 * 1024;
-const USAGE = `Usage: jsdecoder analyze <file|-> [--json] [--pretty] [--defang] [--emulate] [--emulate-ms <n>] [--max-bytes <n>]
-       jsdecoder deobfuscate <file|-> [--json] [--emulate]
+const USAGE = `Usage: jsdecoder analyze <file|-> [--json] [--pretty] [--defang] [--emulate] [--emulate-ms <n>] [--referrer <url|none>] [--max-bytes <n>]
+       jsdecoder deobfuscate <file|-> [--json] [--emulate] [--referrer <url|none>]
        jsdecoder beautify <file|->
        jsdecoder decode <file|-> [--json]
 Reads JavaScript, HTML or a javascript: URL from a UTF-8 file, or stdin when the file is - (or omitted).
-The source is only parsed unless --emulate is given, which also runs it inside a sandboxed interpreter.`;
+The source is only parsed unless --emulate is given, which also runs it inside a sandboxed interpreter.
+--referrer sets the page the sandboxed visit claims to come from (default https://www.google.com/).`;
 
 async function readSource(inputPath, maxSourceBytes = MAX_SOURCE_BYTES) {
   const stream = inputPath === '-' ? stdin : createReadStream(inputPath);
@@ -58,44 +61,6 @@ function humanReport(report) {
   return `${lines.map(printable).join('\n')}\n`;
 }
 
-const EMULATION_MS = 2000;
-const KILL_MARGIN_MS = 4000; // time allowed for the interpreter to load and report after its own deadline
-
-// The sample runs inside a WebAssembly interpreter in a worker thread. The interpreter stops itself at
-// its deadline; if it ever fails to, the thread is terminated and the static report is returned instead.
-async function analyzeInSandbox(source, options, timeoutMs = EMULATION_MS) {
-  const { Worker } = await import('node:worker_threads');
-  return new Promise((resolve, reject) => {
-    const worker = new Worker(new URL('./emulate-worker.js', import.meta.url), {
-      workerData: { source, options: { ...options, timeoutMs } },
-      resourceLimits: { maxOldGenerationSizeMb: 512 },
-    });
-    // The worker hands over its static report before it starts the sandbox, so a run that has to be
-    // ended does not repeat that work here, where nothing could end it.
-    let staticReport;
-    const fallback = (stopped, detail) => {
-      try {
-        const report = staticReport ?? analyze(source, options);
-        report.emulation = { ran: false, stopped, truncated: false, events: [], diagnostics: [detail] };
-        report.verdict.reasons.push('Emulation did not finish, so only static findings are shown.');
-        resolve(report);
-      } catch (error) {
-        reject(error);
-      }
-    };
-    const timer = setTimeout(() => { worker.terminate(); fallback('killed', 'the sandbox stopped responding and was terminated'); }, timeoutMs + KILL_MARGIN_MS);
-    worker.on('message', (message) => {
-      if (message.static) { staticReport = message.static; return; }
-      clearTimeout(timer);
-      worker.terminate();
-      if (message.report) resolve(message.report);
-      else if (message.error.range) reject(new RangeError(message.error.message));
-      else fallback('error', message.error.message);
-    });
-    worker.once('error', (error) => { clearTimeout(timer); fallback('error', String(error?.message ?? error)); });
-  });
-}
-
 function defangReport(report) {
   for (const key of Object.keys(report.indicators)) report.indicators[key] = report.indicators[key].map(defang);
   return report;
@@ -117,6 +82,7 @@ async function main(args) {
   let safe = false;
   let sandbox = false;
   let sandboxMs = EMULATION_MS;
+  let referrer;
   let maxSourceBytes = MAX_SOURCE_BYTES;
   let inputPath;
   for (let index = 0; index < args.length; index++) {
@@ -140,6 +106,14 @@ async function main(args) {
         return;
       }
       sandboxMs = value;
+    } else if (arg === '--referrer' && ['analyze', 'deobfuscate'].includes(command) && referrer === undefined) {
+      const value = args[++index];
+      try {
+        referrer = checkReferrer(value === 'none' ? '' : value);
+      } catch {
+        usageError();
+        return;
+      }
     } else if (arg === '--max-bytes' && command === 'analyze') {
       const value = args[++index];
       if (!value || !/^(0|[1-9][0-9]*)$/.test(value) || !Number.isSafeInteger(Number(value))) {
@@ -157,20 +131,21 @@ async function main(args) {
       return;
     }
   }
-  if (json && command === 'beautify') {
+  if ((json && command === 'beautify') || (referrer !== undefined && !sandbox)) {
     usageError();
     return;
   }
+  const sandboxOptions = { maxSourceBytes, ...(referrer === undefined ? {} : { referrer }) };
 
   try {
     const source = await readSource(inputPath ?? '-', maxSourceBytes);
     if (command === 'analyze') {
-      const report = sandbox ? await analyzeInSandbox(source, { maxSourceBytes }, sandboxMs) : analyze(source, { maxSourceBytes });
+      const report = sandbox ? await analyzeInSandbox(source, sandboxOptions, sandboxMs) : analyze(source, { maxSourceBytes });
       if (safe) defangReport(report);
       stdout.write(json || pretty ? `${JSON.stringify(report, null, pretty ? 2 : 0)}\n` : humanReport(report));
       for (const diagnostic of report.metadata.diagnostics) stderr.write(`${printable(diagnostic)}\n`);
     } else if (command === 'deobfuscate') {
-      const { deobfuscated, metadata } = sandbox ? await analyzeInSandbox(source, { maxSourceBytes }, sandboxMs) : analyze(source, { maxSourceBytes });
+      const { deobfuscated, metadata } = sandbox ? await analyzeInSandbox(source, sandboxOptions, sandboxMs) : analyze(source, { maxSourceBytes });
       if (json) stdout.write(`${JSON.stringify(deobfuscated)}\n`);
       else {
         stdout.write(`${onScreen(deobfuscated.code.trimEnd())}\n`);
