@@ -182,7 +182,7 @@ export function analyze(source, options = {}) {
       const result = collectFindings(tree, code, evaluator, locate, { concealed });
       for (const finding of result.findings) if (!known?.has(finding.id)) mergeFinding(finding, chunk.depth);
       const output = rewrite(tree, code, evaluator);
-      totals.unresolvedLookups += evaluator.stats.unresolvedAccessorCalls;
+      totals.unresolvedLookups += evaluator.stats.unresolvedAccessorCalls + evaluator.stats.unreadArrays;
       totals.exhausted ||= evaluator.stats.exhausted;
       return { result, output, locate };
     };

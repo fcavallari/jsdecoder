@@ -7,6 +7,7 @@
 import { full } from 'acorn-walk';
 import { parse } from 'acorn';
 import { decodeBase64 } from './bytes.js';
+import { bindingKeys } from './scope.js';
 
 export const UNKNOWN = Symbol('unknown');
 
@@ -129,7 +130,9 @@ function rc4(text, key) {
   return out;
 }
 
-const name = (node) => (node?.type === 'Identifier' ? node.name : undefined);
+// The name as written. Inside the evaluator names are read through `name`, which tells apart
+// variables that are spelled the same in different functions.
+const bare = (node) => (node?.type === 'Identifier' ? node.name : undefined);
 const isFunction = (node) => ['FunctionExpression', 'ArrowFunctionExpression', 'FunctionDeclaration'].includes(node?.type);
 // A number written as a literal or as arithmetic on literals: the encoder can spell 0xa2 as
 // -0x3*0x2ca+0xe9f+-0x59f. Nothing but numbers and + - * / % is read, so this cannot recurse into code.
@@ -154,14 +157,14 @@ const numeric = (node, depth = 0) => {
   }
 };
 
-function patternNames(pattern, out) {
+function patternNames(pattern, out, name) {
   if (!pattern) return;
   switch (pattern.type) {
-    case 'Identifier': out.push(pattern.name); break;
-    case 'ObjectPattern': for (const property of pattern.properties) patternNames(property.value ?? property.argument, out); break;
-    case 'ArrayPattern': for (const element of pattern.elements) patternNames(element, out); break;
-    case 'RestElement': patternNames(pattern.argument, out); break;
-    case 'AssignmentPattern': patternNames(pattern.left, out); break;
+    case 'Identifier': out.push(name(pattern)); break;
+    case 'ObjectPattern': for (const property of pattern.properties) patternNames(property.value ?? property.argument, out, name); break;
+    case 'ArrayPattern': for (const element of pattern.elements) patternNames(element, out, name); break;
+    case 'RestElement': patternNames(pattern.argument, out, name); break;
+    case 'AssignmentPattern': patternNames(pattern.left, out, name); break;
     default: break;
   }
 }
@@ -169,7 +172,7 @@ function patternNames(pattern, out) {
 // Dean Edwards' packer: eval(function(p,a,c,k,e,d){...}('payload', radix, count, 'w|o|r|d|s'.split('|'), 0, {}))
 function packerArguments(node) {
   if (node.type !== 'CallExpression' || node.callee.type !== 'FunctionExpression') return undefined;
-  const params = node.callee.params.map(name).join(',');
+  const params = node.callee.params.map(bare).join(',');
   if (!/^p,a,c,k,e,[dr]$/.test(params)) return undefined;
   const [payload, radix, count, words] = node.arguments;
   if (typeof payload?.value !== 'string' || typeof radix?.value !== 'number' || typeof count?.value !== 'number') return undefined;
@@ -186,6 +189,9 @@ function unpack(payload, radix, count, words) {
 }
 
 export function createEvaluator(ast, source) {
+  // Every table below is keyed by binding, not by spelling: `E` in one function is not `E` in another.
+  const bindingOf = bindingKeys(ast);
+  const name = (node) => (node?.type === 'Identifier' ? bindingOf(node) : undefined);
   let steps = 0;
   let bytes = 0;
   const definitions = new Map(); // name -> { nodes: [value nodes], unstable: boolean }
@@ -195,13 +201,13 @@ export function createEvaluator(ast, source) {
   const plumbing = []; // statements that only exist to hide strings
   const memo = new Map();
   const active = new Set();
-  const stats = { accessorCalls: 0, unresolvedAccessorCalls: 0, exhausted: false, plumbingKept: false };
+  const stats = { accessorCalls: 0, unresolvedAccessorCalls: 0, unreadArrays: 0, exhausted: false, plumbingKept: false };
 
   const define = (id, node) => {
     if (!definitions.has(id)) definitions.set(id, { nodes: [], unstable: false });
     if (node) definitions.get(id).nodes.push(node); else definitions.get(id).unstable = true;
   };
-  const unstable = (pattern) => { const names = []; patternNames(pattern, names); for (const id of names) define(id, null); };
+  const unstable = (pattern) => { const names = []; patternNames(pattern, names, name); for (const id of names) define(id, null); };
 
   // A name stops being a constant once the script changes what it holds without assigning to it: a write
   // through a member (a[0] = x, window.a = x), an in-place array method, or handing the array to a
@@ -216,7 +222,7 @@ export function createEvaluator(ast, source) {
     if (target?.type !== 'MemberExpression') return;
     const root = rootName(target);
     if (root) impure.add(root);
-    if (target.object.type === 'Identifier' && GLOBAL_OBJECTS.has(target.object.name)) {
+    if (target.object.type === 'Identifier' && GLOBAL_OBJECTS.has(name(target.object))) {
       const key = staticKey(target);
       if (key !== undefined) reassigned.add(key); else computedGlobalWrites.push(target.property);
     }
@@ -227,28 +233,28 @@ export function createEvaluator(ast, source) {
       case 'CallExpression':
         if (node.callee.type === 'MemberExpression' && MUTATORS.has(staticKey(node.callee))) { const root = rootName(node.callee); if (root) impure.add(root); }
         // An array handed to any function may be changed by it.
-        for (const argument of node.arguments) if (argument.type === 'Identifier') handedOver.add(argument.name);
+        for (const argument of node.arguments) if (argument.type === 'Identifier') handedOver.add(name(argument));
         break;
       case 'NewExpression':
-        for (const argument of node.arguments) if (argument.type === 'Identifier') handedOver.add(argument.name);
+        for (const argument of node.arguments) if (argument.type === 'Identifier') handedOver.add(name(argument));
         break;
       case 'ReturnStatement':
-        if (node.argument?.type === 'Identifier') handedOver.add(node.argument.name);
+        if (node.argument?.type === 'Identifier') handedOver.add(name(node.argument));
         break;
       case 'ArrayExpression':
-        for (const element of node.elements) if (element?.type === 'Identifier') handedOver.add(element.name);
+        for (const element of node.elements) if (element?.type === 'Identifier') handedOver.add(name(element));
         break;
       case 'Property':
-        if (node.value.type === 'Identifier') handedOver.add(node.value.name);
+        if (node.value.type === 'Identifier') handedOver.add(name(node.value));
         break;
       case 'VariableDeclarator':
         // A second name for the same array: a change made through either shows through both.
-        if (node.init?.type === 'Identifier') handedOver.add(node.init.name);
-        if (node.id.type === 'Identifier') { if (node.init) define(node.id.name, node.init); else define(node.id.name, undefined); }
+        if (node.init?.type === 'Identifier') handedOver.add(name(node.init));
+        if (node.id.type === 'Identifier') { if (node.init) define(name(node.id), node.init); else define(name(node.id), undefined); }
         else unstable(node.id);
         break;
       case 'FunctionDeclaration':
-        if (node.id) { define(node.id.name, node); functions.set(node.id.name, node); }
+        if (node.id) { define(name(node.id), node); functions.set(name(node.id), node); }
         node.params.forEach(unstable);
         break;
       case 'FunctionExpression':
@@ -256,23 +262,23 @@ export function createEvaluator(ast, source) {
         node.params.forEach(unstable);
         break;
       case 'AssignmentExpression':
-        if (node.left.type === 'Identifier') { if (node.operator === '=') define(node.left.name, node.right); else define(node.left.name, null); }
+        if (node.left.type === 'Identifier') { if (node.operator === '=') define(name(node.left), node.right); else define(name(node.left), null); }
         else if (node.left.type !== 'MemberExpression') unstable(node.left);
         else memberWrite(node.left);
-        if (node.right.type === 'Identifier') handedOver.add(node.right.name);
+        if (node.right.type === 'Identifier') handedOver.add(name(node.right));
         break;
       case 'UpdateExpression':
-        if (node.argument.type === 'Identifier') define(node.argument.name, null);
+        if (node.argument.type === 'Identifier') define(name(node.argument), null);
         else memberWrite(node.argument);
         break;
       case 'UnaryExpression':
         if (node.operator === 'delete') memberWrite(node.argument);
         break;
       case 'AssignmentPattern':
-        if (node.right.type === 'Identifier') handedOver.add(node.right.name);
+        if (node.right.type === 'Identifier') handedOver.add(name(node.right));
         break;
       case 'CatchClause': unstable(node.param); break;
-      case 'ClassDeclaration': if (node.id) define(node.id.name, null); break;
+      case 'ClassDeclaration': if (node.id) define(name(node.id), null); break;
       case 'ForInStatement':
       case 'ForOfStatement':
         if (node.left.type !== 'VariableDeclaration') unstable(node.left);
@@ -331,7 +337,7 @@ export function createEvaluator(ast, source) {
   // function A(a,b){ var arr=ARR(); return A=function(i,k){ i=i-N; return arr[i]; }, A(a,b); }
   // The accessor replaces itself on its first call; the offset lives in the replacement.
   const selfReplacement = (fn) => {
-    const own = fn.id?.name;
+    const own = name(fn.id);
     if (!own) return undefined;
     for (const statement of fn.body.body.slice(0, 4)) {
       let expression = statement.type === 'ReturnStatement' ? statement.argument : statement.type === 'ExpressionStatement' ? statement.expression : undefined;
@@ -356,8 +362,8 @@ export function createEvaluator(ast, source) {
         const found = scanAccessorBody(inner, held);
         offset = found.offset;
         arrayName = found.arrayName ?? arrayName;
-        const nodes = definitions.get(fn.id.name)?.nodes ?? [];
-        if (offset !== undefined && arrayName !== undefined && nodes.length === 2 && nodes.includes(fn) && nodes.includes(inner)) selfReplacing.set(fn.id.name, fn);
+        const nodes = definitions.get(name(fn.id))?.nodes ?? [];
+        if (offset !== undefined && arrayName !== undefined && nodes.length === 2 && nodes.includes(fn) && nodes.includes(inner)) selfReplacing.set(name(fn.id), fn);
       }
     }
     if (arrayName === undefined || offset === undefined) return undefined;
@@ -392,7 +398,7 @@ export function createEvaluator(ast, source) {
   function forwarded(node, params, args) {
     const constant = numeric(node);
     if (constant !== undefined) return constant;
-    if (node.type === 'Identifier') { const index = params.indexOf(node.name); return index < args.length ? args[index] : UNKNOWN; }
+    if (node.type === 'Identifier') { const index = params.indexOf(name(node)); return index < args.length ? args[index] : UNKNOWN; }
     if (node.type === 'UnaryExpression') { const value = forwarded(node.argument, params, args); return typeof value === 'number' ? -value : UNKNOWN; }
     const left = forwarded(node.left, params, args);
     const right = forwarded(node.right, params, args);
@@ -650,7 +656,7 @@ export function createEvaluator(ast, source) {
         }
         return array(items);
       }
-      case 'Identifier': return identifier(node.name, depth);
+      case 'Identifier': return identifier(name(node), depth);
       case 'UnaryExpression': {
         if (node.operator === 'void') return undefined;
         const value = evaluate(node.argument, depth + 1);
@@ -754,7 +760,7 @@ export function createEvaluator(ast, source) {
   // Such a function is read by putting the caller's values in place of its parameters; its body is
   // only ever parameters, numbers, + and -, so nothing of the script is run to do it.
   const forwardable = (node, params, depth = 0) => depth < 8 && (
-    (node.type === 'Identifier' && params.includes(node.name)) || numeric(node) !== undefined ||
+    (node.type === 'Identifier' && params.includes(name(node))) || numeric(node) !== undefined ||
     (node.type === 'UnaryExpression' && node.operator === '-' && forwardable(node.argument, params, depth + 1)) ||
     (node.type === 'BinaryExpression' && (node.operator === '+' || node.operator === '-') &&
       forwardable(node.left, params, depth + 1) && forwardable(node.right, params, depth + 1)));
@@ -764,7 +770,7 @@ export function createEvaluator(ast, source) {
       if (!isFunction(node) || accessors.has(node) || !node.params.length || node.body.type !== 'BlockStatement' || node.body.body.length !== 1) return;
       const returned = node.body.body[0].type === 'ReturnStatement' ? node.body.body[0].argument : undefined;
       const params = node.params.map(name);
-      if (returned?.type !== 'CallExpression' || returned.callee.type !== 'Identifier' || params.includes(undefined) || params.includes(returned.callee.name)) return;
+      if (returned?.type !== 'CallExpression' || returned.callee.type !== 'Identifier' || params.includes(undefined) || params.includes(name(returned.callee))) return;
       if (!returned.arguments.length || !returned.arguments.every((argument) => forwardable(argument, params))) return;
       candidates.push({ node, call: returned, params });
     });
@@ -826,7 +832,7 @@ export function createEvaluator(ast, source) {
     const passers = new Set(); // names of function (f, m) { f(++m); }
     const seen = new Map();
     full(fn.body, (node) => {
-      if (node.type === 'Identifier') seen.set(node.name, (seen.get(node.name) ?? 0) + 1);
+      if (node.type === 'Identifier') seen.set(name(node), (seen.get(name(node)) ?? 0) + 1);
       if (node.type !== 'VariableDeclarator' || !name(node.id) || node.init?.type !== 'FunctionExpression') return;
       if (isTurn(node.init, list)) turn = turn === undefined ? name(node.id) : null;
       const [first, second] = node.init.params.map(name);
@@ -856,9 +862,9 @@ export function createEvaluator(ast, source) {
     if (!written) {
       written = new Map();
       full(ast, (node) => {
-        if (node.type !== 'Identifier' || !stringArrays.get(node.name)?.literal) return;
-        if (!written.has(node.name)) written.set(node.name, []);
-        written.get(node.name).push(node);
+        if (node.type !== 'Identifier' || !stringArrays.get(name(node))?.literal) return;
+        if (!written.has(name(node))) written.set(name(node), []);
+        written.get(name(node)).push(node);
       });
     }
     const owners = [...accessors.keys(), call];
@@ -923,6 +929,9 @@ export function createEvaluator(ast, source) {
   // turning call and by nothing else, since those go too.
   const literalArrays = new Map();
   for (const found of accessors.values()) { const store = stringArrays.get(found.array); if (store?.literal && !store.unsolved) literalArrays.set(found.array, store); }
+  // A string array whose order could not be worked out hides every string read from it, including through
+  // lookups the evaluator never reaches, so it is counted whether or not any lookup was resolved.
+  stats.unreadArrays = new Set([...accessors.values()].map((found) => found.array).filter((id) => stringArrays.get(id)?.unsolved)).size;
   if (literalArrays.size) {
     for (const [id, store] of literalArrays) {
       const call = turned.find((node) => name(node.arguments[0]) === id);
@@ -947,8 +956,8 @@ export function createEvaluator(ast, source) {
     builtCode(node) { const result = value(node); return isObject(result) && result.t === 'code' && result.code !== UNKNOWN ? result.code : undefined; },
     /** The function node an identifier or expression resolves to. */
     functionNode(node) { if (isFunction(node)) return node; const result = value(node); return isObject(result) && result.t === 'fn' ? result.node : undefined; },
-    /** The single expression a name is ever given, when it has exactly one. */
-    definitionOf(id) { return soleDefinition(id); },
+    /** The single expression the variable an Identifier node refers to is ever given, when it has exactly one. */
+    definitionOf(identifier) { return identifier?.type === 'Identifier' ? soleDefinition(name(identifier)) : undefined; },
     isAccessor(node) { const fn = this.functionNode(node); return Boolean(fn && accessors.has(fn)); },
     plumbing,
     /** Whether the value of a declaration is plumbing that goes once every lookup is resolved. */

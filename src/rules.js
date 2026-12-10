@@ -3,7 +3,7 @@ import { collectFlows } from './flow.js';
 
 // Every rule the analyzer can report. `points` feed the score; the page's rule list is generated from this.
 export const RULES = {
-  'remote-code-execution-chain': { severity: 'critical', points: 70, category: 'Execution', title: 'Remote code execution chain', description: 'A WebSocket message callback directly invokes a code execution sink.', example: 'socket.onmessage = (e) => eval(e.data)' },
+  'remote-code-execution-chain': { severity: 'critical', points: 70, category: 'Execution', title: 'Remote code execution chain', description: 'A WebSocket message callback invokes a code execution sink, itself or through a function it calls.', example: 'socket.onmessage = (e) => eval(e.data)' },
   'dynamic-code-execution': { severity: 'high', points: 25, category: 'Execution', title: 'Dynamic code execution', description: 'Review code passed to a JavaScript execution sink.', example: 'eval(x) · new Function(x) · (0, eval)(x) · window["ev" + "al"](x)' },
   'hidden-script-source': { severity: 'high', points: 30, category: 'Execution', title: 'Script loaded from a concealed address', description: 'A script element is pointed at a remote address that is not written in the source and only appears once the code is decoded. Ordinary loaders have no reason to hide where they load from.', example: 's.src = lookup(0x1f)  // decodes to "https://…"' },
   'meta-refresh-redirect': { severity: 'medium', points: 15, category: 'Network', title: 'Page redirects to another site', description: 'A meta refresh tag sends the visitor to a remote address without any script. Doorway and hacked pages use it; so do some "this page has moved" notices.', example: '<meta http-equiv="refresh" content="0; url=https://…">' },
@@ -74,7 +74,7 @@ export function createHelpers(evaluator) {
     // var html = '<i' + tag + ' src="' + url + '">'; el.innerHTML += html;
     // A name that does not fold whole, because one part of it is unknown, still has readable parts.
     if (node.type === 'Identifier') {
-      const definition = state.follows++ < 16 ? evaluator.definitionOf(node.name) : undefined;
+      const definition = state.follows++ < 16 ? evaluator.definitionOf(node) : undefined;
       if (definition && definition !== node) stringPieces(definition, out, state);
       return out;
     }
@@ -164,12 +164,21 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
     if (!sinkCache.has(callback)) sinkCache.set(callback, walkForSink(callback));
     return sinkCache.get(callback);
   }
-  function walkForSink(callback) {
+  // A sink in the callback, or in a function of the script it hands something to by name:
+  // onmessage = (e) => run(e.data). In such a function only a sink whose code is not a constant counts,
+  // so a helper that runs Function('return this')() does not make every handler that calls it a backdoor.
+  function walkForSink(callback, depth = 0, seen = new Set([callback])) {
     let hit = false;
     const visit = (node) => {
       if (!node || hit) return;
       if (node !== callback && isFunction(node)) return;
-      if (dynamicSink(node)) hit = true;
+      const sink = sinkOf(node);
+      if (sink && (depth === 0 || sink.code === undefined)) hit = true;
+      if (!hit && depth < 3 && node.type === 'CallExpression' && node.callee.type === 'Identifier' && node.arguments.length &&
+          !evaluator.isAccessor(node.callee)) {
+        const called = evaluator.functionNode(node.callee);
+        if (called && !seen.has(called)) { seen.add(called); hit = walkForSink(called, depth + 1, seen); }
+      }
       for (const [key, value] of Object.entries(node)) {
         if (key === 'loc' || key === 'range' || key === 'start' || key === 'end') continue;
         if (Array.isArray(value)) value.forEach((child) => child?.type && visit(child));
@@ -247,7 +256,7 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
     const folded = evaluator.string(node);
     if (folded !== undefined) return /^(blob:|data:(text|application)\/(javascript|ecmascript))/i.test(folded.trim());
     if (node.type === 'CallExpression' && property(node.callee) === 'createObjectURL') return true;
-    if (node.type === 'Identifier') return blobUrl(evaluator.definitionOf(node.name), depth + 1);
+    if (node.type === 'Identifier') return blobUrl(evaluator.definitionOf(node), depth + 1);
     return false;
   };
   const markup = (node) => MARKUP_THAT_RUNS.test(stringPieces(node).join(''));
@@ -259,7 +268,7 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
     if (node.type === 'MemberExpression' && property(node) === 'referrer') return true;
     if (node.type === 'Identifier') {
       if (/^_*refer+er\w{0,3}$/i.test(node.name)) return true;
-      const definition = follows < 2 ? evaluator.definitionOf(node.name) : undefined;
+      const definition = follows < 2 ? evaluator.definitionOf(node) : undefined;
       return Boolean(definition) && definition !== node && readsReferrer(definition, depth + 1, follows + 1);
     }
     return Object.entries(node).some(([key, child]) => key !== 'type' && key !== 'loc' &&

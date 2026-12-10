@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { readFileSync, readdirSync } from 'node:fs';
 import { parse } from 'acorn';
 import { analyze } from '../src/index.js';
-import { selfDefiningLoader, wrappedLoader } from './helpers/obfuscated.js';
+import { mangledLoader, selfDefiningLoader, wrappedLoader } from './helpers/obfuscated.js';
 
 const read = (path) => readFileSync(new URL(path, import.meta.url), 'utf8');
 const parses = (code) => {
@@ -21,6 +21,7 @@ const sources = [
   ...readdirSync(new URL('./fixtures/encoded/', import.meta.url)).map((name) => [`fixture ${name}`, read(`./fixtures/encoded/${name}`)]),
   ['generated self-defining loader', selfDefiningLoader()],
   ['generated wrapped loader', wrappedLoader()],
+  ['generated loader with reused short names', mangledLoader()],
   ...['websocket-backdoor', 'skimmer', 'string-array', 'clipper'].map((name) => [`sample ${name}`, read(`../web/samples/${name}.txt`)]),
   ['acorn', read('../node_modules/acorn/dist/acorn.js')],
   ['acorn-walk', read('../node_modules/acorn-walk/dist/walk.js')],
