@@ -451,20 +451,30 @@ test('a string array whose rotation cannot be solved makes the report say it cou
 });
 
 test('a lookup through an alias of the accessor that cannot be followed counts as unread', () => {
-  // One alias is given its value twice, so the evaluator cannot say which function it holds. The rest of
-  // the strings still decode, but the ones read through that alias do not, and the report must say so.
-  for (const changed of ['let h=A;h=A;', 'let h=A;if(X)h=G;']) {
-    const source = mangledLoader().replace('const h=A;', changed);
-    assert.notEqual(source, mangledLoader());
+  // One alias of the accessor is passed on in a way the evaluator does not follow. The rest of the strings
+  // still decode, but the ones read through that alias do not, and the report must say so.
+  const changes = {
+    'given a value twice': (source) => source.replace('const h=A;', 'let h=A;h=A;'),
+    'given another alias in a branch': (source) => source.replace('const h=A;', 'let h=A;if(X)h=G;'),
+    'chosen by a ternary': (source) => source.replace('const h=A;', 'const h=X?A:A;'),
+    'destructured': (source) => source.replace('const h=A;', 'const [h]=[A];'),
+    'kept in an object': (source) => source.replace('const h=A;', 'const o={f:A};').replace(/\bh\(0x/g, 'o.f(0x'),
+    'called through .call': (source) => source.replace(/\bh\(0x/g, 'h.call(null,0x'),
+    'passed as an argument': (source) => source.replace('()=>{const h=A;', '()=>{(function(h){').replace('}));});X[', '}));})(A);});X['),
+  };
+  for (const [label, change] of Object.entries(changes)) {
+    const source = change(mangledLoader());
+    assert.notEqual(source, mangledLoader(), label);
+    assert.ok(parses(source), label);
     const report = analyze(source);
     const { code } = report.deobfuscated;
-    assert.match(code, /new WebSocket\("wss:\/\/relay\.collect\.example\.net\/socket"\)/);
-    assert.equal(report.verdict.confidence, 'low', report.verdict.reasons.join(' | '));
-    assert.ok(ids(report).includes('opaque-code'), ids(report).join());
+    assert.match(code, /new WebSocket\("wss:\/\/relay\.collect\.example\.net\/socket"\)/, label);
+    assert.equal(report.verdict.confidence, 'low', `${label}: ${report.verdict.reasons.join(' | ')}`);
+    assert.ok(ids(report).includes('opaque-code'), `${label}: ${ids(report).join()}`);
     // The lookups left behind still call the accessor, so it and its array stay in the readable code.
-    assert.match(code, /function a0c\(/);
-    assert.match(code, /function a0d\(/);
-    assert.ok(parses(code));
+    assert.match(code, /function a0c\(/, label);
+    assert.match(code, /function a0d\(/, label);
+    assert.ok(parses(code), label);
   }
 });
 
