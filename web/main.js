@@ -5,7 +5,7 @@ import './style.css';
 import { analyze } from '../src/analyze.js';
 import { defang } from '../src/indicators.js';
 import { RULES } from '../src/rules.js';
-import { startSandboxRun, formatUnlessChanged, referrerOption } from './runs.js';
+import { startSandboxRun, startFormatRun, formatUnlessChanged, referrerOption } from './runs.js';
 import backdoor from './samples/websocket-backdoor.txt?raw';
 import skimmer from './samples/skimmer.txt?raw';
 import stringArray from './samples/string-array.txt?raw';
@@ -47,6 +47,7 @@ const CONFIDENCE = {
 
 let current; // the report on screen, and the exact text it was made from
 let analyzedText = '';
+const formattedMain = new WeakSet(); // reports whose main code has been replaced by its formatted text
 
 // Everything derived from pasted source is written with textContent only.
 function el(tag, className, text) {
@@ -196,9 +197,11 @@ function renderDecoded(report) {
 function renderReadable(report) {
   const { code, changed, layers } = report.deobfuscated;
   const blocks = [];
-  if (changed) {
+  if (code) {
     const block = el('div', 'layer');
-    block.append(el('h4', '', report.input.kind === 'html' ? 'Scripts found in the page' : 'Source with strings and lookups resolved'));
+    block.append(el('h4', '', report.input.kind === 'html' ? 'Scripts found in the page'
+      : changed ? 'Source with strings and lookups resolved'
+        : formattedMain.has(report) ? 'Source, formatted' : 'Source'));
     block.append(el('pre', '', code));
     blocks.push(block);
   }
@@ -211,7 +214,7 @@ function renderReadable(report) {
     blocks.push(block);
   }
   readable.replaceChildren(...blocks);
-  if (!blocks.length) readable.replaceChildren(empty('Nothing was hidden: no folded strings, resolved lookups or code built at run time.'));
+  if (!blocks.length) readable.replaceChildren(empty('There is no source to show.'));
   $('#readable-count').textContent = layers.length ? plural(layers.length, 'decoded layer') : '';
   $('#readable-tools').hidden = !blocks.length;
 }
@@ -233,6 +236,7 @@ function renderRisk(report) {
 }
 
 function showEmpty() {
+  cancelFormat();
   current = undefined;
   risk.textContent = 'No report yet';
   delete risk.dataset.level;
@@ -243,7 +247,7 @@ function showEmpty() {
   findings.replaceChildren(el('li', 'empty', 'Nothing analyzed yet. Paste a script and press Analyze.'));
   indicators.replaceChildren(empty('URLs, endpoints and addresses found in the text are listed here.'));
   decoded.replaceChildren(empty('Printable Base64 literals are decoded here.'));
-  readable.replaceChildren(empty('Folded strings, resolved lookups and code built at run time are shown here.'));
+  readable.replaceChildren(empty('The source is shown here in readable form, with folded strings, resolved lookups and any code built at run time.'));
   for (const id of ['findings-count', 'indicators-count', 'decoded-count', 'readable-count']) $(`#${id}`).textContent = '';
   for (const id of ['indicator-tools', 'readable-tools']) $(`#${id}`).hidden = true;
   reportActions.hidden = true;
@@ -265,6 +269,7 @@ function run() {
 }
 
 function present(report, text) {
+  cancelFormat();
   current = report;
   analyzedText = text;
   renderRisk(report);
@@ -283,6 +288,36 @@ function present(report, text) {
   editor.classList.remove('scanning');
   void editor.offsetWidth;
   editor.classList.add('scanning');
+  formatReadableLater(report);
+}
+
+// The readable panel shows the unformatted text at once. The formatter is large and can be slow on crafted
+// input, so it runs in a worker that is ended at its deadline, or as soon as another report is shown or the
+// box is cleared. Each piece replaces its unformatted text as it arrives; a failure leaves the text as it is.
+let cancelFormat = () => {};
+function formatReadableLater(report) {
+  cancelFormat();
+  try {
+    cancelFormat = startFormatRun({
+      createWorker: () => new Worker(new URL('./format-worker.js', import.meta.url), { type: 'module' }),
+      deobfuscated: report.deobfuscated,
+      inputKind: report.input.kind,
+      onPiece: ({ index, code }) => {
+        if (current !== report) return;
+        const { deobfuscated } = report;
+        if (index === -1) {
+          if (code !== deobfuscated.code) formattedMain.add(report);
+          report.deobfuscated = { ...deobfuscated, code };
+        } else if (deobfuscated.layers[index]) {
+          report.deobfuscated = { ...deobfuscated, layers: deobfuscated.layers.map((layer, at) => (at === index ? { ...layer, code } : layer)) };
+        } else return;
+        renderReadable(report);
+      },
+      onEnd: () => { cancelFormat = () => {}; },
+    });
+  } catch {
+    // No worker: the unformatted readable text stays.
+  }
 }
 
 // Emulation is opt-in. The sample runs in a WebAssembly interpreter hosted by a worker; the worker is
@@ -435,8 +470,8 @@ $('#csv-indicators').addEventListener('click', () => {
     [['type', 'value'], ...indicatorRows()].map((row) => row.map(cell).join(',')).join('\r\n'));
 });
 $('#copy-readable').addEventListener('click', () => {
-  const { code, changed, layers } = current.deobfuscated;
-  copy([changed ? code : '', ...layers.map((layer) => `// via ${layer.via}, line ${layer.line}\n${layer.code}`)].filter(Boolean).join('\n\n'),
+  const { code, layers } = current.deobfuscated;
+  copy([code, ...layers.map((layer) => `// via ${layer.via}, line ${layer.line}\n${layer.code}`)].filter(Boolean).join('\n\n'),
     'Readable source copied');
 });
 $('#download-report').addEventListener('click', () => {
