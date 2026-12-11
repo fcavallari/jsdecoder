@@ -151,7 +151,10 @@ test('analyze --json carries formatted deobfuscated code, findings unchanged', (
 });
 
 test('deobfuscate formats a large minified input in time', () => {
-  const count = 44_000;
+  // About 320 KB. It must finish formatting inside FORMAT_MS on a slow CI runner too: 44,000 functions
+  // (1.4 MB) took 3.3 s to format locally and overran the 8 s budget on CI, which ran about 3 times slower.
+  // Overrunning the budget is covered by the next test.
+  const count = 10_000;
   const input = Array.from({ length: count }, (_, index) => `function f${index}(a,b){return a+b};`).join('');
   const result = invoke(['deobfuscate', '-'], input, 30_000); // analysis plus the formatting budget
   assert.equal(result.status, 0, result.stderr);
