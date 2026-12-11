@@ -89,6 +89,23 @@ test('a legacy <!-- comment is kept or formatted to the tree the analyzer read',
   }
 });
 
+test('a rewrite that changes what a classic script means is kept unformatted', async () => {
+  // Read as a module, prettier turns the call `await(payload)` into `await payload` and the legacy
+  // comment after `<!--` into code; a browser page or an eval layer runs both as a script.
+  for (const input of ['window.await = eval; await(payload)', 'x = a <!--b\nc']) {
+    const formatted = await formatReadable({ code: input, changed: false, layers: [{ depth: 1, via: 'eval', line: 1, code: input }] }, 'javascript');
+    assert.equal(formatted.code, input);
+    assert.equal(formatted.layers[0].code, input);
+  }
+});
+
+test('code that is only a module is still formatted', async () => {
+  const input = 'export const a=1;const r=await f()';
+  const formatted = await formatReadable({ code: input, changed: false, layers: [{ depth: 1, via: 'eval', line: 1, code: input }] }, 'javascript');
+  assert.equal(formatted.code, 'export const a = 1;\nconst r = await f();');
+  assert.equal(formatted.layers[0].code, 'export const a = 1;\nconst r = await f();');
+});
+
 test('a layer that reads as JSX is kept unchanged', async () => {
   const layer = '<div onclick="x()">a  b</div>';
   const formatted = await formatReadable({ code: '', changed: true, layers: [{ depth: 1, via: 'eval', line: 1, code: layer }] }, 'javascript');
