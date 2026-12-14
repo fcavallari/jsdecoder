@@ -551,3 +551,66 @@ footer .primary.small { background: #17201a; color: white; }
   .guide-disclosure { margin-inline: 16px; }
   footer { padding-inline: 16px; }
 }
+
+/* Reference material follows the same restrained treatment as the report. */
+.guide { padding: 4px 0 32px; background: transparent; color: #171c19; }
+.guide-open { display: block; padding: 20px 0 24px; }
+.guide-open h2, .guide h2 { font: 600 20px/1.25 var(--text); letter-spacing: -.02em; }
+.guide-open p { max-width: 70ch; margin-top: 6px; font-size: 14px; line-height: 1.5; color: #59645e; }
+.guide .mosaic { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); grid-auto-rows: auto; gap: 0 32px; }
+.guide .mosaic .tile { grid-column: auto; grid-row: auto; order: initial; min-height: 0; padding: 16px 0; background: transparent; color: #171c19; border-bottom: 1px solid #dce1de; }
+.guide .mosaic .m-head { grid-column: 1 / -1; display: block; padding: 0 0 14px; }
+.guide .m-head p { margin-top: 6px; font-size: 13px; color: #59645e; }
+.guide .mosaic .big, .guide .mosaic .figure, .guide .mosaic .sev.fit, .guide .m-chain > .sev { display: none; }
+.guide .cap { position: static; display: grid; gap: 4px; }
+.guide .cap b { font-size: 14px; line-height: 1.4; }
+.guide .cap b .num { color: #59645e; }
+.guide .cap > span, .guide .m-dyn .cap > span, .guide .m-net .cap > span { max-width: 65ch; font-size: 13px; line-height: 1.5; color: #59645e; }
+.guide .catalogue { margin-top: 32px; }
+.guide .rules { padding: 20px; background: #fff; color: #171c19; border: 1px solid #dce1de; border-radius: 8px; }
+.guide .rules h2 { margin-bottom: 20px; }
+.guide #rule-list { columns: 2 300px; column-gap: 32px; }
+.guide .rule-group { margin-bottom: 24px; }
+.guide .rule-group h3 { font-size: 15px; margin-bottom: 8px; }
+.guide .rule-group ul { gap: 0; }
+.guide .rule-group li { padding: 12px 0; background: transparent; border-top: 1px solid #e7ebe8; }
+.guide .rule-head { font-size: 13px; }
+.guide .rule-head .num, .guide .rule-group p { color: #59645e; }
+.guide .rule-group p { font-size: 13px; line-height: 1.5; }
+.guide .rule-group code { color: #344c3d; font-size: 12px; }
+.guide .sev { min-height: 26px; border-radius: 4px; font-size: 12px; }
+.guide .grow { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); grid-template-rows: auto auto; gap: 16px; margin-top: 32px; align-items: stretch; }
+.guide .grow > h2 { grid-column: 1 / -1; grid-row: auto; padding: 0; }
+.guide .stage { display: flex; flex-direction: column; align-items: stretch; grid-column: auto; grid-row: auto; min-width: 0; }
+.guide .stage .tile { height: auto; min-height: 130px; padding: 16px; background: #e8ede9; color: #27332b; border-radius: 4px; }
+.guide .stage pre { font-size: 12px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
+.guide .stage h3 { margin: 12px 0 0; padding: 0; font-size: 14px; }
+.guide .stage > p { padding: 4px 0 0; font-size: 13px; color: #59645e; }
+.guide .mini li { min-height: 36px; padding: 6px 8px; grid-template-columns: minmax(0, 1fr) auto auto; gap: 8px; background: #fff; font-size: 12px; }
+.guide .mini .sev { min-height: 24px; padding: 0 6px; }
+.guide .total { margin-top: 12px; font-size: 13px; }
+.guide .total b { font: 600 24px/1 var(--text); }
+.guide .close { display: grid; grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr); gap: 16px; margin-top: 32px; align-items: start; }
+.guide .cli, .guide .verdict { grid-column: auto; padding: 20px; background: #fff; color: #171c19; border: 1px solid #dce1de; border-radius: 8px; }
+.guide .cli h2, .guide .verdict h2 { margin: 0 0 16px; font: 600 20px/1.25 var(--text); letter-spacing: -.02em; }
+.guide .cli details { background: transparent; border-top: 1px solid #e7ebe8; }
+.guide .cli summary { min-height: 44px; padding: 0; font-size: 14px; }
+.guide .cli summary:hover { background: transparent; color: #52665a; }
+.guide .cli details dl, .guide .cli details pre, .guide .cli details > p { padding: 0 0 16px; font-size: 13px; }
+.guide .cli details dl { gap: 10px; }
+.guide .cli details dd { color: #59645e; }
+.guide .verdict { gap: 12px; }
+.guide .verdict p { font-size: 13px; line-height: 1.55; }
+.guide .limits { padding-top: 8px; }
+.guide .limits div { min-height: 38px; padding: 0; background: transparent; border-top: 1px solid #e7ebe8; font-size: 13px; }
+footer nav a:hover { color: #171c19; }
+@media (max-width: 700px) {
+  .guide .mosaic, .guide .grow, .guide .close { grid-template-columns: 1fr; }
+  .guide .mosaic .m-head, .guide .grow > h2 { grid-column: 1; }
+  .guide .stage + .stage { margin-top: 0; }
+  .guide .stage .tile { min-height: 100px; }
+  .guide #rule-list { columns: 1; }
+  .guide .cli, .guide .verdict { padding: 16px; }
+  .guide .cli details dl div { gap: 4px; }
+  .guide .cli details dd { max-width: none; text-align: left; }
+}
