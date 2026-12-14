@@ -110,8 +110,6 @@
         <h2>How it decides</h2>
         <p>Your report ends above. From here down is the manual: what gets scored, every rule, and how a script is read.</p>
       </div>
-      </details>
-
       <section id="signals" class="mosaic" aria-labelledby="signals-title">
         <div class="tile m-head rise"><h2 id="signals-title">Signals, one score</h2><p>Each finding adds its points once. The total stops at 100.</p></div>
 
@@ -123,7 +121,7 @@
 
         <article class="tile m-dyn rise" data-ui>
           <span class="figure num" aria-hidden="true">+25</span>
-          <div class="cap"><b>Dynamic code execution</b><span>eval, Function and string timers, aliased or spelled out of pieces.</span></div>
+          <div class="cap"><b>Dynamic code execution <span class="num">+25</span></b><span>eval, Function and string timers, aliased or spelled out of pieces.</span></div>
         </article>
 
         <article class="tile m-inject rise" data-ui>
@@ -143,7 +141,7 @@
 
         <article class="tile m-net rise" data-ui>
           <span class="figure num" aria-hidden="true">+10</span>
-          <div class="cap"><b>Network request</b><span>fetch, XMLHttpRequest and sendBeacon.</span></div>
+          <div class="cap"><b>Network request <span class="num">+10</span></b><span>fetch, XMLHttpRequest and sendBeacon.</span></div>
         </article>
 
         <article class="tile m-obf rise" data-ui>
@@ -259,6 +257,7 @@ console.log(report.findings, report.deobfuscated.layers);</code></pre>
         </div>
       </section>
       </div>
+      </details>
     </main>
 
     <footer>
