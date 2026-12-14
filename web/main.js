@@ -221,9 +221,15 @@ function renderReadable(report) {
 
 function renderRisk(report) {
   const raw = report.scoreBreakdown.reduce((sum, item) => sum + item.points, 0);
-  risk.textContent = report.risk;
-  risk.dataset.level = report.risk;
-  riskTile.dataset.level = report.risk;
+  // Source that could not be parsed has not been checked: the tile stays neutral and says so.
+  riskTile.dataset.level = report.risk === 'unknown' ? 'none' : report.risk;
+  if (report.risk === 'unknown') {
+    risk.textContent = 'Unknown: the source could not be parsed';
+    delete risk.dataset.level;
+  } else {
+    risk.textContent = report.risk;
+    risk.dataset.level = report.risk;
+  }
   score.textContent = `${report.score}/100`;
   scoreNote.textContent = raw > 100 ? ` · ${raw} points, capped at 100`
     : report.findings.length ? ` · from ${plural(report.findings.length, 'finding')}` : '';
@@ -280,7 +286,8 @@ function present(report, text) {
   reportActions.hidden = false;
   const kind = report.input.kind === 'html' ? `HTML with ${plural(report.input.scripts, 'script')}`
     : report.input.kind === 'javascript-url' ? 'javascript: URL' : 'Parsed';
-  const parsed = report.metadata.parsed ? kind : report.metadata.diagnostics.at(-1) ?? 'Not parsed';
+  const unwrapped = report.input.unwrapped ? 'Unwrapped stored text · ' : '';
+  const parsed = `${unwrapped}${report.metadata.parsed ? kind : report.metadata.diagnostics.at(-1) ?? 'Not parsed'}`;
   const sandbox = report.emulation
     ? ` · sandbox ${report.emulation.stopped === 'completed' ? 'run finished' : `stopped: ${report.emulation.stopped}`}, ${plural(report.emulation.events.length, 'action')}` : '';
   say(`${parsed} · ${formatBytes(report.metadata.sourceBytes)} · ${plural(report.findings.length, 'finding')}${sandbox}`,

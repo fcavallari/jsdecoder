@@ -12,6 +12,7 @@ import { newQuickJSWASMModuleFromVariant } from 'quickjs-emscripten-core';
 import variant from '#quickjs-variant';
 import { analyze } from './analyze.js';
 import { extractScripts } from './html.js';
+import { storedScripts, unescapeStored } from './unwrap.js';
 import { readPhp, startsLikePhp, phpScripts } from './php.js';
 import { validateSource, checkReferrer, DEFAULT_REFERRER } from './validate.js';
 import { GUEST_ENVIRONMENT } from './guest.js';
@@ -289,8 +290,11 @@ export async function analyzeWithEmulation(source, options = {}) {
   const first = analyze(source, options);
   options.onStatic?.(first); // a caller that may have to end the run early keeps this report to fall back on
   // A handler or javascript: URL is a function body: it may return, and it runs when its event fires.
-  const scripts = first.input.kind === 'javascript' ? [source]
-    : pageScripts(source).map((chunk) => (chunk.body ? `(function () {\n${chunk.code}\n}).call(document);` : chunk.code));
+  let prepared = source;
+  for (let round = 0; round < (first.input.unwrapped?.rounds ?? 0); round++) prepared = unescapeStored(prepared).text;
+  const chunks = first.input.unwrapped ? storedScripts(prepared, extractScripts).chunks : pageScripts(prepared);
+  const scripts = first.input.kind === 'javascript' ? [prepared]
+    : chunks.map((chunk) => (chunk.body ? `(function () {\n${chunk.code}\n}).call(document);` : chunk.code));
   const emulation = scripts.length ? await emulate(scripts, options)
     : { ran: false, stopped: 'completed', truncated: false, events: [], diagnostics: ['no script to run'] };
   const report = analyze(source, { ...options, observed: describeEvents(emulation.events) });

@@ -39,10 +39,24 @@ const printable = (text) => String(text).replace(CONTROL, (char) => `\\x${char.c
 // only a terminal gets the escaped form.
 const onScreen = (text) => (stdout.isTTY ? printable(text) : text);
 
+function unwrappedLine({ rounds, serialized, cutAtStart, cutAtEnd }) {
+  const details = [
+    `backslash escapes undone${rounds > 1 ? ` (${rounds} levels)` : ''}`,
+    ...(serialized ? ['PHP serialized data'] : []),
+    ...(cutAtStart ? ['starts inside a script'] : []),
+    ...(cutAtEnd ? ['ends inside a script'] : []),
+  ];
+  return `Unwrapped: stored database text, ${details.join(', ')}`;
+}
+
 function humanReport(report) {
+  const { parsed } = report.metadata;
+  const risk = report.risk === 'unknown' ? 'Risk: unknown (the source could not be parsed, so no rules ran)'
+    : `Risk: ${report.risk} (score ${report.score}/100)${parsed ? '' : ', but part of the source could not be parsed'}`;
   const lines = [
-    `Risk: ${report.risk} (score ${report.score}/100)`,
+    risk,
     `Source: ${report.metadata.sourceBytes} bytes`,
+    ...(report.input.unwrapped ? [unwrappedLine(report.input.unwrapped)] : []),
     `Confidence: ${report.verdict.confidence}`,
     ...report.verdict.reasons.map((reason) => `  ${reason}`),
     ...(report.emulation ? [`Emulation: ${report.emulation.stopped}, ${report.emulation.events.length} actions observed in the sandbox`] : []),

@@ -10,6 +10,7 @@ import { extractScripts, looksLikeHtml, startsLikeHtml } from './html.js';
 import { decodeJJEncode } from './jjencode.js';
 import { unflatten } from './unflatten.js';
 import { readPhp, startsLikePhp, phpScripts } from './php.js';
+import { unwrapStored } from './unwrap.js';
 
 const MAX_LAYER_DEPTH = 5;
 const MAX_LAYERS = 40;
@@ -17,6 +18,16 @@ const MAX_LAYER_BYTES = 1024 * 1024;
 const MAX_OCCURRENCES = 50;
 const MAX_UNFLATTEN_ROUNDS = 6;
 const SEVERITIES = ['critical', 'high', 'medium', 'low'];
+
+function parses(code, layer) {
+  try {
+    parseProgram(code, layer);
+    return true;
+  } catch (error) {
+    if (!(error instanceof SyntaxError) && !(error instanceof RangeError)) throw error;
+    return false;
+  }
+}
 
 // Starts at the "=": a pattern opening with the variable's name would rescan every long word in the source.
 const JJENCODE_START = /=\s*~\s*\[\s*\]\s*;\s*[\w$]{1,64}\s*=\s*\{\s*___\s*:/;
@@ -29,16 +40,49 @@ function encoderSignature(source) {
   return undefined;
 }
 
-export function analyze(source, options = {}) {
-  validateSource(source, options);
-  const report = createReport(source, options.metadata ?? {}, options);
+export function analyze(given, options = {}) {
+  validateSource(given, options);
+  const report = createReport(given, options.metadata ?? {}, options);
+
+  let source = given;
+  let wholeAst;
+  let wholeError;
+  let php;
+  let stored;
+  const javascriptUrl = /^\s*javascript:/i.test(given);
+  if (!javascriptUrl) {
+    try {
+      wholeAst = parseProgram(given, false);
+    } catch (error) {
+      if (!(error instanceof SyntaxError) && !(error instanceof RangeError)) throw error;
+      wholeError = error;
+    }
+    // A PHP file: the quoted text its blocks print is kept to be read as a layer, and the PHP itself is
+    // not analysed. Reading it this way only ever adds: see phpScripts.
+    php = wholeError && (startsLikePhp(given) || /<\?php\s/i.test(given)) ? readPhp(given) : undefined;
+    // Text copied out of a database, escaped and perhaps serialized, is read as what it holds. Everything
+    // below reads the unwrapped text; positions are taken back to the text as given.
+    stored = wholeError && !php ? unwrapStored(given, { parses, extract: extractScripts, looksLikeHtml }) : undefined;
+    if (stored) {
+      source = stored.text;
+      if (!stored.input) { wholeAst = parseProgram(source, false); wholeError = undefined; }
+    }
+  }
+  const at = stored ? (offset) => stored.map[offset] : (offset) => offset;
+
   const decoded = decodeStaticStrings(source, options);
-  report.decodedStrings = decoded.decodedStrings;
-  report.metadata.diagnostics = [...decoded.diagnostics];
+  report.decodedStrings = stored
+    ? decoded.decodedStrings.map((item) => ({ ...item, location: { start: at(item.location.start), end: at(item.location.end) } }))
+    : decoded.decodedStrings;
+  report.metadata.diagnostics = stored
+    ? decoded.diagnostics.map((line) => line.replace(/\boffset (\d+)/, (match, offset) => `offset ${at(Number(offset))}`))
+    : [...decoded.diagnostics];
 
   const lineStarts = [0];
-  for (let index = source.indexOf('\n'); index !== -1; index = source.indexOf('\n', index + 1)) lineStarts.push(index + 1);
+  for (let index = given.indexOf('\n'); index !== -1; index = given.indexOf('\n', index + 1)) lineStarts.push(index + 1);
+  // Takes an offset in the text being read to a line and column in the text as given.
   const position = (offset) => {
+    offset = at(offset);
     let low = 0;
     let high = lineStarts.length - 1;
     while (low < high) { const mid = (low + high + 1) >> 1; if (lineStarts[mid] <= offset) low = mid; else high = mid - 1; }
@@ -47,23 +91,13 @@ export function analyze(source, options = {}) {
 
   // What was pasted: a script, a javascript: URL, or HTML carrying scripts and handlers.
   let input = { kind: 'javascript', chunks: [{ code: source, base: 0, end: source.length, exact: true, label: 'script' }], externalScripts: [] };
-  let wholeAst;
-  let wholeError;
-  let php;
-  if (/^\s*javascript:/i.test(source)) {
+  if (javascriptUrl) {
     input = extractScripts(source);
+  } else if (stored?.input) {
+    input = stored.input;
   } else {
-    try {
-      wholeAst = parseProgram(source, false);
-    } catch (error) {
-      if (!(error instanceof SyntaxError) && !(error instanceof RangeError)) throw error;
-      wholeError = error;
-    }
     // JavaScript treats a leading <!-- as a comment, so a page that opens with one parses as an empty
     // script. Text that opens like a document is read as one whenever it carries any script at all.
-    // A PHP file: the quoted text its blocks print is kept to be read as a layer, and the PHP itself is
-    // not analysed. Reading it this way only ever adds: see phpScripts.
-    php = wholeError && (startsLikePhp(source) || /<\?php\s/i.test(source)) ? readPhp(source) : undefined;
     if (php) input = { kind: 'html', ...phpScripts(source, php, extractScripts) };
     else if (wholeError ? looksLikeHtml(source) : startsLikeHtml(source)) {
       const extracted = extractScripts(source);
@@ -86,7 +120,9 @@ export function analyze(source, options = {}) {
     const { occurrences } = merged.get(finding.id).evidence;
     for (const occurrence of finding.evidence.occurrences) {
       if (occurrences.length >= MAX_OCCURRENCES) break;
-      occurrences.push(layer ? { ...occurrence, layer } : occurrence);
+      // Offsets are kept in the text being read until here, where they are taken to the text as given.
+      const placed = stored ? { ...occurrence, start: at(occurrence.start), end: at(occurrence.end) } : occurrence;
+      occurrences.push(layer ? { ...placed, layer } : placed);
     }
   };
 
@@ -236,7 +272,8 @@ export function analyze(source, options = {}) {
     ? rewritten.map((item) => `// ${item.chunk.label}, line ${position(item.chunk.base).line}\n${item.code.trim()}`).join('\n\n')
     : rewritten[0]?.code ?? source;
   report.input = { kind: input.kind, scripts: input.chunks.length, externalScripts: [...new Set(input.externalScripts)] };
-  report.deobfuscated = { code: deobfuscatedCode, changed: totals.changes > 0 || input.kind !== 'javascript', layers };
+  if (stored) report.input.unwrapped = { rounds: stored.rounds, serialized: stored.serialized, cutAtStart: Boolean(input.cutAtStart), cutAtEnd: Boolean(input.cutAtEnd) };
+  report.deobfuscated = { code: deobfuscatedCode, changed: totals.changes > 0 || input.kind !== 'javascript' || Boolean(stored), layers };
 
   // How much of the code the rules could actually read.
   const reasons = [];
@@ -264,7 +301,14 @@ export function analyze(source, options = {}) {
     merged.set('obfuscation', { id: 'obfuscation', severity, title, description, location: { line: totals.unwrapped.line, column: 0 }, evidence: { snippet: totals.unwrapped.snippet, occurrences: [] } });
   }
   if (php) reasons.push('This is a PHP file. Only the JavaScript between its PHP blocks, or printed by them as quoted text, was analysed; the PHP was not.');
-  report.verdict = { confidence: opaque || !parsed ? 'low' : totals.exhausted || totals.skippedLayers || php ? 'medium' : 'high', reasons };
+  const cut = report.input.unwrapped && (report.input.unwrapped.cutAtStart || report.input.unwrapped.cutAtEnd);
+  if (stored) {
+    const times = stored.rounds === 1 ? '' : ` (${stored.rounds} levels)`;
+    reasons.push(`The input is text as a database stores it${stored.serialized ? ', inside PHP serialized data' : ''}, and was unwrapped before it was read: its backslash escapes were undone${times}. Positions refer to the text as given.`);
+    if (input.cutAtStart) reasons.push('The text starts inside a script, so the start of that script is missing.');
+    if (input.cutAtEnd) reasons.push('The text ends inside a script, so the end of that script may be missing.');
+  }
+  report.verdict = { confidence: opaque || !parsed ? 'low' : totals.exhausted || totals.skippedLayers || php || cut ? 'medium' : 'high', reasons };
   if (opaque) {
     const { severity, title, description } = RULES['opaque-code'];
     merged.set('opaque-code', { id: 'opaque-code', severity, title, description, location: { line: 1, column: 0 }, evidence: { snippet: source.trim().slice(0, 160), occurrences: [] } });
@@ -280,7 +324,9 @@ export function analyze(source, options = {}) {
   report.risk = worst === 'critical' ? 'critical'
     : worst === 'high' || report.score >= 60 ? 'high'
       : worst === 'medium' || report.score >= 30 ? 'medium'
-        : report.score > 0 ? 'low' : 'none';
+        : report.score > 0 ? 'low'
+          // Source that could not be parsed has not been checked, which is not the same as having nothing in it.
+          : parsed ? 'none' : 'unknown';
   return report;
 }
 
