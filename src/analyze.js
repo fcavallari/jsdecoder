@@ -1,4 +1,4 @@
-import { parse } from 'acorn';
+import { parseProgram } from './parse.js';
 import { createReport, addFinding } from './report.js';
 import { validateSource } from './validate.js';
 import { extractIndicators } from './indicators.js';
@@ -18,16 +18,6 @@ const MAX_LAYER_BYTES = 1024 * 1024;
 const MAX_OCCURRENCES = 50;
 const MAX_UNFLATTEN_ROUNDS = 6;
 const SEVERITIES = ['critical', 'high', 'medium', 'low'];
-
-function parseProgram(code, layer) {
-  const options = { ecmaVersion: 'latest', locations: true, allowHashBang: true, allowReturnOutsideFunction: layer };
-  try {
-    return parse(code, { ...options, sourceType: 'module' });
-  } catch (error) {
-    if (!(error instanceof SyntaxError)) throw error;
-    return parse(code, { ...options, sourceType: 'script' });
-  }
-}
 
 function parses(code, layer) {
   try {

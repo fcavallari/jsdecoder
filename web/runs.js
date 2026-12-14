@@ -1,6 +1,6 @@
-// The page's two pieces of work that finish later: a sandbox run in a worker, and a format. Both must
-// give way when the text they started from is no longer the text in the box. Nothing here touches the
-// DOM, so the tests drive it with a stand-in worker.
+// The page's pieces of work that finish later: a sandbox run in a worker, formatting the readable code in
+// a worker, and the Format button. Each must give way when the text or report it started from is no longer
+// the one on screen. Nothing here touches the DOM, so the tests drive it with a stand-in worker.
 
 const SANDBOX_ANSWER_MS = 12000;
 
@@ -30,6 +30,35 @@ export function startSandboxRun({ createWorker, text, options = {}, currentText,
   worker.onerror = () => end('The sandbox could not start. Static findings are shown.', 'error');
   worker.postMessage({ source: text, options });
   return cancel;
+}
+
+const FORMAT_MS = 4000;
+
+/**
+ * Formats a report's readable code in a worker and returns the function that cancels it. `onPiece({ index,
+ * code })` is called for each piece as it arrives (index -1 is the main code, 0..n-1 the layers), and
+ * `onEnd(stopped)` exactly once, with false when every piece came back, or 'timeout', 'error' or
+ * 'cancelled'. The worker is always terminated, and nothing it sends after the end is applied.
+ */
+export function startFormatRun({ createWorker, deobfuscated, inputKind, onPiece, onEnd, timeoutMs = FORMAT_MS }) {
+  const worker = createWorker();
+  let done = false;
+  const end = (stopped) => {
+    if (done) return;
+    done = true;
+    clearTimeout(timer);
+    worker.terminate();
+    onEnd(stopped);
+  };
+  const timer = setTimeout(() => end('timeout'), timeoutMs);
+  worker.onmessage = (event) => {
+    if (done) return;
+    if (event.data.piece) onPiece(event.data.piece);
+    else end(event.data.done ? false : 'error');
+  };
+  worker.onerror = () => end('error');
+  worker.postMessage({ deobfuscated, inputKind });
+  return () => end('cancelled');
 }
 
 /** Formats the current text and applies the result, unless the text changed while the formatter worked. */

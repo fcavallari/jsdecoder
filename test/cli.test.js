@@ -6,6 +6,8 @@ import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
+import { analyze } from '../src/index.js';
+
 const cli = fileURLToPath(new URL('../bin/jsdecoder.js', import.meta.url));
 
 async function inTempDir(run) {
@@ -17,11 +19,12 @@ async function inTempDir(run) {
   }
 }
 
-function invoke(args, input) {
+function invoke(args, input, timeout = 10_000) {
   return spawnSync(process.execPath, [cli, ...args], {
     input,
     encoding: 'utf8',
-    timeout: 10_000,
+    timeout,
+    maxBuffer: 16 * 1024 * 1024,
   });
 }
 
@@ -124,4 +127,52 @@ test('--defang makes indicators unclickable in both output formats', () => {
   const report = JSON.parse(invoke(['analyze', '-', '--json', '--defang'], source).stdout);
   assert.deepEqual(report.indicators.urls, ['hxxps://c[.]example[.]net/x']);
   assert.deepEqual(report.indicators.domains, ['c[.]example[.]net']);
+});
+
+test('deobfuscate formats minified source with nothing to decode', () => {
+  const result = invoke(['deobfuscate', '-'], 'function f(a,b){if(a){return b}return a+b}');
+  assert.equal(result.status, 0, result.stderr);
+  assert.ok(result.stdout.includes('function f(a, b) {\n  if (a) {'), result.stdout);
+});
+
+test('deobfuscate --json carries formatted code', () => {
+  const result = invoke(['deobfuscate', '-', '--json'], 'function f(a,b){if(a){return b}return a+b}');
+  assert.equal(result.status, 0, result.stderr);
+  assert.ok(JSON.parse(result.stdout).code.includes('function f(a, b) {'));
+});
+
+test('analyze --json carries formatted deobfuscated code, findings unchanged', () => {
+  const input = 'eval(x);function f(a,b){return a}';
+  const result = invoke(['analyze', '-', '--json'], input);
+  assert.equal(result.status, 0, result.stderr);
+  const report = JSON.parse(result.stdout);
+  assert.ok(report.deobfuscated.code.includes('function f(a, b) {'));
+  assert.deepEqual(report.findings[0].location, analyze(input).findings[0].location);
+});
+
+test('deobfuscate formats a large minified input in time', () => {
+  // About 320 KB. It must finish formatting inside FORMAT_MS on a slow CI runner too: 44,000 functions
+  // (1.4 MB) took 3.3 s to format locally and overran the 8 s budget on CI, which ran about 3 times slower.
+  // Overrunning the budget is covered by the next test.
+  const count = 10_000;
+  const input = Array.from({ length: count }, (_, index) => `function f${index}(a,b){return a+b};`).join('');
+  const result = invoke(['deobfuscate', '-'], input, 30_000); // analysis plus the formatting budget
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stderr, '');
+  assert.ok(result.stdout.split('\n').length > count);
+});
+
+test('formatting that overruns its budget is stopped and the run still succeeds', () => {
+  // Deep nesting that the formatter is slow on but the analyzer reads quickly.
+  const piece = `${'f(()=>'.repeat(50)}1${')'.repeat(50)};`;
+  const input = piece.repeat(Math.ceil(200_000 / piece.length));
+  const started = Date.now();
+  const result = invoke(['analyze', '-', '--json'], input, 30_000); // the formatting budget plus analysis
+  const elapsed = Date.now() - started;
+  assert.equal(result.status, 0, result.stderr);
+  const report = JSON.parse(result.stdout);
+  assert.ok(report.deobfuscated.code === input, 'the readable code is left unformatted');
+  // Whichever ends the worker first, its deadline or its memory cap; the timer itself is tested in hosts.test.js.
+  assert.match(result.stderr, /^formatting stopped \((timeout|error)\); some readable code is shown unformatted$/m);
+  assert.ok(elapsed < 20_000, `took ${elapsed} ms`);
 });
