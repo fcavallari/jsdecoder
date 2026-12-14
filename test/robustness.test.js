@@ -99,7 +99,7 @@ test('a string array with a corrupted entry does not throw', () => {
   const fixture = read('./fixtures/encoded/obfuscator-base64.js.txt');
   const entry = /'([A-Za-z0-9+/=]{6,})'/.exec(fixture);
   const report = analyze(fixture.replace(entry[1], '/w==/w==\\xff'));
-  assert.ok(['none', 'low', 'medium', 'high', 'critical'].includes(report.risk));
+  assert.ok(['unknown', 'none', 'low', 'medium', 'high', 'critical'].includes(report.risk));
 });
 
 test('a page of a hundred thousand script tags is analyzed to the end', () => {

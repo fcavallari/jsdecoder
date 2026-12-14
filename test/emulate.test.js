@@ -190,6 +190,13 @@ test('analyze stays static: it records no emulation and runs nothing', () => {
   assert.equal(globalThis.__jsdecoderStatic, undefined);
 });
 
+test('emulation runs the same unwrapped stored script as static analysis', async () => {
+  const report = await analyzeWithEmulation(String.raw`<script>fetch(\"https://example.com/\");</script>`);
+  assert.ok(report.input.unwrapped);
+  assert.equal(report.emulation.stopped, 'completed');
+  assert.ok(report.emulation.events.some((event) => event.kind === 'fetch' && event.url === 'https://example.com/'));
+});
+
 test('emulation of unparseable or empty input reports instead of throwing', async () => {
   assert.equal((await emulate('function (')).stopped, 'error');
   assert.equal((await emulate('')).stopped, 'completed');
