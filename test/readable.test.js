@@ -63,12 +63,15 @@ test('plain JavaScript with a header-shaped comment is formatted whole, keeping 
   assert.equal(tree(formatted.code), tree(input));
 });
 
-test('an HTML page keeps its main code exactly as analyze built it', async () => {
+test('HTML scripts are formatted independently even when a comment looks like a header', async () => {
   for (const page of ['<script>a = b</script><script>(c)</script>', '<script>a = b\n\n// <script>, line 1\n(c)</script>']) {
     const report = analyze(page);
     assert.equal(report.input.kind, 'html');
     const formatted = await formatReadable(report.deobfuscated, report.input.kind);
-    assert.equal(formatted.code, report.deobfuscated.code, page);
+    const pieces = (result) => result.scripts.map(({ start, end }) => tree(result.code.slice(start, end)));
+    assert.deepEqual(pieces(formatted), pieces(report.deobfuscated), page);
+    assert.notEqual(formatted.code, report.deobfuscated.code);
+    assert.deepEqual(await formatReadable(formatted, 'html'), formatted);
   }
 });
 
@@ -77,7 +80,7 @@ test("an HTML page's decoded layers are still formatted", async () => {
   assert.equal(report.input.kind, 'html');
   assert.equal(report.deobfuscated.layers.length, 1);
   const formatted = await formatReadable(report.deobfuscated, report.input.kind);
-  assert.equal(formatted.code, report.deobfuscated.code);
+  assert.match(formatted.code, /;$/);
   assert.ok(formatted.layers[0].code.includes('function g(x) {\n  return x * 2;'));
 });
 

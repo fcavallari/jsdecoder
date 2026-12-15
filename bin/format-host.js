@@ -38,8 +38,10 @@ export function formatInWorker(deobfuscated, inputKind, { timeoutMs = FORMAT_MS,
       if (settled) return;
       if (message.piece) {
         const { index, code: formatted } = message.piece;
-        if (index === -1) code = formatted;
-        else if (layers[index]) layers[index].code = formatted;
+        if (index === -1) {
+          code = formatted;
+          if (message.piece.scripts) deobfuscated = { ...deobfuscated, scripts: message.piece.scripts };
+        } else if (layers[index]) layers[index].code = formatted;
       } else finish(message.done ? false : 'error');
     });
     // An error event covers running out of memory; an exit before the last piece is a failure too.

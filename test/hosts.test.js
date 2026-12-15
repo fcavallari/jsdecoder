@@ -6,7 +6,7 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { analyzeInSandbox } from '../bin/sandbox-host.js';
 import { formatInWorker } from '../bin/format-host.js';
-import { startSandboxRun, startFormatRun, formatUnlessChanged, referrerOption } from '../web/runs.js';
+import { startSandboxRun, startFormatRun, editorFormatter, referrerOption } from '../web/runs.js';
 import { emulate, analyzeWithEmulation } from '../src/emulate.js';
 
 const cli = fileURLToPath(new URL('../bin/jsdecoder.js', import.meta.url));
@@ -190,18 +190,45 @@ test('a format run that fails or cannot start ends as an error', () => {
   assert.equal(broken.log.terminated, 1);
 });
 
-test('a format result is applied only to the text it was made from', async () => {
+test('the editor cancels superseded jobs and applies only the current result', () => {
   let text = 'var a=1;';
+  const workers = [];
   const applied = [];
-  const settle = (edit) => formatUnlessChanged({
+  const errors = [];
+  const formatter = editorFormatter({
     currentText: () => text,
-    format: async (input) => { edit(); return `${input} // formatted`; },
-    apply: (value) => applied.push(value),
+    createWorker() {
+      const worker = { terminate() { this.terminated = true; }, postMessage() {} };
+      workers.push(worker);
+      return worker;
+    },
+    apply: value => applied.push(value),
+    onError: () => errors.push('error'),
   });
-  assert.equal(await settle(() => {}), true);
-  assert.deepEqual(applied, ['var a=1; // formatted']);
-  assert.equal(await settle(() => { text = 'var typed=2;'; }), false);
+  function finish(worker) {
+    worker.onmessage({ data: { piece: { index: -1, code: 'var a = 1;' } } });
+    worker.onmessage({ data: { done: true } });
+  }
+  formatter.start();
+  formatter.start();
+  assert.equal(workers[0].terminated, true);
+  workers[0].onerror();
+  finish(workers[0]);
+  assert.deepEqual(applied, []);
+  finish(workers[1]);
+  assert.deepEqual(applied, ['var a = 1;']);
+  formatter.start();
+  text = 'var typed=2;';
+  finish(workers[2]);
   assert.equal(applied.length, 1);
+  formatter.start();
+  formatter.cancel();
+  assert.equal(workers[3].terminated, true);
+  workers[3].onerror();
+  assert.deepEqual(errors, []);
+  formatter.start();
+  workers[4].onerror();
+  assert.deepEqual(errors, ['error']);
 });
 
 // --- the referrer a visit claims ----------------------------------------------------------------

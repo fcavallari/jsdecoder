@@ -154,13 +154,15 @@ for (const name of ['obfuscator-medium', 'obfuscator-high']) {
     const statically = analyze(source);
     assert.ok(statically.indicators.urls.includes('https://collect.example.net/log'));
     assert.ok(statically.findings.some((finding) => finding.id === 'data-exfiltration'));
-    assert.equal(statically.verdict.confidence, 'high');
+    assert.equal(statically.verdict.confidence, 'medium');
+    assert.match(statically.verdict.reasons.join(), /could not be resolved statically/);
     const report = await analyzeWithEmulation(source);
     const ids = report.findings.map((finding) => finding.id);
     assert.ok(report.indicators.urls.includes('https://collect.example.net/log'), JSON.stringify(report.indicators.urls));
     for (const id of ['network-request', 'data-exfiltration', 'dynamic-code-execution']) assert.ok(ids.includes(id), `${id} in ${ids}`);
     assert.equal(report.emulation.ran, true);
-    assert.equal(report.verdict.confidence, 'high');
+    assert.equal(report.verdict.confidence, 'medium');
+    assert.match(report.verdict.reasons.join(), /could not be resolved statically/);
     assert.ok(report.emulation.events.some((event) => event.kind === 'fetch' && event.url === 'https://collect.example.net/log'));
   });
 }
