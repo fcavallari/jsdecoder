@@ -87,10 +87,11 @@ function asScript(code, layer) {
 // the same script too: the analyzer reads module first, but a page or an eval layer runs as a script, and
 // the two can differ (`await(x)` is a call in a script; `<!--` starts a comment only in a script).
 // Otherwise, or if anything fails, the original text is returned.
-async function formatPiece(code, layer) {
+export async function formatPiece(code, layer, trim = true) {
   if (!code.trim()) return code;
   try {
-    const formatted = (await format(code, OPTIONS)).trimEnd();
+    const output = await format(code, OPTIONS);
+    const formatted = trim ? output.trimEnd() : output;
     if (formatted === code) return code;
     const original = parseProgram(code, layer);
     if (!sameProgram(original, parseProgram(formatted, layer))) return code;
@@ -106,9 +107,8 @@ async function formatPiece(code, layer) {
 
 /**
  * Formats `deobfuscated` ({ code, changed, layers }) one piece at a time: the main code first, then each
- * layer in order. `onPiece({ index, code })` is called as each piece is done; index -1 is the main code
- * and 0..n-1 are the layers. The main code is formatted only when `inputKind` is 'javascript' or
- * 'javascript-url'; an HTML page's code is left as analyze built it, and no main piece is handed back.
+ * layer in order. Index -1 is the main code and 0..n-1 are the layers.
+ * HTML needs the script boundaries from analyze. Never parse the combined display as one program.
  * Returns a new object; a piece that does not parse, or would not mean the same, keeps its original text.
  */
 export async function formatEach(deobfuscated, inputKind, onPiece = () => {}) {
@@ -116,6 +116,24 @@ export async function formatEach(deobfuscated, inputKind, onPiece = () => {}) {
   if (inputKind === 'javascript' || inputKind === 'javascript-url') {
     code = await formatPiece(code, false);
     onPiece({ index: -1, code });
+  }
+  if (inputKind === 'html' && deobfuscated.scripts?.length) {
+    const scripts = [];
+    let output = '';
+    let cursor = 0;
+    for (const { start, end, body } of deobfuscated.scripts) {
+      if (!Number.isInteger(start) || !Number.isInteger(end) || start < cursor || end < start || end > code.length) break;
+      output += code.slice(cursor, start);
+      const offset = output.length;
+      output += await formatPiece(code.slice(start, end), body);
+      scripts.push({ start: offset, end: output.length, body });
+      cursor = end;
+    }
+    if (scripts.length === deobfuscated.scripts.length) {
+      code = output + code.slice(cursor);
+      deobfuscated = { ...deobfuscated, scripts };
+      onPiece({ index: -1, code, scripts });
+    }
   }
   const layers = [];
   for (const [index, layer] of deobfuscated.layers.entries()) {

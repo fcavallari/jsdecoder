@@ -1,3 +1,4 @@
+import { UNKNOWN } from './fold.js';
 import { ancestor } from 'acorn-walk';
 import { collectFlows } from './flow.js';
 
@@ -143,6 +144,13 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
     return ['eval', 'Function', 'setTimeout', 'setInterval'].includes(direct) ? direct : undefined;
   };
 
+  // A string operand makes the whole + chain a string even when the other side is unknown.
+  function stringExpression(node) {
+    if (node?.type === 'TemplateLiteral' || evaluator.string(node) !== undefined) return true;
+    return node?.type === 'BinaryExpression' && node.operator === '+' &&
+      (stringExpression(node.left) || stringExpression(node.right));
+  }
+
   /** Which execution sink a call is, with the code it runs when that code is readable. */
   function sinkOf(node) {
     if (node?.type !== 'CallExpression' && node?.type !== 'NewExpression') return undefined;
@@ -151,8 +159,7 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
     if (target === 'Function') return { via: 'Function', code: node.arguments.length ? evaluator.string(node.arguments.at(-1)) : undefined };
     if ((target === 'setTimeout' || target === 'setInterval') && node.type === 'CallExpression') {
       const code = node.arguments[0];
-      const text = evaluator.string(code);
-      if ((code?.type === 'Literal' && typeof code.value === 'string') || code?.type === 'TemplateLiteral' || text !== undefined) return { via: target, code: text };
+      if (stringExpression(code)) return { via: target, code: evaluator.string(code) };
     }
     return undefined;
   }
@@ -333,6 +340,9 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
     const sink = sinkOf(node);
     if (!sink) return;
     add('dynamic-code-execution', node);
+    // eval ignores non-strings. Function coerces its body to text.
+    if (sink.code === undefined && node.arguments.length &&
+        (sink.via !== 'eval' || evaluator.value(node.arguments[0]) === UNKNOWN)) stats.unresolvedCode = true;
     if (sink.code !== undefined && sink.code.trim()) layers.push({ via: sink.via, code: sink.code, node });
     if (sink.code !== undefined && /\bdebugger\b/.test(sink.code)) add('anti-debugging', node);
   };
@@ -474,5 +484,5 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
   for (const flow of collectFlows(ast, evaluator, helpers)) add(flow.id, flow.node, flow.detail);
 
   const findings = [...found.values()];
-  return { findings, layers, stats: { calls: stats.calls, opaqueCalls: stats.opaqueCalls, tableCalls: stats.tableCalls, identifiers: stats.identifiers.size, hexIdentifiers: stats.hexIdentifiers.size } };
+  return { findings, layers, stats: { unresolvedCode: Boolean(stats.unresolvedCode), calls: stats.calls, opaqueCalls: stats.opaqueCalls, tableCalls: stats.tableCalls, identifiers: stats.identifiers.size, hexIdentifiers: stats.hexIdentifiers.size } };
 }

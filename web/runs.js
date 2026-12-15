@@ -61,13 +61,27 @@ export function startFormatRun({ createWorker, deobfuscated, inputKind, onPiece,
   return () => end('cancelled');
 }
 
-/** Formats the current text and applies the result, unless the text changed while the formatter worked. */
-export async function formatUnlessChanged({ currentText, format, apply }) {
-  const before = currentText();
-  const formatted = await format(before);
-  if (currentText() !== before) return false;
-  apply(formatted);
-  return true;
+// One editor owns at most one formatting worker. Cancellation also silences late failures.
+export function editorFormatter({ createWorker, currentText, apply, onError }) {
+  let cancel;
+  function start() {
+    cancel?.();
+    const text = currentText();
+    let result = text;
+    cancel = startFormatRun({
+      createWorker,
+      inputKind: 'source',
+      deobfuscated: { code: text, layers: [] },
+      onPiece: ({ code }) => { result = code; },
+      onEnd(stopped) {
+        cancel = undefined;
+        if (stopped === 'cancelled' || text !== currentText()) return;
+        if (stopped) onError();
+        else apply(result);
+      },
+    });
+  }
+  return { start, cancel: () => cancel?.() };
 }
 
 /** What the referrer field asks for: nothing typed keeps the default, "none" is a visit from nowhere. */

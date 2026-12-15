@@ -438,7 +438,8 @@ test('encoder output: short names reused across functions do not hide the access
   assert.ok(parses(code));
   assert.deepEqual(report.indicators.websocketUrls, ['wss://relay.collect.example.net/socket']);
   assert.ok(ids(report).includes('remote-code-execution-chain'), ids(report).join());
-  assert.equal(report.verdict.confidence, 'high', report.verdict.reasons.join(' | '));
+  assert.equal(report.verdict.confidence, 'medium', report.verdict.reasons.join(' | '));
+  assert.match(report.verdict.reasons.join(), /could not be resolved statically/);
 });
 
 test('a string array whose rotation cannot be solved makes the report say it could not read the code', () => {
@@ -589,7 +590,8 @@ test('one table written in terms of another is followed through both', () => {
   })();`);
   assert.match(report.deobfuscated.code, /eval\(document\.cookie\)/);
   assert.ok(ids(report).includes('dynamic-code-execution'));
-  assert.equal(report.verdict.confidence, 'high');
+  assert.equal(report.verdict.confidence, 'medium');
+  assert.match(report.verdict.reasons.join(), /could not be resolved statically/);
 });
 
 test('written-out helpers keep their meaning where text alone would change it', () => {

