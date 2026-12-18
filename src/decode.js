@@ -19,8 +19,15 @@ export function decodeStaticStrings(source, options = {}) {
   const decodedStrings = [];
   const diagnostics = [];
   let totalBytes = 0;
+  const skipped = new Map();
   const diagnostic = (message) => {
-    if (diagnostics.length < MAX_DIAGNOSTICS) diagnostics.push(message);
+    const match = /^(Skipped (?:invalid Base64 literal|(?:Base64|base64url) literal)) at offset (\d+)(: decoded value is not (?:valid UTF-8|printable text))?$/.exec(message);
+    if (match) {
+      const key = match[1] + (match[3] ?? '');
+      const entry = skipped.get(key) ?? { count: 0, first: message };
+      entry.count++;
+      skipped.set(key, entry);
+    } else if (diagnostics.length < MAX_DIAGNOSTICS) diagnostics.push(message);
   };
 
   for (const match of source.matchAll(QUOTED_TEXT_RE)) {
@@ -109,5 +116,9 @@ export function decodeStaticStrings(source, options = {}) {
     });
   }
 
+  for (const entry of skipped.values()) {
+    if (diagnostics.length >= MAX_DIAGNOSTICS) break;
+    diagnostics.push(entry.count > 1 ? `${entry.first} (${entry.count} similar literals)` : entry.first);
+  }
   return { decodedStrings, diagnostics };
 }
