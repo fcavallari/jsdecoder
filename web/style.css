@@ -131,10 +131,6 @@ textarea:focus-visible { outline-offset: -2px; }
 .scan { position: absolute; inset: 0 0 auto 0; height: 72px; background: var(--accent); opacity: 0; pointer-events: none; }
 
 .actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
-.variables { margin-top: 12px; }
-.variables p { color: var(--muted); font-size: 13px; }
-.variable-row { display: flex; flex-wrap: wrap; gap: 8px; margin: 8px 0; }
-.variable-row input { min-width: 160px; flex: 1; padding: 8px; }
 .actions small { font-size: var(--step-small); color: var(--muted); margin-left: auto; }
 button, .primary {
   font: 600 var(--step-body)/1 var(--text);
@@ -617,4 +613,31 @@ footer nav a:hover { color: #171c19; }
   .guide .cli, .guide .verdict { padding: 16px; }
   .guide .cli details dl div { gap: 4px; }
   .guide .cli details dd { max-width: none; text-align: left; }
+}
+
+/* Sandbox settings share the editor's light surface, not the terminal's dark disclosures. */
+.source .variables { margin-top: 12px; background: #f5f7f6; color: #171c19; border: 1px solid #dce1de; border-radius: 6px; }
+.source .variables > summary { min-height: 48px; padding: 0 14px; gap: 10px; font-size: 14px; color: #27332b; }
+.source .variables > summary:hover { background: #edf1ee; }
+.source .variables > summary::after { margin-left: auto; color: #52665a; font-size: 20px; }
+.source .variables :focus-visible { outline-color: #286343; }
+.variables-optional { color: #59645e; font-size: 12px; font-weight: 400; }
+.variables-content { padding: 0 14px 16px; }
+.variables-content p { margin: 5px 0 0; padding: 0; max-width: none; color: #59645e; font-size: 13px; line-height: 1.45; }
+.variable-referrer { max-width: 520px; }
+.variable-referrer label, .variable-row label { display: flex; flex-direction: column; gap: 5px; min-width: 0; color: #344139; font-size: 13px; font-weight: 600; }
+.variable-referrer input, .variable-row input { width: 100%; min-width: 0; min-height: 38px; padding: 8px 10px; border: 1px solid #cbd4ce; border-radius: 4px; background: #fff; color: #171c19; font: 400 13px/1.4 var(--text); }
+.variable-referrer input::placeholder, .variable-row input::placeholder { color: #707a74; opacity: 1; }
+.variable-referrer input { margin-top: 5px; }
+.variable-heading { margin-top: 20px; }
+.variable-heading h3 { margin: 0; font: 600 14px/1.4 var(--text); }
+.variable-row { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto; align-items: end; gap: 10px; margin-top: 12px; }
+.variable-row button, .variable-add { min-height: 38px; padding: 0 12px; border: 1px solid #cbd4ce; border-radius: 4px; background: #fff; color: #27332b; font: 600 13px/1 var(--text); }
+.variable-row button:hover, .variable-add:hover { background: #e5ebe7; }
+.variable-add { margin-top: 12px; }
+@media (max-width: 600px) {
+  .source .variables > summary { flex-wrap: wrap; padding-block: 10px; }
+  .variables-optional { flex-basis: 100%; order: 2; }
+  .variable-row { grid-template-columns: minmax(0, 1fr); gap: 8px; padding-bottom: 12px; border-bottom: 1px solid #dce1de; }
+  .variable-row button { justify-self: start; }
 }

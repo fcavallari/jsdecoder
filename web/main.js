@@ -32,23 +32,36 @@ const readable = $('#readable');
 const editor = $('.editor');
 const reportActions = $('#report-actions');
 
-function addVariable() {
+function addVariable(focus = false) {
   const row = document.createElement('div');
   row.className = 'variable-row';
+  const nameLabel = document.createElement('label');
+  nameLabel.textContent = 'Variable name';
   const name = document.createElement('input');
-  name.placeholder = 'Variable, e.g. window.location.hostname';
-  name.setAttribute('aria-label', 'Variable name');
+  name.placeholder = 'e.g. window.location.hostname';
+  name.autocomplete = 'off';
+  name.spellcheck = false;
+  nameLabel.append(name);
+  const valueLabel = document.createElement('label');
+  valueLabel.textContent = 'Value';
   const value = document.createElement('input');
-  value.placeholder = 'Value';
-  value.setAttribute('aria-label', 'Variable value');
+  value.placeholder = 'e.g. example.com';
+  value.autocomplete = 'off';
+  value.spellcheck = false;
+  valueLabel.append(value);
   const remove = document.createElement('button');
   remove.type = 'button';
   remove.textContent = 'Remove';
-  remove.addEventListener('click', () => row.remove());
-  row.append(name, value, remove);
+  remove.addEventListener('click', () => {
+    const next = row.nextElementSibling ?? row.previousElementSibling;
+    row.remove();
+    (next?.querySelector('input') ?? $('#add-variable')).focus();
+  });
+  row.append(nameLabel, valueLabel, remove);
   $('#variable-rows').append(row);
+  if (focus) name.focus();
 }
-$('#add-variable').addEventListener('click', addVariable);
+$('#add-variable').addEventListener('click', () => addVariable(true));
 addVariable();
 
 function sandboxVariables() {
