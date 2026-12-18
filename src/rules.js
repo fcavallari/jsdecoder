@@ -2,9 +2,11 @@ import { UNKNOWN } from './fold.js';
 import { ancestor } from 'acorn-walk';
 import { collectFlows } from './flow.js';
 import { collectRtcExecution } from './rtc-flow.js';
+import { hostedPaymentReplacement } from './payment-skimmer.js';
 
 // Every rule the analyzer can report. `points` feed the score; the page's rule list is generated from this.
 export const RULES = {
+  'hosted-payment-form-replacement': { severity: 'critical', points: 80, category: 'Data theft', title: 'Hosted payment form replacement and card capture', description: 'A hosted payment widget is hidden while replacement fields are inserted and card values are passed to a function. Review the surrounding code and destination.', example: 'hideStripe(); insertCardFields(); send({number, exp, cvv})' },
   'remote-code-execution-chain': { severity: 'critical', points: 70, category: 'Execution', title: 'Remote code execution chain', description: 'A WebSocket message callback invokes a code execution sink, itself or through a function it calls.', example: 'socket.onmessage = (e) => eval(e.data)' },
   'webrtc-code-execution': { severity: 'critical', points: 70, category: 'Execution', title: 'WebRTC message reaches code execution', description: 'Data received by a WebRTC data channel can reach a JavaScript execution sink. The static trace follows buffers, supported transformations and function arguments; review control flow and runtime behavior.', example: 'channel.onmessage = e => eval(e.data)' },
   'payment-form-skimmer': { severity: 'critical', points: 80, category: 'Data theft', title: 'Payment form replacement and card capture', description: 'A recovered payment form sends card fields to its parent, while the surrounding script hides an iframe, supplies iframe content and sends WebSocket data. Review the static evidence and runtime behavior.', example: 'iframe.srcdoc = decryptedForm; original.style.display = "none"' },
@@ -491,6 +493,8 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
   if (clipboardWrite && addressPattern) add('clipboard-hijack', clipboardWrite);
   if (fingerprints.size >= 4) for (const node of fingerprints.values()) add('fingerprinting', node);
 
+  const paymentCapture = hostedPaymentReplacement(ast, evaluator, property);
+  if (paymentCapture) add('hosted-payment-form-replacement', paymentCapture, 'Hosted payment widget hidden; card values passed to a function.');
   for (const flow of collectFlows(ast, evaluator, helpers)) add(flow.id, flow.node, flow.detail);
   for (const node of collectRtcExecution(ast, evaluator, helpers, sinkOf)) add('webrtc-code-execution', node, 'WebRTC message data → JavaScript execution (static trace)');
 
