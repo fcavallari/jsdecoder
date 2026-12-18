@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { analyze } from '../src/index.js';
+import { analyzeSync as analyze } from '../src/index.js';
 import { emulate, analyzeWithEmulation } from '../src/emulate.js';
 
 const read = (path) => readFileSync(new URL(path, import.meta.url), 'utf8');

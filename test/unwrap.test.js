@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { analyze } from '../src/index.js';
+import { analyzeSync as analyze } from '../src/index.js';
 
 // Script found in a WordPress database comes out of a dump the way MySQL stores it: quotes, backslashes and
 // line breaks written as backslash escapes, often inside PHP serialize() output such as a widget's content.

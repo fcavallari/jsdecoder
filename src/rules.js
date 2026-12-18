@@ -1,10 +1,13 @@
 import { UNKNOWN } from './fold.js';
 import { ancestor } from 'acorn-walk';
 import { collectFlows } from './flow.js';
+import { collectRtcExecution } from './rtc-flow.js';
 
 // Every rule the analyzer can report. `points` feed the score; the page's rule list is generated from this.
 export const RULES = {
   'remote-code-execution-chain': { severity: 'critical', points: 70, category: 'Execution', title: 'Remote code execution chain', description: 'A WebSocket message callback invokes a code execution sink, itself or through a function it calls.', example: 'socket.onmessage = (e) => eval(e.data)' },
+  'webrtc-code-execution': { severity: 'critical', points: 70, category: 'Execution', title: 'WebRTC message reaches code execution', description: 'Data received by a WebRTC data channel can reach a JavaScript execution sink. The static trace follows buffers, supported transformations and function arguments; review control flow and runtime behavior.', example: 'channel.onmessage = e => eval(e.data)' },
+  'payment-form-skimmer': { severity: 'critical', points: 80, category: 'Data theft', title: 'Payment form replacement and card capture', description: 'A recovered payment form sends card fields to its parent, while the surrounding script hides an iframe, supplies iframe content and sends WebSocket data. Review the static evidence and runtime behavior.', example: 'iframe.srcdoc = decryptedForm; original.style.display = "none"' },
   'dynamic-code-execution': { severity: 'high', points: 25, category: 'Execution', title: 'Dynamic code execution', description: 'Review code passed to a JavaScript execution sink.', example: 'eval(x) · new Function(x) · (0, eval)(x) · window["ev" + "al"](x)' },
   'hidden-script-source': { severity: 'high', points: 30, category: 'Execution', title: 'Script loaded from a concealed address', description: 'A script element is pointed at a remote address that is not written in the source and only appears once the code is decoded. Ordinary loaders have no reason to hide where they load from.', example: 's.src = lookup(0x1f)  // decodes to "https://…"' },
   'meta-refresh-redirect': { severity: 'medium', points: 15, category: 'Network', title: 'Page redirects to another site', description: 'A meta refresh tag sends the visitor to a remote address without any script. Doorway and hacked pages use it; so do some "this page has moved" notices.', example: '<meta http-equiv="refresh" content="0; url=https://…">' },
@@ -21,6 +24,8 @@ export const RULES = {
   'clipboard-hijack': { severity: 'high', points: 30, category: 'Data theft', title: 'Clipboard replacement', description: 'Copied text is replaced with a wallet address, or matched against address patterns before being rewritten.', example: 'oncopy → clipboardData.setData("text/plain", "0x…")' },
   'sensitive-browser-data': { severity: 'medium', points: 15, category: 'Data theft', title: 'Browser data access', description: 'Review access to cookies or browser storage.', example: 'document.cookie · localStorage' },
   websocket: { severity: 'medium', points: 15, category: 'Network', title: 'WebSocket connection', description: 'Review the WebSocket endpoint and incoming messages.', example: 'new WebSocket("wss://…")' },
+  webrtc: { severity: 'medium', points: 15, category: 'Network', title: 'WebRTC connection', description: 'A peer connection can exchange data with remote peers, including through configured STUN or TURN servers. Review its data channels and destinations.', example: 'new RTCPeerConnection({ iceServers: […] })' },
+  'script-nonce-reuse': { severity: 'medium', points: 15, category: 'Execution', title: 'Script nonce copied', description: 'A dynamically created script receives a nonce read from another element. Review the script content and the page’s content security policy.', example: 'script.nonce = existingScript.nonce' },
   'network-request': { severity: 'medium', points: 10, category: 'Network', title: 'Network request', description: 'Review network destinations and transmitted data.', example: 'fetch · XMLHttpRequest · sendBeacon' },
   redirect: { severity: 'medium', points: 10, category: 'Network', title: 'Scripted redirect', description: 'The page is sent to a destination that is assembled at run time or carries visitor data.', example: 'location.href = "https://…/" + document.cookie' },
   'wallet-interaction': { severity: 'medium', points: 15, category: 'Abuse', title: 'Wallet transaction request', description: 'The script asks a crypto wallet to sign, send or approve. Review what is being authorised.', example: 'ethereum.request({ method: "eth_sendTransaction" })' },
@@ -358,6 +363,7 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
     },
     NewExpression(node) {
       if (isNew(node, 'WebSocket')) add('websocket', node);
+      if (isNew(node, 'RTCPeerConnection')) add('webrtc', node);
       if (isNew(node, 'XMLHttpRequest')) add('network-request', node);
       recordSink(node);
       if ((isNew(node, 'Worker') || isNew(node, 'SharedWorker')) && blobUrl(node.arguments[0])) add('blob-code-execution', node);
@@ -464,6 +470,7 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
     },
     AssignmentExpression(node, _state, ancestors) {
       const key = property(node.left);
+      if (key === 'nonce' && property(node.right) === 'nonce' && scriptReceiver(node.left.object, ancestors)) add('script-nonce-reuse', node);
       if (key === 'onmessage' && websocketReceiver(node.left.object, ancestors) && directSink(handler(node.right))) {
         add('remote-code-execution-chain', node);
       }
@@ -485,6 +492,7 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
   if (fingerprints.size >= 4) for (const node of fingerprints.values()) add('fingerprinting', node);
 
   for (const flow of collectFlows(ast, evaluator, helpers)) add(flow.id, flow.node, flow.detail);
+  for (const node of collectRtcExecution(ast, evaluator, helpers, sinkOf)) add('webrtc-code-execution', node, 'WebRTC message data → JavaScript execution (static trace)');
 
   const findings = [...found.values()];
   return { findings, layers, stats: { unresolvedCode: Boolean(stats.unresolvedCode), unreadDynamicCode: stats.unreadDynamicCode, calls: stats.calls, opaqueCalls: stats.opaqueCalls, tableCalls: stats.tableCalls, identifiers: stats.identifiers.size, hexIdentifiers: stats.hexIdentifiers.size } };

@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { analyze, decodeStaticStrings } from '../src/index.js';
+import { analyzeSync as analyze, decodeStaticStrings } from '../src/index.js';
 import * as publicApi from '../src/index.js';
 import { createReport, addFinding } from '../src/report.js';
 
@@ -10,7 +10,7 @@ const cli = new URL('../bin/jsdecoder.js', import.meta.url).pathname;
 const run = (args, input) => spawnSync(process.execPath, [cli, ...args], { input, encoding: 'utf8' });
 
 test('public report shape and exports follow the documented contract', () => {
-  assert.deepEqual(Object.keys(publicApi).sort(), ['RULES', 'analyze', 'beautify', 'decodeStaticStrings', 'defang', 'deobfuscate', 'extractIndicators', 'formatReadable']);
+  assert.deepEqual(Object.keys(publicApi).sort(), ['RULES', 'analyze', 'analyzeSync', 'beautify', 'decodeStaticStrings', 'decryptEmbeddedStrings', 'defang', 'deobfuscate', 'extractIndicators', 'formatReadable']);
   const report = analyze('eval(value)');
   assert.deepEqual(report.metadata, { sourceBytes: 11, parsed: true, diagnostics: ['Some dynamically executed code could not be resolved statically.'] });
   assert.deepEqual(Object.keys(report.findings[0]).filter((key) => !['location', 'evidence'].includes(key)).sort(),

@@ -1,9 +1,8 @@
 #!/usr/bin/env node
 import { createReadStream } from 'node:fs';
 import { stdin, stdout, stderr } from 'node:process';
-import { analyze, decodeStaticStrings, defang } from '../src/index.js';
-import { checkReferrer } from '../src/validate.js';
-import { checkVariables } from '../src/validate.js';
+import { analyze, decodeStaticStrings, decryptEmbeddedStrings, defang } from '../src/index.js';
+import { checkReferrer, checkVariables } from '../src/validate.js';
 import { analyzeInSandbox, EMULATION_MS } from './sandbox-host.js';
 import { formatInWorker } from './format-host.js';
 
@@ -12,6 +11,7 @@ const USAGE = `Usage: jsdecoder analyze <file|-> [--json] [--pretty] [--defang] 
        jsdecoder deobfuscate <file|-> [--json] [--emulate] [--referrer <url|none>]
        jsdecoder beautify <file|->
        jsdecoder decode <file|-> [--json]
+       jsdecoder decrypt <file|-> [--json]
 Reads JavaScript, HTML or a javascript: URL from a UTF-8 file, or stdin when the file is - (or omitted).
 The source is only parsed unless --emulate is given, which also runs it inside a sandboxed interpreter.
 --referrer sets the page the sandboxed visit claims to come from (default https://www.google.com/).
@@ -98,7 +98,7 @@ function usageError() {
 
 async function main(args) {
   const command = args.shift();
-  if (!['analyze', 'deobfuscate', 'beautify', 'decode'].includes(command)) {
+  if (!['analyze', 'deobfuscate', 'beautify', 'decode', 'decrypt'].includes(command)) {
     usageError();
     return;
   }
@@ -172,13 +172,13 @@ async function main(args) {
   try {
     const source = await readSource(inputPath ?? '-', maxSourceBytes);
     if (command === 'analyze') {
-      const report = sandbox ? await analyzeInSandbox(source, sandboxOptions, sandboxMs) : analyze(source, { maxSourceBytes });
+      const report = sandbox ? await analyzeInSandbox(source, sandboxOptions, sandboxMs) : await analyze(source, { maxSourceBytes });
       if (json || pretty) report.deobfuscated = await readableCode(report.deobfuscated, report.input.kind);
       if (safe) defangReport(report);
       stdout.write(json || pretty ? `${JSON.stringify(report, null, pretty ? 2 : 0)}\n` : humanReport(report));
       for (const diagnostic of report.metadata.diagnostics) stderr.write(`${printable(diagnostic)}\n`);
     } else if (command === 'deobfuscate') {
-      const report = sandbox ? await analyzeInSandbox(source, sandboxOptions, sandboxMs) : analyze(source, { maxSourceBytes });
+      const report = sandbox ? await analyzeInSandbox(source, sandboxOptions, sandboxMs) : await analyze(source, { maxSourceBytes });
       const { metadata } = report;
       const deobfuscated = await readableCode(report.deobfuscated, report.input.kind);
       if (json) stdout.write(`${JSON.stringify(deobfuscated)}\n`);
@@ -189,6 +189,10 @@ async function main(args) {
         }
       }
       for (const diagnostic of metadata.diagnostics) stderr.write(`${printable(diagnostic)}\n`);
+    } else if (command === 'decrypt') {
+      const result = await decryptEmbeddedStrings(source, { maxSourceBytes });
+      if (json) stdout.write(`${JSON.stringify(result)}\n`);
+      else for (const item of result) stdout.write(onScreen(`// ${item.property} (offset ${item.start})\n${item.text}\n`));
     } else if (command === 'beautify') {
       const formatted = await readableCode({ code: source, layers: [] }, 'source');
       stdout.write(formatted.code);

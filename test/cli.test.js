@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
-import { analyze } from '../src/index.js';
+import { analyzeSync as analyze } from '../src/index.js';
 
 const cli = fileURLToPath(new URL('../bin/jsdecoder.js', import.meta.url));
 

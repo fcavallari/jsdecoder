@@ -288,7 +288,7 @@ export function describeEvents(events) {
 
 /** Static analysis, plus one sandboxed run whose observations are analyzed as extra layers. */
 export async function analyzeWithEmulation(source, options = {}) {
-  const first = analyze(source, options);
+  const first = await analyze(source, options);
   options.onStatic?.(first); // a caller that may have to end the run early keeps this report to fall back on
   // A handler or javascript: URL is a function body: it may return, and it runs when its event fires.
   let prepared = source;
@@ -298,7 +298,7 @@ export async function analyzeWithEmulation(source, options = {}) {
     : chunks.map((chunk) => (chunk.body ? `(function () {\n${chunk.code}\n}).call(document);` : chunk.code));
   const emulation = scripts.length ? await emulate(scripts, options)
     : { ran: false, stopped: 'completed', truncated: false, events: [], diagnostics: ['no script to run'] };
-  const report = analyze(source, { ...options, observed: describeEvents(emulation.events) });
+  const report = await analyze(source, { ...options, observed: describeEvents(emulation.events) });
   report.emulation = emulation;
   const { reasons } = report.verdict;
   const seenActions = `${emulation.events.length} action${emulation.events.length === 1 ? '' : 's'}`;
