@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { createReadStream } from 'node:fs';
 import { stdin, stdout, stderr } from 'node:process';
-import { analyze, beautify, decodeStaticStrings, defang } from '../src/index.js';
+import { analyze, decodeStaticStrings, defang } from '../src/index.js';
 import { checkReferrer } from '../src/validate.js';
 import { checkVariables } from '../src/validate.js';
 import { analyzeInSandbox, EMULATION_MS } from './sandbox-host.js';
@@ -80,8 +80,8 @@ function humanReport(report) {
 
 // The readable code, formatted in a worker that is ended at its deadline. Formatting never fails the
 // command: whatever was not formatted in time is shown as analyze built it.
-async function readableCode(report) {
-  const { deobfuscated, stopped } = await formatInWorker(report.deobfuscated, report.input.kind);
+async function readableCode(input, kind) {
+  const { deobfuscated, stopped } = await formatInWorker(input, kind);
   if (stopped) stderr.write(`formatting stopped (${stopped}); some readable code is shown unformatted\n`);
   return deobfuscated;
 }
@@ -173,14 +173,14 @@ async function main(args) {
     const source = await readSource(inputPath ?? '-', maxSourceBytes);
     if (command === 'analyze') {
       const report = sandbox ? await analyzeInSandbox(source, sandboxOptions, sandboxMs) : analyze(source, { maxSourceBytes });
-      if (json || pretty) report.deobfuscated = await readableCode(report);
+      if (json || pretty) report.deobfuscated = await readableCode(report.deobfuscated, report.input.kind);
       if (safe) defangReport(report);
       stdout.write(json || pretty ? `${JSON.stringify(report, null, pretty ? 2 : 0)}\n` : humanReport(report));
       for (const diagnostic of report.metadata.diagnostics) stderr.write(`${printable(diagnostic)}\n`);
     } else if (command === 'deobfuscate') {
       const report = sandbox ? await analyzeInSandbox(source, sandboxOptions, sandboxMs) : analyze(source, { maxSourceBytes });
       const { metadata } = report;
-      const deobfuscated = await readableCode(report);
+      const deobfuscated = await readableCode(report.deobfuscated, report.input.kind);
       if (json) stdout.write(`${JSON.stringify(deobfuscated)}\n`);
       else {
         stdout.write(`${onScreen(deobfuscated.code.trimEnd())}\n`);
@@ -190,7 +190,8 @@ async function main(args) {
       }
       for (const diagnostic of metadata.diagnostics) stderr.write(`${printable(diagnostic)}\n`);
     } else if (command === 'beautify') {
-      stdout.write(await beautify(source));
+      const formatted = await readableCode({ code: source, layers: [] }, 'source');
+      stdout.write(formatted.code);
     } else {
       const result = decodeStaticStrings(source);
       if (json) stdout.write(`${JSON.stringify(result)}\n`);

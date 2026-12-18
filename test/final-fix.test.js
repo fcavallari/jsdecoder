@@ -12,7 +12,7 @@ const run = (args, input) => spawnSync(process.execPath, [cli, ...args], { input
 test('public report shape and exports follow the documented contract', () => {
   assert.deepEqual(Object.keys(publicApi).sort(), ['RULES', 'analyze', 'beautify', 'decodeStaticStrings', 'defang', 'deobfuscate', 'extractIndicators', 'formatReadable']);
   const report = analyze('eval(value)');
-  assert.deepEqual(report.metadata, { sourceBytes: 11, parsed: true, diagnostics: [] });
+  assert.deepEqual(report.metadata, { sourceBytes: 11, parsed: true, diagnostics: ['Some dynamically executed code could not be resolved statically.'] });
   assert.deepEqual(Object.keys(report.findings[0]).filter((key) => !['location', 'evidence'].includes(key)).sort(),
     ['description', 'id', 'severity', 'title']);
   assert.equal(report.findings[0].id, 'dynamic-code-execution');

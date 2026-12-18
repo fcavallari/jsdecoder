@@ -186,7 +186,11 @@ export function analyze(given, options = {}) {
       // Acorn reports its own stack exhaustion as a syntax error; the code may well be valid.
       const tooDeep = error instanceof RangeError || /stack space/i.test(error.message);
       if (tooDeep) totals.aborted = true;
-      if (isLayer || chunk.maybePhp) continue;
+      if (isLayer) {
+        totals.invalidLayer = true;
+        continue;
+      }
+      if (chunk.maybePhp) continue;
       parsed = false;
       const where = input.kind === 'javascript' ? '' : ` in ${chunk.label} at line ${position(chunk.base).line}`;
       report.metadata.diagnostics.push(tooDeep
@@ -210,6 +214,7 @@ export function analyze(given, options = {}) {
       const output = rewrite(tree, code, evaluator);
       totals.unresolvedLookups += evaluator.stats.unresolvedAccessorCalls + evaluator.stats.unreadArrays;
       totals.exhausted ||= evaluator.stats.exhausted;
+      totals.unresolvedCode ||= result.stats.unresolvedCode;
       return { result, output, locate };
     };
 
@@ -270,12 +275,23 @@ export function analyze(given, options = {}) {
   }
   report.metadata.parsed = parsed;
 
-  const deobfuscatedCode = input.kind === 'html'
-    ? rewritten.map((item) => `// ${item.chunk.label}, line ${position(item.chunk.base).line}\n${item.code.trim()}`).join('\n\n')
-    : rewritten[0]?.code ?? source;
+  // Keep real boundaries. A comment inside a script can look exactly like our display header.
+  let deobfuscatedCode = rewritten[0]?.code ?? source;
+  const scripts = [];
+  if (input.kind === 'html') {
+    deobfuscatedCode = '';
+    for (const { chunk, code } of rewritten) {
+      if (scripts.length) deobfuscatedCode += '\n\n';
+      deobfuscatedCode += `// ${chunk.label}, line ${position(chunk.base).line}\n`;
+      const start = deobfuscatedCode.length;
+      deobfuscatedCode += code.trim();
+      scripts.push({ start, end: deobfuscatedCode.length, body: Boolean(chunk.body) });
+    }
+  }
   report.input = { kind: input.kind, scripts: input.chunks.length, externalScripts: [...new Set(input.externalScripts)] };
   if (stored) report.input.unwrapped = { rounds: stored.rounds, serialized: stored.serialized, cutAtStart: Boolean(input.cutAtStart), cutAtEnd: Boolean(input.cutAtEnd) };
   report.deobfuscated = { code: deobfuscatedCode, changed: totals.changes > 0 || input.kind !== 'javascript' || Boolean(stored), layers };
+  if (scripts.length) report.deobfuscated.scripts = scripts;
 
   // How much of the code the rules could actually read.
   const reasons = [];
@@ -297,6 +313,16 @@ export function analyze(given, options = {}) {
   if (unread) { opaque = true; reasons.push(`The source is encoded with ${unread} and its payload could not be recovered.`); }
   if (totals.aborted) { opaque = true; reasons.push('Part of the code is nested too deeply to walk, so the rules did not run on it.'); }
   if (totals.exhausted) reasons.push('The analysis budget ran out before every expression was evaluated.');
+  if (totals.invalidLayer) {
+    const message = 'A decoded layer could not be parsed, so its contents were not analysed.';
+    reasons.push(message);
+    report.metadata.diagnostics.push(message);
+  }
+  if (totals.unresolvedCode) {
+    const message = 'Some dynamically executed code could not be resolved statically.';
+    reasons.push(message);
+    report.metadata.diagnostics.push(message);
+  }
   if (totals.skippedLayers) reasons.push('More decoded layers exist than were analysed; the ones past the limit are unread.');
   // Code that had to be unwrapped from an encoder was hidden on purpose, whatever it turns out to do.
   if (totals.unwrapped && !merged.has('obfuscation')) {
@@ -311,7 +337,8 @@ export function analyze(given, options = {}) {
     if (input.cutAtStart) reasons.push('The text starts inside a script, so the start of that script is missing.');
     if (input.cutAtEnd) reasons.push('The text ends inside a script, so the end of that script may be missing.');
   }
-  report.verdict = { confidence: opaque || !parsed ? 'low' : totals.exhausted || totals.skippedLayers || php || cut ? 'medium' : 'high', reasons };
+  const partial = totals.exhausted || totals.invalidLayer || totals.unresolvedCode || totals.skippedLayers || php || cut;
+  report.verdict = { confidence: opaque || !parsed ? 'low' : partial ? 'medium' : 'high', reasons };
   if (opaque) {
     const { severity, title, description } = RULES['opaque-code'];
     merged.set('opaque-code', { id: 'opaque-code', severity, title, description, location: { line: 1, column: 0 }, evidence: { snippet: source.trim().slice(0, 160), occurrences: [] } });

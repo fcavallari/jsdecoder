@@ -6,7 +6,7 @@
 // host object, so `x.constructor.constructor` yields a marker for Function and not Function itself.
 import { full } from 'acorn-walk';
 import { parse } from 'acorn';
-import { decodeBase64 } from './bytes.js';
+import { decodeBase64, decodeHex } from './bytes.js';
 import { bindingKeys } from './scope.js';
 
 export const UNKNOWN = Symbol('unknown');
@@ -23,7 +23,7 @@ const GLOBAL_NATIVES = new Set([
   'parseInt', 'parseFloat', 'isNaN', 'fetch', 'XMLHttpRequest', 'WebSocket', 'Worker', 'Image',
 ]);
 const STRING_METHODS = new Set([
-  'charAt', 'charCodeAt', 'at', 'concat', 'slice', 'substring', 'substr', 'split', 'toLowerCase', 'toUpperCase',
+  'charAt', 'charCodeAt', 'codePointAt', 'at', 'concat', 'slice', 'substring', 'substr', 'split', 'toLowerCase', 'toUpperCase',
   'trim', 'indexOf', 'lastIndexOf', 'includes', 'startsWith', 'endsWith', 'repeat', 'padStart', 'padEnd',
   'replace', 'replaceAll', 'toString', 'valueOf', 'italics', 'bold', 'big', 'small', 'strike', 'sub', 'sup',
   'fixed', 'blink', 'fontcolor', 'fontsize', 'anchor', 'link',
@@ -44,6 +44,8 @@ const STANDARD_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0
 
 const isObject = (value) => value !== null && typeof value === 'object';
 export const isPrimitive = (value) => value !== UNKNOWN && !isObject(value);
+const validCodePoint = (n) => Number.isInteger(n) && n >= 0 && n <= 0x10ffff;
+const characterFunction = (fn) => fn?.t === 'native' && (fn.name === 'String.fromCharCode' || fn.name === 'String.fromCodePoint');
 const native = (name) => ({ t: 'native', name });
 const array = (items) => ({ t: 'array', items });
 const cap = (text) => (typeof text === 'string' && text.length > MAX_STRING ? UNKNOWN : text);
@@ -277,6 +279,9 @@ export function createEvaluator(ast, source) {
       case 'AssignmentPattern':
         if (node.right.type === 'Identifier') handedOver.add(name(node.right));
         break;
+      case 'ImportDeclaration':
+        for (const specifier of node.specifiers) unstable(specifier.local);
+        break;
       case 'CatchClause': unstable(node.param); break;
       case 'ClassDeclaration': if (node.id) define(name(node.id), null); break;
       case 'ForInStatement':
@@ -434,10 +439,10 @@ export function createEvaluator(ast, source) {
   }
 
   function identifier(id, depth) {
-    const entry = definitions.get(id);
-    if (!entry) return lookupGlobal(id);
+    if (reassigned.has(id)) return UNKNOWN;
+    if (!definitions.has(id)) return lookupGlobal(id);
     const node = soleDefinition(id);
-    if (!node || reassigned.has(id)) return UNKNOWN;
+    if (!node) return UNKNOWN;
     if (isFunction(node)) return { t: 'fn', node };
     const value = evaluate(node, depth + 1);
     return isObject(value) && value.t === 'array' && (impure.has(id) || handedOver.has(id)) ? UNKNOWN : value;
@@ -472,8 +477,8 @@ export function createEvaluator(ast, source) {
         return ARRAY_METHODS.has(property) ? { t: 'method', recv: object, name: property } : undefined;
       case 'native':
         if (property === 'constructor') return native('Function');
-        if (property === 'name') return object.name;
-        if (object.name === 'String' && property === 'fromCharCode') return native('String.fromCharCode');
+        if (property === 'name') return object.name.split('.').at(-1);
+        if (object.name === 'String' && !impure.has('String') && (property === 'fromCharCode' || property === 'fromCodePoint')) return native('String.' + property);
         return UNKNOWN;
       case 'method':
       case 'code':
@@ -528,7 +533,16 @@ export function createEvaluator(ast, source) {
       const parts = recv.split(args[0], typeof args[1] === 'number' ? args[1] : undefined);
       return parts.length > MAX_ARRAY ? UNKNOWN : array(parts);
     }
-    if ((method === 'replace' || method === 'replaceAll') && !(typeof args[0] === 'string' && typeof args[1] === 'string')) return UNKNOWN;
+    if (method === 'replace' || method === 'replaceAll') {
+      const [search, replacement] = args;
+      if (typeof search !== 'string' || typeof replacement !== 'string') return UNKNOWN;
+      // Replacement tokens can copy prefixes and suffixes on every match.
+      if (method === 'replaceAll') {
+        if (replacement.includes('$')) return UNKNOWN;
+        const count = search ? Math.floor(recv.length / search.length) : recv.length + 1;
+        if (recv.length + count * Math.max(0, replacement.length - search.length) > MAX_STRING) return UNKNOWN;
+      }
+    }
     if (method === 'repeat' && !(Number.isInteger(args[0]) && args[0] >= 0 && recv.length * args[0] <= MAX_STRING)) return UNKNOWN;
     if ((method === 'padStart' || method === 'padEnd') && !(Number.isInteger(args[0]) && args[0] <= MAX_STRING)) return UNKNOWN;
     try {
@@ -580,12 +594,19 @@ export function createEvaluator(ast, source) {
       case 'String': return args.length ? toStr(first) : '';
       case 'Number': return args.length ? toNum(first) : 0;
       case 'Boolean': return truthy(first);
-      case 'Array': return args.includes(UNKNOWN) ? UNKNOWN : array(args);
+      case 'Array':
+        // Array(length) creates holes, which this model cannot represent.
+        if (args.length === 1 && typeof first === 'number') return UNKNOWN;
+        return args.includes(UNKNOWN) ? UNKNOWN : array(args);
       case 'RegExp': return args.length ? UNKNOWN : { t: 'opaque', str: '/(?:)/' };
-      case 'String.fromCharCode': {
+      case 'String.fromCharCode':
+      case 'String.fromCodePoint': {
         if (args.length > MAX_ARRAY) return UNKNOWN;
         const codes = args.map(toNum);
-        return codes.includes(UNKNOWN) ? UNKNOWN : String.fromCharCode(...codes);
+        if (codes.includes(UNKNOWN)) return UNKNOWN;
+        if (fn.name === 'String.fromCharCode') return String.fromCharCode(...codes);
+        if (!codes.every(validCodePoint)) return UNKNOWN;
+        return String.fromCodePoint(...codes);
       }
       case 'atob': return pure(latin1FromBase64);
       case 'btoa': return pure((input) => btoa(input));
@@ -631,6 +652,47 @@ export function createEvaluator(ast, source) {
       case '>=': return a >= b;
       default: return UNKNOWN;
     }
+  }
+
+  // Recognize only direct, unshadowed byte conversions. No mutable buffer is exposed to the model.
+  function byteText(node, depth) {
+    const global = (id, expected) => name(id) === expected && !definitions.has(expected) &&
+      !reassigned.has(expected) && !impure.has(expected);
+    const receiver = node.callee.object;
+    const method = staticKey(node.callee);
+    if (method === 'decode' && receiver.type === 'NewExpression' && global(receiver.callee, 'TextDecoder') &&
+        !receiver.arguments.length && node.arguments.length === 1) {
+      const view = node.arguments[0];
+      if (view.type !== 'NewExpression' || !global(view.callee, 'Uint8Array') || view.arguments.length !== 1) return UNKNOWN;
+      const input = evaluate(view.arguments[0], depth + 1);
+      if (input?.t !== 'array' || !input.items.every(isPrimitive)) return UNKNOWN;
+      return new TextDecoder().decode(Uint8Array.from(input.items));
+    }
+    if (method !== 'toString' || receiver.type !== 'CallExpression' || receiver.callee.type !== 'MemberExpression' ||
+        !global(receiver.callee.object, 'Buffer') || staticKey(receiver.callee) !== 'from' || receiver.arguments.length !== 2 ||
+        node.arguments.length > 1 || (node.arguments.length && !['utf8', 'utf-8'].includes(evaluate(node.arguments[0], depth + 1)))) return UNKNOWN;
+    const [text, encoding] = receiver.arguments.map((arg) => evaluate(arg, depth + 1));
+    if (typeof text !== 'string' || text.length > MAX_STRING) return UNKNOWN;
+    let data;
+    if (encoding === 'hex' && text.length % 2 === 0 && /^[\da-f]*$/i.test(text)) data = decodeHex(text);
+    else if ((encoding === 'base64' || encoding === 'base64url') && /^[\w+/-]*={0,2}$/.test(text)) {
+      const raw = text.replace(/=+$/, '').replaceAll('-', '+').replaceAll('_', '/');
+      if (raw.length % 4 === 1) return UNKNOWN;
+      data = decodeBase64(raw.padEnd(Math.ceil(raw.length / 4) * 4, '='));
+    } else return UNKNOWN;
+    return cap(new TextDecoder('utf-8', { ignoreBOM: true }).decode(data));
+  }
+
+  // Model only the exact one-argument character conversion, never a general callback.
+  function mapCharacters(items, callback, depth) {
+    if (callback?.type !== 'ArrowFunctionExpression' || callback.async || callback.params.length !== 1) return UNKNOWN;
+    const expr = callback.body;
+    const param = name(callback.params[0]);
+    if (!param || expr.type !== 'CallExpression' || expr.arguments.length !== 1 || name(expr.arguments[0]) !== param) return UNKNOWN;
+    const fn = evaluate(expr.callee, depth + 1);
+    if (!characterFunction(fn) || !items.every(Number.isFinite)) return UNKNOWN;
+    if (fn.name === 'String.fromCodePoint' && !items.every(validCodePoint)) return UNKNOWN;
+    return array(items.map((n) => fn.name === 'String.fromCodePoint' ? String.fromCodePoint(n) : String.fromCharCode(n)));
   }
 
   function compute(node, depth) {
@@ -711,12 +773,45 @@ export function createEvaluator(ast, source) {
           return isObject(words) && words.t === 'array' && words.items.every((word) => typeof word === 'string')
             ? unpack(packed.payload, packed.radix, packed.count, words.items) : UNKNOWN;
         }
-        if (node.callee.type === 'Super' || node.arguments.some((argument) => argument.type === 'SpreadElement')) return UNKNOWN;
+        if (node.callee.type === 'Super') return UNKNOWN;
+        if (node.callee.type === 'MemberExpression') {
+          if (staticKey(node.callee) === 'apply' && node.arguments.length === 2) {
+            const fn = evaluate(node.callee.object, depth + 1);
+            if (characterFunction(fn) && evaluate(node.arguments[0], depth + 1) == null) {
+              const list = evaluate(node.arguments[1], depth + 1);
+              return list?.t === 'array' ? call(fn, list.items, depth) : UNKNOWN;
+            }
+          }
+          const decoded = byteText(node, depth);
+          if (decoded !== UNKNOWN) return decoded;
+        }
         // The lookup inside a wrapper is written in terms of its parameters: it has no value of its own,
         // and is not a lookup the analysis failed to read.
         if (forwardedCalls.has(node)) return UNKNOWN;
         const callee = evaluate(node.callee, depth + 1);
         if (callee === UNKNOWN) return UNKNOWN;
+        if (node.arguments.some((arg) => arg.type === 'SpreadElement')) {
+          if (!characterFunction(callee)) return UNKNOWN;
+          const args = [];
+          for (const arg of node.arguments) {
+            if (arg.type === 'SpreadElement') {
+              const spread = evaluate(arg.argument, depth + 1);
+              if (spread?.t !== 'array' || args.length + spread.items.length > MAX_ARRAY) return UNKNOWN;
+              args.push(...spread.items);
+            } else args.push(evaluate(arg, depth + 1));
+          }
+          return call(callee, args, depth);
+        }
+        if (callee?.t === 'method' && callee.name === 'map' && node.arguments.length === 1) {
+          return mapCharacters(callee.recv.items, node.arguments[0], depth);
+        }
+        // Literal patterns only. Never run an input regular expression in the host.
+        if (callee?.t === 'method' && ['replace', 'replaceAll'].includes(callee.name) && node.arguments[0]?.regex) {
+          const { pattern, flags } = node.arguments[0].regex;
+          if (node.arguments.length !== 2 || !/^[\w #,:;-]+$/.test(pattern) ||
+              !(flags === 'g' || (!flags && callee.name === 'replace'))) return UNKNOWN;
+          return callMethod({ ...callee, name: flags ? 'replaceAll' : 'replace' }, [pattern, evaluate(node.arguments[1], depth + 1)]);
+        }
         return call(callee, node.arguments.map((argument) => evaluate(argument, depth + 1)), depth);
       }
       case 'NewExpression': {

@@ -18,6 +18,9 @@ export function checkVariables(entries = []) {
     if (['location', 'document', 'navigator'].includes(parts[0]) && parts.length !== 2) throw new TypeError('Browser variables must name a direct property');
     if (['window', 'self', 'globalThis'].includes(parts[0])) throw new TypeError('Invalid global variable');
     if (seen.has(name)) throw new TypeError(`Duplicate variable: ${name}`);
+    for (const existing of seen) {
+      if (name.startsWith(existing + '.') || existing.startsWith(name + '.')) throw new TypeError(`Conflicting variables: ${existing} and ${name}`);
+    }
     seen.add(name);
     return { name, value: entry.value };
   });

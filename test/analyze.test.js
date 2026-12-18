@@ -98,7 +98,7 @@ test('assignment in an uncalled nested function does not erase outer WebSocket p
 test('valid classic-script with syntax is analyzed', () => {
   const report = analyze('with (obj) { eval(code); }');
   assert.ok(ids(report).includes('dynamic-code-execution'));
-  assert.deepEqual(report.metadata.diagnostics, []);
+  assert.match(report.metadata.diagnostics.join(), /could not be resolved statically/);
 });
 
 test('score gives a per-rule explanation and remains capped', () => {

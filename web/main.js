@@ -5,7 +5,7 @@ import './style.css';
 import { analyze } from '../src/analyze.js';
 import { defang } from '../src/indicators.js';
 import { RULES } from '../src/rules.js';
-import { startSandboxRun, startFormatRun, formatUnlessChanged, referrerOption } from './runs.js';
+import { startSandboxRun, startFormatRun, editorFormatter, referrerOption, watchSandboxSettings } from './runs.js';
 import backdoor from './samples/websocket-backdoor.txt?raw';
 import skimmer from './samples/skimmer.txt?raw';
 import stringArray from './samples/string-array.txt?raw';
@@ -216,7 +216,7 @@ function renderDecoded(report) {
     return block;
   });
   decoded.replaceChildren(...items);
-  if (!items.length) decoded.replaceChildren(empty('No printable Base64 literals in this source.'));
+  if (!items.length) decoded.replaceChildren(empty('No printable encoded literals in this source.'));
   $('#decoded-count').textContent = items.length ? String(items.length) : '';
 }
 
@@ -268,6 +268,7 @@ function renderRisk(report) {
 }
 
 function showEmpty() {
+  formatter.cancel();
   cancelFormat();
   current = undefined;
   risk.textContent = 'No report yet';
@@ -278,7 +279,7 @@ function showEmpty() {
   confidence.replaceChildren();
   findings.replaceChildren(el('li', 'empty', 'Nothing analyzed yet. Paste a script and press Analyze.'));
   indicators.replaceChildren(empty('URLs, endpoints and addresses found in the text are listed here.'));
-  decoded.replaceChildren(empty('Printable Base64 literals are decoded here.'));
+  decoded.replaceChildren(empty('Printable Base64, hex and percent-encoded literals are decoded here.'));
   readable.replaceChildren(empty('The source is shown here in readable form, with folded strings, resolved lookups and any code built at run time.'));
   for (const id of ['findings-count', 'indicators-count', 'decoded-count', 'readable-count']) $(`#${id}`).textContent = '';
   for (const id of ['indicator-tools', 'readable-tools']) $(`#${id}`).hidden = true;
@@ -286,6 +287,7 @@ function showEmpty() {
 }
 
 function run() {
+  formatter.cancel();
   if (!source.value.trim()) {
     showEmpty();
     say('Nothing to analyze yet');
@@ -327,20 +329,25 @@ function present(report, text) {
 // The readable panel shows the unformatted text at once. The formatter is large and can be slow on crafted
 // input, so it runs in a worker that is ended at its deadline, or as soon as another report is shown or the
 // box is cleared. Each piece replaces its unformatted text as it arrives; a failure leaves the text as it is.
+const createFormatWorker = () => new Worker(new URL('./format-worker.js', import.meta.url), { type: 'module' });
 let cancelFormat = () => {};
 function formatReadableLater(report) {
   cancelFormat();
   try {
     cancelFormat = startFormatRun({
-      createWorker: () => new Worker(new URL('./format-worker.js', import.meta.url), { type: 'module' }),
+      createWorker: createFormatWorker,
       deobfuscated: report.deobfuscated,
       inputKind: report.input.kind,
-      onPiece: ({ index, code }) => {
+      onPiece: ({ index, code, scripts }) => {
         if (current !== report) return;
         const { deobfuscated } = report;
         if (index === -1) {
-          if (code !== deobfuscated.code) formattedMain.add(report);
-          report.deobfuscated = { ...deobfuscated, code };
+          if (code === deobfuscated.code) {
+            if (scripts) report.deobfuscated = { ...deobfuscated, scripts };
+            return;
+          }
+          formattedMain.add(report);
+          report.deobfuscated = { ...deobfuscated, code, ...(scripts && { scripts }) };
         } else if (deobfuscated.layers[index]) {
           report.deobfuscated = { ...deobfuscated, layers: deobfuscated.layers.map((layer, at) => (at === index ? { ...layer, code } : layer)) };
         } else return;
@@ -380,7 +387,12 @@ function emulateSource() {
     },
   });
 }
-source.addEventListener('input', () => cancelSandbox());
+source.addEventListener('input', () => {
+  cancelSandbox();
+  formatter.cancel();
+  if (status.textContent === 'Formatting') say('Formatting stopped because the source changed');
+});
+watchSandboxSettings({ rows: $('#variable-rows'), addButton: $('#add-variable'), referrer: $('#referrer'), cancel: (message) => cancelSandbox(message) });
 
 function load(text) {
   cancelSandbox();
@@ -467,26 +479,20 @@ editor.addEventListener('drop', (event) => {
   editor.classList.remove('dropping');
   readFile(event.dataTransfer.files[0]);
 });
-$('#format-button').addEventListener('click', async () => {
+const formatError = () => say('This source could not be formatted', 'error');
+const formatter = editorFormatter({
+  createWorker: createFormatWorker,
+  currentText: () => source.value,
+  apply: load,
+  onError: formatError,
+});
+$('#format-button').addEventListener('click', () => {
   if (!source.value.trim()) return;
   say('Formatting');
   try {
-    const parser = current?.input.kind === 'html' ? 'html' : 'babel';
-    // The formatter is awaited; text typed or loaded in the meantime wins over its result.
-    const applied = await formatUnlessChanged({
-      currentText: () => source.value,
-      format: async (text) => {
-        // The formatter is large, so it is fetched only when asked for. It parses the text; it does not run it.
-        const [prettier, babel, estree, html] = await Promise.all([
-          import('prettier/standalone'), import('prettier/plugins/babel'), import('prettier/plugins/estree'), import('prettier/plugins/html'),
-        ]);
-        return prettier.format(text, { parser, plugins: [babel, estree, html], printWidth: 100 });
-      },
-      apply: load,
-    });
-    if (!applied) say('The source changed while it was being formatted, so it was left as it is');
+    formatter.start();
   } catch {
-    say('This source could not be formatted', 'error');
+    formatError();
   }
 });
 source.addEventListener('keydown', (event) => {

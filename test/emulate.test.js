@@ -154,13 +154,15 @@ for (const name of ['obfuscator-medium', 'obfuscator-high']) {
     const statically = analyze(source);
     assert.ok(statically.indicators.urls.includes('https://collect.example.net/log'));
     assert.ok(statically.findings.some((finding) => finding.id === 'data-exfiltration'));
-    assert.equal(statically.verdict.confidence, 'high');
+    assert.equal(statically.verdict.confidence, 'medium');
+    assert.match(statically.verdict.reasons.join(), /could not be resolved statically/);
     const report = await analyzeWithEmulation(source);
     const ids = report.findings.map((finding) => finding.id);
     assert.ok(report.indicators.urls.includes('https://collect.example.net/log'), JSON.stringify(report.indicators.urls));
     for (const id of ['network-request', 'data-exfiltration', 'dynamic-code-execution']) assert.ok(ids.includes(id), `${id} in ${ids}`);
     assert.equal(report.emulation.ran, true);
-    assert.equal(report.verdict.confidence, 'high');
+    assert.equal(report.verdict.confidence, 'medium');
+    assert.match(report.verdict.reasons.join(), /could not be resolved statically/);
     assert.ok(report.emulation.events.some((event) => event.kind === 'fetch' && event.url === 'https://collect.example.net/log'));
   });
 }
@@ -259,4 +261,15 @@ test('a hostname-keyed payment loader is decoded and its WebSocket execution cha
   assert.ok(report.findings.some((finding) => finding.id === 'remote-code-execution-chain'));
   assert.ok(report.emulation.events.some((event) => event.kind === 'websocket' && event.url === endpoint));
   assert.ok(report.emulation.events.some((event) => event.kind === 'websocket-send' && event.body === hostname));
+});
+
+test('conflicting variables and paths that cannot be assigned do not silently disappear', async () => {
+  for (const variables of [
+    [{ name: 'custom', value: 'one' }, { name: 'custom.key', value: 'two' }],
+    [{ name: 'custom.key', value: 'two' }, { name: 'window.custom', value: 'one' }],
+  ]) await assert.rejects(emulate('', { variables }), /Conflicting variables/);
+  const result = await emulate('fetch("https://example.test/")', { variables: [{ name: 'innerWidth.key', value: 'x' }] });
+  assert.equal(result.stopped, 'error');
+  assert.ok(result.diagnostics.some((message) => message.includes('Cannot set variable innerWidth.key')));
+  assert.equal(result.events.length, 0);
 });

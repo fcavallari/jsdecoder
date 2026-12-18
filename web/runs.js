@@ -4,6 +4,15 @@
 
 const SANDBOX_ANSWER_MS = 12000;
 
+/** Stop an in-flight run when any of the environment inputs changes. */
+export function watchSandboxSettings({ rows, addButton, referrer, cancel }) {
+  const changed = () => cancel('Sandbox settings changed, so the sandbox run was stopped.');
+  rows.addEventListener('input', changed);
+  rows.addEventListener('click', (event) => { if (event.target.closest('button')) changed(); });
+  addButton.addEventListener('click', changed);
+  referrer.addEventListener('input', changed);
+}
+
 /**
  * Starts a sandbox run for `text` and returns the function that cancels it. `onEnd(message, state)` is
  * called exactly once, when the run is over for any reason; `onReport` only when a report arrived for
@@ -19,7 +28,7 @@ export function startSandboxRun({ createWorker, text, options = {}, currentText,
     worker.terminate();
     onEnd(message, state);
   };
-  const cancel = () => end('The source changed, so the sandbox run was stopped.');
+  const cancel = (message = 'The source changed, so the sandbox run was stopped.') => end(message);
   const timer = setTimeout(() => end('The sandbox did not answer and was stopped. Static findings are shown.', 'error'), timeoutMs);
   worker.onmessage = (event) => {
     if (done) return;
@@ -61,13 +70,27 @@ export function startFormatRun({ createWorker, deobfuscated, inputKind, onPiece,
   return () => end('cancelled');
 }
 
-/** Formats the current text and applies the result, unless the text changed while the formatter worked. */
-export async function formatUnlessChanged({ currentText, format, apply }) {
-  const before = currentText();
-  const formatted = await format(before);
-  if (currentText() !== before) return false;
-  apply(formatted);
-  return true;
+// One editor owns at most one formatting worker. Cancellation also silences late failures.
+export function editorFormatter({ createWorker, currentText, apply, onError }) {
+  let cancel;
+  function start() {
+    cancel?.();
+    const text = currentText();
+    let result = text;
+    cancel = startFormatRun({
+      createWorker,
+      inputKind: 'source',
+      deobfuscated: { code: text, layers: [] },
+      onPiece: ({ code }) => { result = code; },
+      onEnd(stopped) {
+        cancel = undefined;
+        if (stopped === 'cancelled' || text !== currentText()) return;
+        if (stopped) onError();
+        else apply(result);
+      },
+    });
+  }
+  return { start, cancel: () => cancel?.() };
 }
 
 /** What the referrer field asks for: nothing typed keeps the default, "none" is a visit from nowhere. */
