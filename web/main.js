@@ -32,6 +32,32 @@ const readable = $('#readable');
 const editor = $('.editor');
 const reportActions = $('#report-actions');
 
+function addVariable() {
+  const row = document.createElement('div');
+  row.className = 'variable-row';
+  const name = document.createElement('input');
+  name.placeholder = 'Variable, e.g. window.location.hostname';
+  name.setAttribute('aria-label', 'Variable name');
+  const value = document.createElement('input');
+  value.placeholder = 'Value';
+  value.setAttribute('aria-label', 'Variable value');
+  const remove = document.createElement('button');
+  remove.type = 'button';
+  remove.textContent = 'Remove';
+  remove.addEventListener('click', () => row.remove());
+  row.append(name, value, remove);
+  $('#variable-rows').append(row);
+}
+$('#add-variable').addEventListener('click', addVariable);
+addVariable();
+
+function sandboxVariables() {
+  return [...document.querySelectorAll('.variable-row')].map((row) => {
+    const [name, value] = row.querySelectorAll('input');
+    return { name: name.value.trim(), value: value.value };
+  }).filter((entry) => entry.name || entry.value);
+}
+
 const SEVERITY_ORDER = ['critical', 'high', 'medium', 'low'];
 const INDICATOR_GROUPS = [
   ['urls', 'URLs'],
@@ -344,7 +370,7 @@ function emulateSource() {
   cancelSandbox = startSandboxRun({
     createWorker: () => new Worker(new URL('./emulate-worker.js', import.meta.url), { type: 'module' }),
     text,
-    options: referrerOption($('#referrer').value),
+    options: { ...referrerOption($('#referrer').value), variables: sandboxVariables() },
     currentText: () => source.value,
     onReport: (report) => present(report, text),
     onEnd: (message, state) => {

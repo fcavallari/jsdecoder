@@ -3,6 +3,7 @@ import { createReadStream } from 'node:fs';
 import { stdin, stdout, stderr } from 'node:process';
 import { analyze, beautify, decodeStaticStrings, defang } from '../src/index.js';
 import { checkReferrer } from '../src/validate.js';
+import { checkVariables } from '../src/validate.js';
 import { analyzeInSandbox, EMULATION_MS } from './sandbox-host.js';
 import { formatInWorker } from './format-host.js';
 
@@ -13,7 +14,8 @@ const USAGE = `Usage: jsdecoder analyze <file|-> [--json] [--pretty] [--defang] 
        jsdecoder decode <file|-> [--json]
 Reads JavaScript, HTML or a javascript: URL from a UTF-8 file, or stdin when the file is - (or omitted).
 The source is only parsed unless --emulate is given, which also runs it inside a sandboxed interpreter.
---referrer sets the page the sandboxed visit claims to come from (default https://www.google.com/).`;
+--referrer sets the page the sandboxed visit claims to come from (default https://www.google.com/).
+--var name=value supplies a string variable to the sandbox; repeat for multiple values (requires --emulate).`;
 
 async function readSource(inputPath, maxSourceBytes = MAX_SOURCE_BYTES) {
   const stream = inputPath === '-' ? stdin : createReadStream(inputPath);
@@ -106,6 +108,7 @@ async function main(args) {
   let sandbox = false;
   let sandboxMs = EMULATION_MS;
   let referrer;
+  const variables = [];
   let maxSourceBytes = MAX_SOURCE_BYTES;
   let inputPath;
   for (let index = 0; index < args.length; index++) {
@@ -137,6 +140,11 @@ async function main(args) {
         usageError();
         return;
       }
+    } else if (arg === '--var' && ['analyze', 'deobfuscate'].includes(command)) {
+      const value = args[++index];
+      const split = value?.indexOf('=') ?? -1;
+      if (split < 1) { usageError(); return; }
+      variables.push({ name: value.slice(0, split), value: value.slice(split + 1) });
     } else if (arg === '--max-bytes' && command === 'analyze') {
       const value = args[++index];
       if (!value || !/^(0|[1-9][0-9]*)$/.test(value) || !Number.isSafeInteger(Number(value))) {
@@ -154,11 +162,12 @@ async function main(args) {
       return;
     }
   }
-  if ((json && command === 'beautify') || (referrer !== undefined && !sandbox)) {
+  try { checkVariables(variables); } catch { usageError(); return; }
+  if ((json && command === 'beautify') || ((referrer !== undefined || variables.length) && !sandbox)) {
     usageError();
     return;
   }
-  const sandboxOptions = { maxSourceBytes, ...(referrer === undefined ? {} : { referrer }) };
+  const sandboxOptions = { maxSourceBytes, variables, ...(referrer === undefined ? {} : { referrer }) };
 
   try {
     const source = await readSource(inputPath ?? '-', maxSourceBytes);
