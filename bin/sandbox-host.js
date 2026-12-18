@@ -21,9 +21,9 @@ export function analyzeInSandbox(source, options, timeoutMs = EMULATION_MS, host
     // The worker hands over its static report before it starts the sandbox, so a run that has to be
     // ended does not repeat that work here, where nothing could end it.
     let staticReport;
-    const fallback = (stopped, detail) => {
+    const fallback = async (stopped, detail) => {
       try {
-        const report = staticReport ?? analyze(source, options);
+        const report = staticReport ?? await analyze(source, options);
         report.emulation = { ran: false, stopped, truncated: false, events: [], diagnostics: [detail] };
         report.verdict.reasons.push('Emulation did not finish, so only static findings are shown.');
         resolve(report);

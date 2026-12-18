@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { parse } from 'acorn';
-import { analyze, formatReadable } from '../src/index.js';
+import { analyzeSync as analyze, formatReadable } from '../src/index.js';
 import { formatEach, sameProgram } from '../src/readable.js';
 import { parseProgram } from '../src/parse.js';
 

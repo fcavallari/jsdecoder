@@ -76,6 +76,10 @@ export function extractIndicators(source) {
     return high >= 0 && index < covered[high][1];
   };
   for (const { start, text } of stringLiterals(source)) {
+    // STUN and TURN use URI schemes without // (for example turn:relay.example.com:443).
+    for (const match of text.matchAll(/\b(?:stun|stuns|turn|turns):((?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63})(?=[:/?#\s]|$)/gi)) {
+      found.push({ index: start + match.index, host: match[1].toLowerCase() });
+    }
     // A name is searched for inside each run of name characters, so a long dotted run is read once.
     for (const run of text.matchAll(NAME_RUN_RE)) {
       if (run[0].length > MAX_NAME_RUN) continue;

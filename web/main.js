@@ -236,6 +236,11 @@ function renderDecoded(report) {
 function renderReadable(report) {
   const { code, changed, layers } = report.deobfuscated;
   const blocks = [];
+  for (const item of report.decryptedStrings ?? []) {
+    const block = el('div', 'layer');
+    block.append(el('h4', '', `Decrypted embedded string: ${item.property}`), el('pre', '', item.text));
+    blocks.push(block);
+  }
   if (code) {
     const block = el('div', 'layer');
     block.append(el('h4', '', report.input.kind === 'html' ? 'Scripts found in the page'
@@ -254,7 +259,8 @@ function renderReadable(report) {
   }
   readable.replaceChildren(...blocks);
   if (!blocks.length) readable.replaceChildren(empty('There is no source to show.'));
-  $('#readable-count').textContent = layers.length ? plural(layers.length, 'decoded layer') : '';
+  const count = layers.length + (report.decryptedStrings?.length ?? 0);
+  $('#readable-count').textContent = count ? plural(count, 'decoded layer') : '';
   $('#readable-tools').hidden = !blocks.length;
 }
 
@@ -299,19 +305,27 @@ function showEmpty() {
   reportActions.hidden = true;
 }
 
-function run() {
+let analysisRun = 0;
+async function run() {
+  const runId = ++analysisRun;
   formatter.cancel();
   if (!source.value.trim()) {
     showEmpty();
     say('Nothing to analyze yet');
-    return;
+    return false;
   }
   try {
-    present(analyze(source.value), source.value);
+    const text = source.value;
+    const report = await analyze(text);
+    if (runId !== analysisRun || source.value !== text) return false;
+    present(report, text);
+    return true;
   } catch (error) {
+    if (runId !== analysisRun) return false;
     // Never leave a previous script's report beside a failed run.
     showEmpty();
     say(error.message, 'error');
+    return false;
   }
 }
 
@@ -376,12 +390,11 @@ function formatReadableLater(report) {
 // Emulation is opt-in. The sample runs in a WebAssembly interpreter hosted by a worker; the worker is
 // ended from here if it does not answer, and the static report stays on screen.
 let cancelSandbox = () => {};
-function emulateSource() {
+async function emulateSource() {
   const text = source.value;
   if (!text.trim()) { run(); return; }
   cancelSandbox();
-  run();
-  if (!current) return;
+  if (!await run() || source.value !== text) return;
   const button = $('#emulate-button');
   button.disabled = true;
   say('Running in the sandbox');
@@ -401,6 +414,7 @@ function emulateSource() {
   });
 }
 source.addEventListener('input', () => {
+  analysisRun++;
   cancelSandbox();
   formatter.cancel();
   if (status.textContent === 'Formatting') say('Formatting stopped because the source changed');
@@ -476,6 +490,7 @@ $('#sample-select').addEventListener('change', (event) => {
   event.target.value = '';
 });
 $('#clear-button').addEventListener('click', () => {
+  analysisRun++;
   cancelSandbox();
   source.value = '';
   showEmpty();

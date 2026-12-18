@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { analyze, beautify, decodeStaticStrings, formatReadable } from '../src/index.js';
+import { analyzeSync as analyze, beautify, decodeStaticStrings, formatReadable } from '../src/index.js';
 import { formatInWorker } from '../bin/format-host.js';
 
 test('constant character and byte conversions recover the same layer', () => {
