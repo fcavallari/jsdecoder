@@ -17,6 +17,8 @@ Try it in the browser at <https://fcavallari.github.io/jsdecoder/>. The page ana
 
 The static evaluator handles constant character arrays with spread or `.apply(null, [...])`, direct numeric maps such as `[65, 66].map(n => String.fromCharCode(n)).join("")`, and simple literal replacement patterns with optional `g`. It also handles direct `Buffer.from(text, "hex" | "base64" | "base64url").toString()` and `new TextDecoder().decode(new Uint8Array([...]))` conversions to UTF-8. It does not execute arbitrary callbacks or regular expressions.
 
+The evaluator also reads a specific Base64URL and repeating-XOR decoder when its complete implementation and constant inputs match the modeled form. It does not execute arbitrary decoders. Checkout findings can correlate a Stripe iframe replacement with card fields passed to a send wrapper; an unresolved wrapper is not proof of a network destination.
+
 Unresolved dynamic code and decoded layers that fail to parse add a diagnostic and limit confidence to medium. A lower confidence verdict still takes precedence. The outer script can still have `metadata.parsed: true`.
 
 ## Library API

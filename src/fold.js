@@ -4,10 +4,11 @@
 // JS string here, but an array is { t: 'array' }, a built-in is { t: 'native', name } and so on. Property
 // names that come from the source are only ever looked up in the allowlists in this file, never on a real
 // host object, so `x.constructor.constructor` yields a marker for Function and not Function itself.
-import { full } from 'acorn-walk';
+import { full, ancestor } from 'acorn-walk';
 import { parse } from 'acorn';
 import { decodeBase64, decodeHex } from './bytes.js';
 import { bindingKeys } from './scope.js';
+import { findXorDecoders, decodeXorBase64url } from './xor-reader.js';
 
 export const UNKNOWN = Symbol('unknown');
 
@@ -303,10 +304,24 @@ export function createEvaluator(ast, source) {
   for (const [id, fn] of functions) {
     // function A(){ var a=[...]; A=function(){return a}; return A(); }
     const body = fn.body.body;
-    const items = body.length === 3 && body[0].type === 'VariableDeclaration' ? literalStrings(body[0].declarations[0]?.init) : undefined;
+    const returned = body.at(-1)?.type === 'ReturnStatement' ? body.at(-1).argument : undefined;
+    const replacement = returned?.type === 'CallExpression' && returned.arguments.length === 0 ? returned.callee : undefined;
+    const declarations = body.slice(0, -1).flatMap(statement => statement.type === 'VariableDeclaration' ? statement.declarations : []);
+    const array = declarations.find(decl => decl.init?.type === 'ArrayExpression');
+    const replacementReturn = replacement?.right?.body?.body;
+    const compact = !fn.async && !fn.generator && Boolean(array && name(array.id)) && declarations.at(-1) === array &&
+      declarations.slice(0, -1).every(decl => decl.id.type === 'Identifier' && decl.init?.type === 'Identifier') &&
+      body.slice(0, -1).every(statement => statement.type === 'VariableDeclaration') &&
+      replacement?.type === 'AssignmentExpression' && replacement.operator === '=' && name(replacement.left) === id &&
+      replacement.right.type === 'FunctionExpression' && !replacement.right.async && !replacement.right.generator && replacementReturn?.length === 1 &&
+      replacementReturn[0].type === 'ReturnStatement' && name(replacementReturn[0].argument) === name(array?.id);
+    const oldItems = body.length === 3 && body[0].type === 'VariableDeclaration' ? literalStrings(body[0].declarations[0]?.init) : undefined;
     const replaced = body[1]?.type === 'ExpressionStatement' ? body[1].expression : undefined;
-    const replacesItself = replaced?.type === 'AssignmentExpression' && name(replaced.left) === id && replaced.right.type === 'FunctionExpression';
-    if (items && replacesItself && body[2].type === 'ReturnStatement') stringArrays.set(id, { items, rotation: 0, node: fn, call: true });
+    const oldShape = replaced?.type === 'AssignmentExpression' && name(replaced.left) === id && replaced.right.type === 'FunctionExpression';
+    if (compact && array.init.elements.every(Boolean)) {
+      const items = literalStrings(array.init);
+      stringArrays.set(id, { items, elements: array.init.elements, rotation: 0, node: fn, call: true, unsolved: true, keep: true });
+    } else if (oldItems && oldShape && body[2].type === 'ReturnStatement') stringArrays.set(id, { items: oldItems, rotation: 0, node: fn, call: true });
   }
   for (const [id, entry] of definitions) {
     if (entry.unstable || entry.nodes.length !== 1) continue;
@@ -321,11 +336,24 @@ export function createEvaluator(ast, source) {
     let offset;
     let arrayName;
     for (const statement of fn.body.body.slice(0, 4)) {
-      const expression = statement.type === 'ExpressionStatement' ? statement.expression : undefined;
+      const root = statement.type === 'ReturnStatement' ? statement.argument : statement.type === 'ExpressionStatement' ? statement.expression : undefined;
+      const expressions = root?.type === 'SequenceExpression' ? root.expressions : [root];
+      for (const expression of expressions) {
+      if (expression?.type === 'AssignmentExpression' && name(expression.left) === param && expression.operator === '-=') offset = numeric(expression.right);
+      if (expression?.type === 'MemberExpression' && expression.computed) {
+        const object = expression.object;
+        const callee = object.type === 'CallExpression' && !object.arguments.length ? name(object.callee) : undefined;
+        const validIndex = name(expression.property) === param ||
+          (expression.property.type === 'AssignmentExpression' && expression.property.operator === '-=' && name(expression.property.left) === param);
+        if (validIndex && callee && stringArrays.get(callee)?.call) arrayName = callee;
+        if (validIndex && held.has(name(object))) arrayName = held.get(name(object));
+        if (expression.property.type === 'AssignmentExpression' && expression.property.operator === '-=' && name(expression.property.left) === param) offset = numeric(expression.property.right);
+      }
       if (expression?.type === 'AssignmentExpression' && name(expression.left) === param &&
           expression.right.type === 'BinaryExpression' && name(expression.right.left) === param) {
         const amount = numeric(expression.right.right);
         if (amount !== undefined) offset = expression.right.operator === '-' ? amount : expression.right.operator === '+' ? -amount : undefined;
+      }
       }
       if (statement.type === 'VariableDeclaration') {
         for (const declarator of statement.declarations) {
@@ -347,6 +375,7 @@ export function createEvaluator(ast, source) {
     for (const statement of fn.body.body.slice(0, 4)) {
       let expression = statement.type === 'ReturnStatement' ? statement.argument : statement.type === 'ExpressionStatement' ? statement.expression : undefined;
       if (expression?.type === 'SequenceExpression') expression = expression.expressions[0];
+      if (expression?.type === 'CallExpression') expression = expression.callee;
       if (expression?.type === 'AssignmentExpression' && expression.operator === '=' && name(expression.left) === own &&
           expression.right.type === 'FunctionExpression' && expression.right.params.length) return expression.right;
     }
@@ -372,6 +401,36 @@ export function createEvaluator(ast, source) {
       }
     }
     if (arrayName === undefined || offset === undefined) return undefined;
+    if (stringArrays.get(arrayName)?.keep) {
+      const inner = selfReplacement(fn) ?? fn;
+      if (fn.async || fn.generator || inner.async || inner.generator ||
+          fn.params.some(param => param.type !== 'Identifier') || inner.params.some(param => param.type !== 'Identifier')) return undefined;
+      if (inner === fn) {
+        if (fn.body.body.length !== 1) return undefined;
+      } else {
+        if (fn.body.body.length !== 2 || fn.body.body[0].type !== 'VariableDeclaration' ||
+            fn.body.body[0].declarations.length !== 1 || inner.body.body.length !== 1) return undefined;
+        const returnedCall = fn.body.body[1].type === 'ReturnStatement' ? fn.body.body[1].argument : undefined;
+        if (returnedCall?.type !== 'CallExpression' || returnedCall.arguments.length !== fn.params.length ||
+            !returnedCall.arguments.every((arg, i) => name(arg) === name(fn.params[i]))) return undefined;
+        const decl = fn.body.body[0].declarations[0];
+        if (decl.id.type !== 'Identifier' || decl.init?.type !== 'CallExpression' ||
+            decl.init.arguments.length || name(decl.init.callee) !== arrayName) return undefined;
+      }
+      const ret = inner.body.body.at(-1);
+      const expr = ret?.type === 'ReturnStatement' ? ret.argument : undefined;
+      const parts = expr?.type === 'SequenceExpression' ? expr.expressions : [expr];
+      const member = parts.at(-1);
+      const param = name(inner.params[0]);
+      const indexed = member?.type === 'MemberExpression' && member.computed &&
+        (name(member.property) === param || (member.property.type === 'AssignmentExpression' && member.property.operator === '-=' && name(member.property.left) === param));
+      const expected = (parts.length === 1 && member?.property?.type === 'AssignmentExpression') ||
+        (parts.length === 2 && parts[0].type === 'AssignmentExpression' && parts[0].operator === '-=' &&
+         name(parts[0].left) === param && name(member?.property) === param);
+      const arrayObject = member?.object;
+      const memberArray = arrayObject?.type === 'CallExpression' ? name(arrayObject.callee) : held.get(name(arrayObject));
+      if (!indexed || !expected || memberArray !== arrayName) return undefined;
+    }
     const text = source.slice(fn.start, fn.end);
     // The RC4 decoder is the one that XORs; the Base64 one only shifts and masks. The modulus is not
     // looked for as text, because the encoder can write 256 as arithmetic.
@@ -395,8 +454,11 @@ export function createEvaluator(ast, source) {
   for (const entry of definitions.values()) {
     if (!entry.unstable && entry.nodes.length === 1 && entry.nodes[0].type === 'FunctionExpression') considerAccessor(entry.nodes[0], null);
   }
-  if (accessors.size) for (const entry of stringArrays.values()) if (entry.node) plumbing.push(entry.node);
+  if (accessors.size) for (const entry of stringArrays.values()) if (entry.node) {
+    if (entry.keep) stats.plumbingKept = true; else plumbing.push(entry.node);
+  }
 
+  let xorDecoders = new Set();
   const wrappers = new Map(); // wrapper function -> { call, params }
   const forwardedCalls = new WeakSet();
   /** The value a wrapper passes on, given the values it was called with. */
@@ -416,7 +478,7 @@ export function createEvaluator(ast, source) {
     const store = stringArrays.get(arrayName);
     const index = toNum(args[0]);
     stats.accessorCalls++;
-    if (store.unsolved || index === UNKNOWN || !Number.isInteger(index - offset)) { stats.unresolvedAccessorCalls++; return UNKNOWN; }
+    if (!store.items || store.unsolved || index === UNKNOWN || !Number.isInteger(index - offset) || index - offset < 0 || index - offset >= store.items.length) { stats.unresolvedAccessorCalls++; return UNKNOWN; }
     const raw = store.items[(((index - offset + store.rotation) % store.items.length) + store.items.length) % store.items.length];
     let value = raw;
     if (encoding !== 'none') value = obfuscatorBase64(raw, alphabet);
@@ -576,6 +638,7 @@ export function createEvaluator(ast, source) {
     if (fn.t === 'method') return callMethod(fn, args);
     if (fn.t === 'code') return returnedBy(fn.code);
     if (fn.t === 'fn') {
+      if (xorDecoders.has(fn.node)) return decodeXorBase64url(args[0], args[1] === undefined ? '#' : args[1]) ?? UNKNOWN;
       if (accessors.has(fn.node)) return accessorValue(fn.node, args);
       const wrapper = wrappers.get(fn.node);
       if (wrapper) return depth > MAX_DEPTH ? UNKNOWN : call(evaluate(wrapper.call.callee, depth + 1), wrapper.call.arguments.map((argument) => forwarded(argument, wrapper.params, args)), depth + 1);
@@ -970,11 +1033,76 @@ export function createEvaluator(ast, source) {
     return outside === 1;
   };
 
+  // Newer encoders keep the array call in a for-loop initializer and the checksum in the if itself.
+  // Accept only the complete loop shape with matching push/shift operations in both paths.
+  const compactRotation = (call) => {
+    const fn = call.callee;
+    if (call.arguments.length || fn.generator || fn.async || fn.params.some(param => param.type !== 'Identifier') || fn.body.type !== 'BlockStatement' || fn.body.body.length !== 1) return undefined;
+    const loop = fn.body.body[0];
+    if (loop.type !== 'ForStatement' || loop.test || loop.update || loop.init?.type !== 'VariableDeclaration' || loop.body.type !== 'TryStatement') return undefined;
+    const attempt = loop.body, statements = attempt.block.body;
+    if (attempt.finalizer || !attempt.handler || statements.length !== 2 || attempt.handler.body.body.length !== 1) return undefined;
+    const test = statements[0], cmp = test.type === 'IfStatement' ? test.test : undefined;
+    if (test.consequent?.type !== 'BreakStatement' || test.alternate || cmp?.type !== 'BinaryExpression' || !['===', '=='].includes(cmp.operator)) return undefined;
+    const target = numeric(cmp.left), checksum = cmp.right;
+    if (target === undefined) return undefined;
+    const isShuffle = (statement, id) => {
+      const push = statement?.type === 'ExpressionStatement' ? statement.expression : undefined;
+      const shift = push?.arguments?.[0];
+      const method = (call, key) => call?.type === 'CallExpression' && call.callee.type === 'MemberExpression' &&
+        name(call.callee.object) === id && (staticKey(call.callee) ?? evaluate(call.callee.property)) === key;
+      return method(push, 'push') && push.arguments.length === 1 && method(shift, 'shift') && shift.arguments.length === 0;
+    };
+    for (const decl of loop.init.declarations) {
+      const init = decl.init;
+      const id = name(decl.id), provider = init?.type === 'CallExpression' && init.arguments.length === 0 ? name(init.callee) : undefined;
+      if (id && decl === loop.init.declarations.at(-1) &&
+          loop.init.declarations.slice(0, -1).every(d => d.id.type === 'Identifier' && d.init?.type === 'Identifier') &&
+          stringArrays.has(provider) && isShuffle(statements[1], id) && isShuffle(attempt.handler.body.body[0], id))
+        return { provider, target, checksum };
+    }
+    return undefined;
+  };
+  const topLevelCalls = new WeakSet();
+  const executableCalls = [];
+  ancestor(ast, { CallExpression(node, _state, parents) {
+    const enclosing = parents.slice(0, -1);
+    if (enclosing.every((parent, i) => !isFunction(parent) ||
+        (enclosing[i - 1]?.type === 'CallExpression' && enclosing[i - 1].callee === parent))) executableCalls.push(node);
+    if (parents.slice(0, -1).every(parent => ['Program', 'ExpressionStatement', 'UnaryExpression', 'SequenceExpression'].includes(parent.type))) topLevelCalls.add(node);
+  } });
+  const providerUses = new Map();
+  full(ast, node => {
+    if (node.type !== 'Identifier' || !stringArrays.has(name(node))) return;
+    if (!providerUses.has(name(node))) providerUses.set(name(node), []);
+    providerUses.get(name(node)).push(node);
+  });
   for (const id of impure) { const store = stringArrays.get(id); if (store) store.unsolved = true; }
   full(ast, (node) => {
-    if (node.type !== 'CallExpression' || node.callee.type !== 'FunctionExpression' || !node.arguments.length) return;
-    const store = stringArrays.get(name(node.arguments[0]));
+    if (node.type !== 'CallExpression' || node.callee.type !== 'FunctionExpression') return;
+    const compact = !node.arguments.length && topLevelCalls.has(node) ? compactRotation(node) : undefined;
+    const store = stringArrays.get(compact?.provider ?? name(node.arguments[0]));
     if (!store || store.solved) return;
+    if (compact) {
+      const accessorFns = [...accessors].filter(([, entry]) => entry.array === compact.provider).map(([fn]) => fn);
+      const owners = [store.node, node, ...accessorFns];
+      if (executableCalls.some(call => {
+        if (call.end > node.start) return false;
+        const target = evaluate(call.callee);
+        return target?.t === 'fn' && accessorFns.includes(target.node);
+      })) { store.unsolved = true; return; }
+      if ((providerUses.get(compact.provider) ?? []).some(use => !owners.some(owner => owner && use.start >= owner.start && use.end <= owner.end))) {
+        store.unsolved = true;
+        return;
+      }
+    }
+    if (compact && !store.items) {
+      const items = store.elements.map(element => evaluate(element));
+      if (items.some(item => typeof item !== 'string')) { store.unsolved = true; return; }
+      store.items = items;
+      memo.clear();
+    }
+    if (!store.items) return;
     // Only for an array nothing else can have reordered: its name is used where it is declared, by its
     // accessors and by this one call. Otherwise it is left unread, like any rotation that cannot be solved.
     const fixed = store.tried || store.unsolved || !store.literal ? undefined : fixedRotation(node);
@@ -987,9 +1115,9 @@ export function createEvaluator(ast, source) {
       if (fixed.plain) { plumbing.push(node); turned.push(node); } else stats.plumbingKept = true;
       return;
     }
-    const target = node.arguments.length === 2 ? numeric(node.arguments[1]) : undefined;
-    let checksum;
-    if (target !== undefined) {
+    const target = compact?.target ?? (node.arguments.length === 2 ? numeric(node.arguments[1]) : undefined);
+    let checksum = compact?.checksum;
+    if (target !== undefined && !checksum) {
       full(node.callee.body, (inner) => {
         if (checksum || inner.type !== 'TryStatement') return;
         const first = inner.block.body[0];
@@ -1018,7 +1146,8 @@ export function createEvaluator(ast, source) {
     stats.accessorCalls = 0;
     stats.unresolvedAccessorCalls = 0;
     if (!store.solved) return;
-    if (onlyRotates(node.callee)) plumbing.push(node); else stats.plumbingKept = true;
+    if (compact) { plumbing.push(node); stats.plumbingKept = true; }
+    else if (onlyRotates(node.callee)) plumbing.push(node); else stats.plumbingKept = true;
   });
   // A literal array can go from the readable source when its name is used by its accessors and its
   // turning call and by nothing else, since those go too.
@@ -1066,6 +1195,8 @@ export function createEvaluator(ast, source) {
     });
   }
 
+  xorDecoders = findXorDecoders(ast, { string: node => { const result = evaluate(node); return typeof result === 'string' ? result : undefined; }, definitionOf: node => node?.type === 'Identifier' ? soleDefinition(name(node)) : undefined }, bindingOf);
+  memo.clear();
   const value = (node) => evaluate(node);
   return {
     value,
