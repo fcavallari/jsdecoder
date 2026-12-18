@@ -14,7 +14,7 @@ import { analyze } from './analyze.js';
 import { extractScripts } from './html.js';
 import { storedScripts, unescapeStored } from './unwrap.js';
 import { readPhp, startsLikePhp, phpScripts } from './php.js';
-import { validateSource, checkReferrer, DEFAULT_REFERRER } from './validate.js';
+import { validateSource, checkReferrer, checkVariables, DEFAULT_REFERRER } from './validate.js';
 import { GUEST_ENVIRONMENT } from './guest.js';
 
 const DEFAULTS = { timeoutMs: 2000, memoryBytes: 64 * 1024 * 1024, stackBytes: 160 * 1024 };
@@ -99,6 +99,7 @@ export async function emulate(source, options = {}) {
   for (const script of scripts) validateSource(script, options);
   const { timeoutMs, memoryBytes, stackBytes } = { ...DEFAULTS, ...options };
   const referrer = checkReferrer(options.referrer ?? DEFAULT_REFERRER);
+  const variables = checkVariables(options.variables);
   const result = { ran: true, stopped: 'completed', truncated: false, events: [], diagnostics: [] };
   let recorded = 0;
   let instrumented = 0;
@@ -186,7 +187,7 @@ export async function emulate(source, options = {}) {
 
     const setup = evaluate(GUEST_ENVIRONMENT, 'environment.js');
     if (!setup.value) throw new Error('the sandbox environment did not start');
-    const settings = context.newString(JSON.stringify({ referrer }));
+    const settings = context.newString(JSON.stringify({ referrer, variables }));
     const made = context.callFunction(setup.value, context.undefined, record, prepare, settings);
     settings.dispose();
     setup.value.dispose();

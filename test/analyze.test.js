@@ -106,3 +106,12 @@ test('score gives a per-rule explanation and remains capped', () => {
   assert.equal(report.score, 100);
   assert.ok(report.scoreBreakdown.some((item) => item.id === 'remote-code-execution-chain' && item.points === 70));
 });
+
+test('reports dynamically executed code that cannot be recovered', () => {
+  const report = analyze("(function (key) { var code = text.charCodeAt(0) ^ key.charCodeAt(0); try { new Function(code)(); } catch {} })(window.location.hostname);");
+  assert.ok(report.findings.some((finding) => finding.id === 'dynamic-code-execution'));
+  assert.ok(report.findings.some((finding) => finding.id === 'opaque-code'));
+  assert.equal(report.verdict.confidence, 'low');
+  assert.ok(report.verdict.reasons.some((reason) => reason.includes('dynamic execution sink')));
+  assert.ok(!analyze('new Function("return 1")()').findings.some((finding) => finding.id === 'opaque-code'));
+});

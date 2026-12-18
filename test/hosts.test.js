@@ -6,7 +6,7 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { analyzeInSandbox } from '../bin/sandbox-host.js';
 import { formatInWorker } from '../bin/format-host.js';
-import { startSandboxRun, startFormatRun, editorFormatter, referrerOption } from '../web/runs.js';
+import { startSandboxRun, startFormatRun, editorFormatter, referrerOption, watchSandboxSettings } from '../web/runs.js';
 import { emulate, analyzeWithEmulation } from '../src/emulate.js';
 
 const cli = fileURLToPath(new URL('../bin/jsdecoder.js', import.meta.url));
@@ -105,6 +105,19 @@ test('cancelling a sandbox run ends the worker and drops its report', () => {
   assert.deepEqual(log.reports, []);
   assert.deepEqual(log.ended, [['The source changed, so the sandbox run was stopped.', undefined]]);
   assert.equal(log.terminated, 1);
+});
+
+test('changing sandbox settings cancels the run and discards its late report', () => {
+  for (const [surface, action] of [['rows', 'input'], ['rows', 'click'], ['addButton', 'click'], ['referrer', 'input']]) {
+    const { log, worker, cancel } = fakeRun();
+    const inputs = Object.fromEntries(['rows', 'addButton', 'referrer'].map((name) => [name, { addEventListener(type, handler) { this[type] = handler; } }]));
+    watchSandboxSettings({ ...inputs, cancel });
+    inputs[surface][action]({ target: { closest: () => true } });
+    worker.onmessage({ data: { report: { risk: 'high' } } });
+    assert.deepEqual(log.reports, []);
+    assert.match(log.ended[0][0], /settings changed/);
+    assert.equal(log.terminated, 1);
+  }
 });
 
 test('a report for text that is no longer in the box is not shown', () => {

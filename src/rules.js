@@ -106,7 +106,7 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
   const { property, globalObject, browserObject, isCall, isNew, stringPieces, documentAliases } = helpers;
   const found = new Map();
   const layers = [];
-  const stats = { calls: 0, opaqueCalls: 0, tableCalls: 0, identifiers: new Set(), hexIdentifiers: new Set() };
+  const stats = { calls: 0, opaqueCalls: 0, tableCalls: 0, unreadDynamicCode: false, identifiers: new Set(), hexIdentifiers: new Set() };
   const bindings = new WeakMap();
   const assignments = [];
   const firstReassignment = new WeakMap();
@@ -342,7 +342,10 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
     add('dynamic-code-execution', node);
     // eval ignores non-strings. Function coerces its body to text.
     if (sink.code === undefined && node.arguments.length &&
-        (sink.via !== 'eval' || evaluator.value(node.arguments[0]) === UNKNOWN)) stats.unresolvedCode = true;
+        (sink.via !== 'eval' || evaluator.value(node.arguments[0]) === UNKNOWN)) {
+      stats.unresolvedCode = true;
+      stats.unreadDynamicCode = true;
+    }
     if (sink.code !== undefined && sink.code.trim()) layers.push({ via: sink.via, code: sink.code, node });
     if (sink.code !== undefined && /\bdebugger\b/.test(sink.code)) add('anti-debugging', node);
   };
@@ -484,5 +487,5 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
   for (const flow of collectFlows(ast, evaluator, helpers)) add(flow.id, flow.node, flow.detail);
 
   const findings = [...found.values()];
-  return { findings, layers, stats: { unresolvedCode: Boolean(stats.unresolvedCode), calls: stats.calls, opaqueCalls: stats.opaqueCalls, tableCalls: stats.tableCalls, identifiers: stats.identifiers.size, hexIdentifiers: stats.hexIdentifiers.size } };
+  return { findings, layers, stats: { unresolvedCode: Boolean(stats.unresolvedCode), unreadDynamicCode: stats.unreadDynamicCode, calls: stats.calls, opaqueCalls: stats.opaqueCalls, tableCalls: stats.tableCalls, identifiers: stats.identifiers.size, hexIdentifiers: stats.hexIdentifiers.size } };
 }

@@ -242,6 +242,8 @@ export function analyze(given, options = {}) {
         if (!(error instanceof SyntaxError) && !(error instanceof RangeError)) throw error;
       }
       totals.tableCalls += tableCalls;
+      // A hostname-keyed XOR decoder cannot be read without the original site's hostname.
+      if (result.stats.unreadDynamicCode && /\bcharCodeAt\s*\(/.test(chunk.code) && /\^/.test(chunk.code) && /\bhostname\b/.test(chunk.code)) totals.unreadDynamicCode = true;
       if (!isLayer) {
         rewritten.push({ chunk, code: output.code });
         totals.changes += output.changes;
@@ -296,6 +298,7 @@ export function analyze(given, options = {}) {
   const encoder = encoderSignature(source);
   if (!parsed) reasons.push('Part of the source could not be parsed, so no rules ran on it.');
   let opaque = false;
+  if (totals.unreadDynamicCode) { opaque = true; reasons.push('Code passed to a dynamic execution sink could not be recovered, so its behavior is unknown.'); }
   if (totals.unresolvedLookups > 0) { opaque = true; reasons.push('Strings are hidden behind lookups that could not be resolved.'); }
   if (totals.hexIdentifiers >= 4 && totals.hexIdentifiers / Math.max(1, totals.identifiers) >= 0.3 && totals.opaqueCalls > 0) {
     opaque = true;

@@ -5,6 +5,27 @@ const DEFAULT_MAX_SOURCE_BYTES = 2 * 1024 * 1024;
 /** The page a sandboxed visit claims to come from, unless the caller names another. */
 export const DEFAULT_REFERRER = 'https://www.google.com/';
 
+/** Values supplied for names in the emulated browser. Values are always strings. */
+export function checkVariables(entries = []) {
+  if (!Array.isArray(entries) || entries.length > 100) throw new TypeError('Variables must be a list of at most 100 name/value pairs');
+  const seen = new Set();
+  return entries.map((entry) => {
+    if (!entry || typeof entry.name !== 'string' || typeof entry.value !== 'string' || entry.value.length > 8192 ||
+        !/^[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*){0,8}$/.test(entry.name) ||
+        entry.name.split('.').some((part) => ['__proto__', 'prototype', 'constructor'].includes(part))) throw new TypeError('Invalid variable name or value');
+    const name = entry.name.replace(/^(?:window|self|globalThis)\./, '');
+    const parts = name.split('.');
+    if (['location', 'document', 'navigator'].includes(parts[0]) && parts.length !== 2) throw new TypeError('Browser variables must name a direct property');
+    if (['window', 'self', 'globalThis'].includes(parts[0])) throw new TypeError('Invalid global variable');
+    if (seen.has(name)) throw new TypeError(`Duplicate variable: ${name}`);
+    for (const existing of seen) {
+      if (name.startsWith(existing + '.') || existing.startsWith(name + '.')) throw new TypeError(`Conflicting variables: ${existing} and ${name}`);
+    }
+    seen.add(name);
+    return { name, value: entry.value };
+  });
+}
+
 /** A referrer is an http(s) address, or empty for a visit that came from nowhere. Returns it normalised. */
 export function checkReferrer(value) {
   if (value === '') return value;

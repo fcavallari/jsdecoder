@@ -5,6 +5,9 @@ export const GUEST_ENVIRONMENT = String.raw`
 (function (record, instrument, settings) {
   var G = globalThis;
   var CONFIG = JSON.parse(settings); // chosen by the host: where the pretend visit came from
+  var overrides = Object.create(null);
+  CONFIG.variables.forEach(function (entry) { overrides[entry.name] = entry.value; });
+  function override(name) { return Object.prototype.hasOwnProperty.call(overrides, name); }
   var MARK = { cookie: '__JSD_COOKIE__', storage: '__JSD_STORAGE__', form: '__JSD_FORM__', clipboard: '__JSD_CLIPBOARD__', keys: '__JSD_KEY__' };
   var encoded = []; // Base64 of marked text, so a value is still recognised after btoa
   var tasks = [];
@@ -110,8 +113,9 @@ export const GUEST_ENVIRONMENT = String.raw`
   var href = 'https://shop.example.org/checkout';
   var location = new Proxy({}, {
     get: function (t, key) {
+      if (typeof key === 'string' && override('location.' + key)) return overrides['location.' + key];
       if (key === 'href') return href;
-      if (key === 'toString' || key === Symbol.toPrimitive) return function () { return href; };
+      if (key === 'toString' || key === Symbol.toPrimitive) return function () { return override('location.href') ? overrides['location.href'] : href; };
       if (key === 'assign' || key === 'replace') return function (url) { emit('redirect', { url: text(url), sensitive: sensitive(url) }); };
       if (key === 'reload') return function () {};
       return typeof key === 'symbol' ? undefined : place[key];
@@ -129,6 +133,7 @@ export const GUEST_ENVIRONMENT = String.raw`
   var documentBase = anything(true);
   var document = new Proxy(function () {}, {
     get: function (t, key) {
+      if (typeof key === 'string' && override('document.' + key)) return overrides['document.' + key];
       if (key === 'cookie') return 'session=' + MARK.cookie;
       if (key === 'write' || key === 'writeln') return function () { emit('document.write', { html: Array.prototype.map.call(arguments, text).join('') }); };
       if (key === 'createElement') return function (tag) { return tagged(text(tag).toLowerCase()); };
@@ -153,6 +158,7 @@ export const GUEST_ENVIRONMENT = String.raw`
   var navigatorBase = anything(false);
   var navigator = new Proxy({}, {
     get: function (t, key) {
+      if (typeof key === 'string' && override('navigator.' + key)) return overrides['navigator.' + key];
       var known = {
         userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
         platform: 'Win32', language: 'en-US', languages: ['en-US', 'en'], vendor: 'Google Inc.', webdriver: false,
@@ -294,6 +300,19 @@ export const GUEST_ENVIRONMENT = String.raw`
     try { Object.defineProperty(G, name, { value: globals[name], writable: true, configurable: true, enumerable: false }); } catch (e) {}
   }
   defineLocation(G);
+  // Add ordinary global variables and properties to the pretend environment only.
+  CONFIG.variables.forEach(function (entry) {
+    var parts = entry.name.split('.');
+    if (['location', 'document', 'navigator'].indexOf(parts[0]) !== -1) return;
+    var target = G;
+    for (var i = 0; i < parts.length - 1; i++) {
+      if (target[parts[i]] == null) target[parts[i]] = {};
+      target = target[parts[i]];
+      if (typeof target !== 'object' && typeof target !== 'function') throw new Error('Cannot set variable ' + entry.name);
+    }
+    target[parts[parts.length - 1]] = entry.value;
+    if (target[parts[parts.length - 1]] !== entry.value) throw new Error('Cannot set variable ' + entry.name);
+  });
   // A bare "onload = handler" assigns to the global object itself, so these are properties that queue what they are given.
   var handlers = {};
   ['onload', 'onerror', 'onmessage', 'onclick', 'onkeydown', 'onkeyup', 'onkeypress', 'onsubmit', 'onfocus', 'onblur', 'onscroll',
