@@ -5,92 +5,99 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>JSDecoder — Static JavaScript analysis</title>
     <meta name="description" content="Analyze suspicious JavaScript locally in your browser. Nothing is uploaded, and code runs only on request, inside a sandboxed interpreter." />
-    <meta name="theme-color" content="#0f1f10" />
+    <meta name="theme-color" content="#f2f4f3" />
     <script type="module" src="/main.js"></script>
   </head>
   <body>
     <main id="top">
-      <section class="board first" aria-label="JSDecoder">
-        <header class="tile name">
-          <nav aria-label="Sections">
-            <a href="#signals">Signals</a>
-            <a href="#how">Method</a>
-            <a href="#terminal">Terminal</a>
-            <a href="https://github.com/fcavallari/jsdecoder">GitHub</a>
-          </nav>
-          <h1>JSDecoder</h1>
-        </header>
+      <header class="name">
+        <h1>JSDecoder</h1>
+        <nav aria-label="Sections">
+          <a href="#signals">Signals</a>
+          <a href="#how">Method</a>
+          <a href="#terminal">Terminal</a>
+          <a href="https://github.com/fcavallari/jsdecoder">GitHub</a>
+        </nav>
+      </header>
 
-        <div class="tile statement">
-          <p>Analyze suspicious code</p>
-          <div class="note">
-            <p>Static analysis runs locally in your browser. Emulation is optional and runs in a sandbox.</p>          </div>
-        </div>
+      <div class="statement">
+        <p>Analyze suspicious code</p>
+        <p class="note">Runs locally in your browser. Nothing is uploaded.</p>
+      </div>
 
+      <!-- The code and the answer sit side by side; the rest of the evidence follows below. -->
+      <div class="workspace">
         <section id="analyze" class="tile source" aria-labelledby="source-title">
-          <div class="source-inner">
-            <div class="source-head">
-              <h2 id="source-title">Suspicious source</h2>
-              <span id="status" role="status">Ready</span>
-            </div>
-            <div class="editor">
-              <textarea id="source" spellcheck="false" autocapitalize="off" autocomplete="off" aria-label="JavaScript or HTML source" placeholder="Paste JavaScript, an HTML page, a PHP file or a javascript: URL, or drop a file here"></textarea>
-              <span class="scan" aria-hidden="true"></span>
-            </div>
-            <div class="actions">
-              <button id="analyze-button" class="primary" type="button">Analyze</button>
-              <button id="emulate-button" class="quiet" type="button">Emulate</button>
-              <button id="file-button" class="quiet" type="button">Open a file</button>
-              <input id="file-input" type="file" hidden accept=".js,.mjs,.cjs,.html,.htm,.php,.txt,text/*" />
-              <select id="sample-select" class="quiet" aria-label="Load a sample">
-                <option value="">Load a sample</option>
-                <option value="backdoor">WebSocket backdoor</option>
-                <option value="skimmer">Checkout skimmer</option>
-                <option value="string-array">Obfuscated string array</option>
-                <option value="injected-page">Injected HTML page</option>
-                <option value="clipper">Clipboard hijacker</option>
-                <option value="runtime-key">Run-time keyed loader</option>
-              </select>
-              <button id="format-button" class="quiet" type="button">Format</button>
-              <button id="clear-button" class="quiet" type="button">Clear</button>
-              <small>Up to 2 MiB. Analyze only reads the text. Emulate also runs it, inside a sandboxed interpreter.</small>
-            </div>
-            <details class="variables">
-              <summary>Sandbox settings <span class="variables-optional">Optional · used by Emulate</span></summary>
-              <div class="variables-content">
-                <div class="variable-referrer">
-                  <label for="referrer">Referrer</label>
-                  <input id="referrer" type="text" inputmode="url" spellcheck="false" autocomplete="off" placeholder="https://www.google.com/" aria-describedby="referrer-help" />
-                  <p id="referrer-help">The page the visit comes from. Leave blank for Google or enter <code>none</code> for a direct visit.</p>
-                </div>
-                <div class="variable-heading"><h3>Variables</h3><p>Set values the script expects, such as the site hostname. Values are text.</p></div>
-                <div id="variable-rows"></div>
-                <button id="add-variable" class="variable-add" type="button">+ Add variable</button>
+          <div class="source-head">
+            <h2 id="source-title">Suspicious source</h2>
+            <span id="status" role="status">Ready</span>
+          </div>
+          <div class="source-tools">
+            <button id="file-button" class="quiet" type="button">Open file</button>
+            <input id="file-input" type="file" hidden accept=".js,.mjs,.cjs,.html,.htm,.php,.txt,text/*" />
+            <select id="sample-select" class="quiet" aria-label="Load a sample">
+              <option value="">Samples</option>
+              <option value="backdoor">WebSocket backdoor</option>
+              <option value="skimmer">Checkout skimmer</option>
+              <option value="string-array">Obfuscated string array</option>
+              <option value="injected-page">Injected HTML page</option>
+              <option value="clipper">Clipboard hijacker</option>
+              <option value="runtime-key">Run-time keyed loader</option>
+            </select>
+            <button id="format-button" class="plain" type="button">Format</button>
+            <button id="clear-button" class="plain" type="button">Clear</button>
+          </div>
+          <div class="editor">
+            <textarea id="source" spellcheck="false" autocapitalize="off" autocomplete="off" aria-label="JavaScript or HTML source" placeholder="Paste JavaScript, an HTML page, a PHP file or a javascript: URL, or drop a file here"></textarea>
+            <span class="scan" aria-hidden="true"></span>
+          </div>
+          <div class="actions">
+            <button id="analyze-button" class="primary" type="button">Analyze</button>
+            <button id="emulate-button" class="second" type="button">Emulate</button>
+            <small>Up to 2 MiB. Analyze only reads the text. Emulate also runs it, inside a sandboxed interpreter.</small>
+          </div>
+          <details class="variables">
+            <summary>Sandbox settings <span class="variables-optional">Optional, for Emulate</span></summary>
+            <div class="variables-content">
+              <div class="variable-referrer">
+                <label for="referrer">Referrer</label>
+                <input id="referrer" type="text" inputmode="url" spellcheck="false" autocomplete="off" placeholder="https://www.google.com/" aria-describedby="referrer-help" />
+                <p id="referrer-help">The page the visit comes from. Leave blank for Google or enter <code>none</code> for a direct visit.</p>
               </div>
-            </details>
-          </div>
+              <div class="variable-heading"><h3>Variables</h3><p>Set values the script expects, such as the site hostname. Values are text.</p></div>
+              <div id="variable-rows"></div>
+              <button id="add-variable" class="variable-add" type="button">+ Add variable</button>
+            </div>
+          </details>
         </section>
-      </section>
 
-      <section id="result" class="board results" aria-label="Report">
-        <article class="tile risk" data-level="none">
-          <h3>Risk</h3>
-          <strong id="risk">No report yet</strong>
-          <p><span id="score" class="num"></span><span id="score-note"></span></p>
-          <p id="confidence"></p>
-          <div id="report-actions" class="tools" hidden>
-            <button id="download-report" class="tool" type="button">Download report</button>
-            <button id="share-report" class="tool" type="button">Copy share link</button>
+        <section id="result" class="results answer" aria-label="Report">
+          <div id="stale-note" class="stale-note" hidden>
+            <p>The code changed. This report describes the previous version.</p>
+            <button id="reanalyze-button" class="second" type="button">Analyze again</button>
           </div>
-        </article>
 
-        <article class="tile findings">
-          <div class="tile-head"><h3>Findings</h3><span id="findings-count" class="num"></span></div>
-          <ul id="findings"></ul>
-        </article>
+          <article class="tile risk" data-level="none">
+            <h2>Risk</h2>
+            <strong id="risk">No report yet</strong>
+            <p class="risk-score"><span id="score" class="num"></span><span id="score-note"></span></p>
+            <p id="confidence"></p>
+            <div id="report-actions" class="tools" hidden>
+              <button id="download-report" class="tool" type="button">Download report</button>
+              <button id="share-report" class="tool" type="button">Copy share link</button>
+            </div>
+          </article>
 
+          <article class="tile findings">
+            <div class="tile-head"><h2>Findings</h2><span id="findings-count" class="num"></span></div>
+            <ul id="findings"></ul>
+          </article>
+        </section>
+      </div>
+
+      <section class="results evidence" aria-label="Evidence">
         <article class="tile readable">
-          <div class="tile-head"><h3>Readable source</h3><span id="readable-count" class="num"></span></div>
+          <div class="tile-head"><h2>Readable source</h2><span id="readable-count" class="num"></span></div>
           <div id="readable"></div>
           <div id="readable-tools" class="tools" hidden>
             <button id="copy-readable" class="tool" type="button">Copy</button>
@@ -98,7 +105,7 @@
         </article>
 
         <article class="tile indicators">
-          <div class="tile-head"><h3>Indicators</h3><span id="indicators-count" class="num"></span></div>
+          <div class="tile-head"><h2>Indicators</h2><span id="indicators-count" class="num"></span></div>
           <div id="indicators"></div>
           <div id="indicator-tools" class="tools" hidden>
             <label class="check"><input id="defang" type="checkbox" /> Defang</label>
@@ -108,7 +115,7 @@
         </article>
 
         <article class="tile decoded">
-          <div class="tile-head"><h3>Decoded strings</h3><span id="decoded-count" class="num"></span></div>
+          <div class="tile-head"><h2>Decoded strings</h2><span id="decoded-count" class="num"></span></div>
           <div id="decoded"></div>
         </article>
       </section>
@@ -120,54 +127,21 @@
         <h2>How it decides</h2>
         <p>Your report ends above. From here down is the manual: what gets scored, every rule, and how a script is read.</p>
       </div>
-      <section id="signals" class="mosaic" aria-labelledby="signals-title">
-        <div class="tile m-head"><h2 id="signals-title">Signals, one score</h2><p>Each finding adds its points once. The total stops at 100.</p></div>
-
-        <article class="tile">
-          <div class="cap"><b>Remote code execution chain <span class="num">+70</span></b><span>A WebSocket message callback that calls an execution sink, inline or through a named handler. The only critical signal.</span></div>
-        </article>
-
-        <article class="tile">
-          <div class="cap"><b>Dynamic code execution <span class="num">+25</span></b><span>eval, Function and string timers, aliased or spelled out of pieces.</span></div>
-        </article>
-
-        <article class="tile">
-          <div class="cap"><b>Dynamic script source <span class="num">+15</span></b><span>A script element fed a computed URL.</span></div>
-        </article>
-
-        <article class="tile">
-          <div class="cap"><b>WebSocket connection <span class="num">+15</span></b><span>Every new WebSocket, with its endpoint listed under indicators.</span></div>
-        </article>
-
-        <article class="tile">
-          <div class="cap"><b>Browser data access <span class="num">+15</span></b><span>Cookies, localStorage and sessionStorage.</span></div>
-        </article>
-
-        <article class="tile">
-          <div class="cap"><b>Network request <span class="num">+10</span></b><span>fetch, XMLHttpRequest and sendBeacon.</span></div>
-        </article>
-
-        <article class="tile">
-          <div class="cap"><b>Obfuscated content <span class="num">+10</span></b><span>Base64, escape-heavy literals and character-code strings. Printable Base64, hex and percent-encoded text is decoded for you.</span></div>
-        </article>
-      </section>
-
-      <section class="board catalogue" aria-labelledby="catalogue-title">
-        <div class="tile rules">
-          <h2 id="catalogue-title">Every rule</h2>
-          <div id="rule-list"></div>
-        </div>
+      <section id="signals" class="tile rules" aria-labelledby="signals-title">
+        <h2 id="signals-title">Signals, one score</h2>
+        <p>Each finding adds its points once. The total stops at 100.</p>
+        <div id="rule-list"></div>
       </section>
 
       <section id="how" class="grow" aria-labelledby="how-title">
         <h2 id="how-title">Parse, fold, match, score</h2>
 
-        <div class="stage s1">
+        <div class="stage">
           <div class="tile">
             <pre><code>eval(payload);</code></pre>
           </div>
           <h3>Read as text</h3>
-          <p>The source is a string of at most 2 MiB. Your browser never imports, evaluates or runs it.</p>
+          <p>The source is a string of at most 2 MiB. Analyze never imports, evaluates or runs it.</p>
         </div>
 
         <div class="stage">
@@ -196,9 +170,9 @@
         </div>
       </section>
 
-      <section id="terminal" class="board close" aria-labelledby="terminal-title">
+      <section id="terminal" class="close" aria-labelledby="terminal-title">
         <div class="tile cli">
-          <h2 id="terminal-title">terminal</h2>
+          <h2 id="terminal-title">Terminal</h2>
           <details open name="cli">
             <summary>Analyze</summary>
             <dl>
