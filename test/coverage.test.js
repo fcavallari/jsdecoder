@@ -54,6 +54,77 @@ test('invalid layers lower confidence without marking the outer script malformed
   assert.match(report.metadata.diagnostics.join(), /layer could not be parsed/);
 });
 
+test('decoded layers contribute indicators from their original and rewritten code', async () => {
+  const payload = 'const host = "https://" + "metrics.example.test" + "/ping"; ' +
+    'const unused = false ? "https://original.example.test/read" : "skip";';
+  const report = analyze(`eval(atob("${Buffer.from(payload).toString('base64')}"))`);
+  const [layer] = report.deobfuscated.layers;
+  assert.equal(layer.originalCode, payload);
+  assert.match(layer.code, /"https:\/\/metrics\.example\.test\/ping"/);
+  assert.doesNotMatch(layer.code, /original\.example\.test/);
+  assert.ok(report.indicators.urls.includes('https://metrics.example.test/ping'));
+  assert.ok(report.indicators.urls.includes('https://original.example.test/read'));
+  const formatted = await formatReadable(report.deobfuscated, report.input.kind);
+  assert.equal(formatted.layers[0].originalCode, payload);
+  assert.deepEqual(formatted.layers[0].origins, layer.origins);
+});
+
+test('approximate origins distinguish multiple calls in one extracted or rewritten script', () => {
+  const handler = `<button onclick="eval(&quot;console.info(1)&quot;);eval(&quot;console.info(1)&quot;)">Run</button>`;
+  const wrapper = 'var t = { abcde: function(f, x) { return f(x); } }; ' +
+    't.abcde(eval, "console.info(1)"); t.abcde(eval, "console.info(1)");';
+  for (const [source, pass, parentLayer] of [[handler, 0], [wrapper, 1], [`eval(${JSON.stringify(wrapper)})`, 1, 1]]) {
+    const { origins } = analyze(source).deobfuscated.layers.at(-1);
+    assert.equal(origins.length, 2);
+    assert.ok(origins.every((origin) => origin.approximate && origin.site.pass === pass && origin.parentLayer === parentLayer));
+    assert.notEqual(origins[0].site.start, origins[1].site.start);
+  }
+});
+
+test('identical scripts in an encoded srcdoc retain separate approximate origins', () => {
+  const script = '&lt;script&gt;eval(&quot;console.info(1)&quot;)&lt;/script&gt;';
+  const [layer] = analyze(`<iframe srcdoc="${script}${script}"></iframe>`).deobfuscated.layers;
+  assert.deepEqual(layer.origins.map(({ site }) => site.script), [1, 2]);
+  assert.ok(layer.origins.every(({ approximate }) => approximate));
+});
+
+test('the origin limit does not consume the budget for distinct decoded layers', () => {
+  const repeated = 'eval("console.info(1)");\n';
+  const source = repeated.repeat(1001) + 'eval("console.info(2)");';
+  const report = analyze(source);
+  assert.equal(report.deobfuscated.layers.length, 2);
+  assert.equal(report.deobfuscated.layers[0].origins.length, 1000);
+  assert.equal(report.deobfuscated.layers[1].origins[0].line, 1002);
+  assert.match(report.verdict.reasons.join(), /origin limit/);
+});
+
+test('identical decoded code keeps distinct source origins and a shared layer ID', () => {
+  const payload = JSON.stringify('fetch("https://metrics.example.test/ping")');
+  const first = `eval(${payload})`;
+  const second = `setTimeout(${payload}, 0)`;
+  const source = `<script>${first}; ${second};</script>\n<script>${first};</script>`;
+  const report = analyze(source);
+  const [layer] = report.deobfuscated.layers;
+  assert.equal(report.deobfuscated.layers.length, 1);
+  assert.deepEqual(layer.origins.map(({ via, line, start, end }) => [via, line, source.slice(start, end)]), [
+    ['eval', 1, first], ['setTimeout', 1, second], ['eval', 2, first],
+  ]);
+  const [finding] = report.findings.find(({ id }) => id === 'network-request').evidence.occurrences;
+  assert.equal(finding.layerId, layer.id);
+});
+
+test('nested layers retain their call sites in the original parent layer', () => {
+  const payload = `eval("console.info('ready')")`;
+  const parent = `${payload};\n${payload};`;
+  const outer = `eval(${JSON.stringify(parent)})`;
+  const [layer, nested] = analyze(`${outer};\n${outer};`).deobfuscated.layers;
+  assert.equal(layer.origins.length, 2);
+  assert.equal(nested.depth, 2);
+  assert.deepEqual(nested.origins.map(({ parentLayer, start, end }) => [
+    parentLayer, start, layer.originalCode.slice(start, end),
+  ]), [[layer.id, 0, payload], [layer.id, payload.length + 2, payload]]);
+});
+
 test('literal decoders preserve encoding and offsets and share output limits', () => {
   const source = '["48656c6c6f","%E2%82%AC","SGVsbG8","SGVsbG8_","YSgp"]';
   const { decodedStrings } = decodeStaticStrings(source);
