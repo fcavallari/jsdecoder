@@ -1,6 +1,7 @@
 // Rewrites source text so that everything the evaluator could fold is shown as the value it folds to.
 // Works by splicing literals into the original text, so untouched code keeps its exact shape.
 import { UNKNOWN } from './fold.js';
+import { directiveBoundary } from './parse.js';
 
 const MAX_INLINE = 4096;
 const FOLDABLE = new Set([
@@ -104,6 +105,7 @@ export function rewrite(ast, source, evaluator) {
   const effects = createEffects(evaluator);
   const edits = [];
   const removable = [];
+  const boundaries = new Map();
   const plumbing = new Set(evaluator.plumbing);
 
   const candidate = (node, parent, key) => {
@@ -125,7 +127,7 @@ export function rewrite(ast, source, evaluator) {
   let incomplete = false;
   const BLOCKS = new Set(['Program', 'BlockStatement', 'StaticBlock', 'SwitchCase']);
   const removeStatement = (node, parent) => {
-    if (!parent || BLOCKS.has(parent.type)) removable.push({ start: node.start, end: node.end, text: '' });
+    if (!parent || BLOCKS.has(parent.type)) removable.push({ start: node.start, end: node.end, text: boundaries.get(node) ?? '' });
     else if (/^Export/.test(parent.type)) incomplete = true;
     else removable.push({ start: node.start, end: node.end, text: ';' });
   };
@@ -144,12 +146,14 @@ export function rewrite(ast, source, evaluator) {
 
   // Marks the droppable entries of a comma-separated list for removal, each with one comma, and returns
   // the entries that are left to read. An entry is kept when taking it out could unbalance the text.
-  const dropFromList = (items, drop) => {
+  const dropFromList = (items, drop, protectDirective = false) => {
     const kept = [];
     const first = items.findIndex((item) => !drop(item));
     if (first < 0) return kept;
+    // Keep the comma operator if removing plumbing could expose a lone string as a directive.
+    const prefix = protectDirective && items.every((item, index) => index === first || drop(item)) ? '0, ' : '';
     const leading = items.slice(0, first).every((item, index) => commaOnly(item, items[index + 1]));
-    if (first > 0 && leading) removable.push({ start: items[0].start, end: items[first].start, text: '' });
+    if (leading && (first > 0 || prefix)) removable.push({ start: items[0].start, end: items[first].start, text: prefix });
     else if (first > 0) incomplete = true;
     for (let index = first; index < items.length; index++) {
       if (!drop(items[index])) kept.push(items[index]);
@@ -164,6 +168,8 @@ export function rewrite(ast, source, evaluator) {
   // `used` is false for an expression kept only for what it does: its value need not be shown.
   const visit = (node, parent, key, used = true) => {
     if (!node || typeof node.type !== 'string') return;
+    const boundary = directiveBoundary(node, source);
+    if (boundary) boundaries.set(boundary.statement, boundary.separator);
     if (plumbing.has(node)) {
       // A declaration can be taken out whole. An expression can only go with its statement or from a comma list.
       if (node.type === 'FunctionDeclaration') removeStatement(node, parent); else incomplete = true;
@@ -176,7 +182,7 @@ export function rewrite(ast, source, evaluator) {
     // (rotate(array, 0x1234), payload()): the rotation call goes, the payload beside it stays and is read.
     if (node.type === 'SequenceExpression' && node.expressions.some(isPlumbing)) {
       if (node.expressions.every(isPlumbing)) { incomplete = true; return; }
-      for (const item of dropFromList(node.expressions, isPlumbing)) visit(item, node, 'expressions');
+      for (const item of dropFromList(node.expressions, isPlumbing, boundaries.has(parent) && node.start === parent.start)) visit(item, node, 'expressions');
       return;
     }
     if (node.type === 'VariableDeclaration' && parent?.type !== 'ForStatement' && node.declarations.some(isAccessorAlias)) {
@@ -188,7 +194,12 @@ export function rewrite(ast, source, evaluator) {
     let kept = text !== undefined ? effects.list(node) : undefined;
     if (parent?.type === 'ExpressionStatement' || (parent?.type === 'SequenceExpression' && node !== parent.expressions.at(-1))) used = false;
     if (kept?.[0] === node && !used) kept = undefined;
-    if (kept && !kept.length) { edits.push({ start: node.start, end: node.end, text }); return; }
+    if (kept && !kept.length) {
+      // A bare string at the end of a directive prologue would extend it.
+      const replacement = boundaries.has(parent) && text.startsWith('"') ? `(${text})` : text;
+      edits.push({ start: node.start, end: node.end, text: replacement });
+      return;
+    }
     if (kept) {
       // atob("aGk=", send()) becomes (send(), "hi"): the text around each kept part is replaced.
       let from = node.start;
@@ -281,5 +292,5 @@ export function rewrite(ast, source, evaluator) {
     changes++;
   }
   put(source.slice(cursor));
-  return { code: changes ? pieces.join('').replace(/^[\s;]+/, '') : source, changes };
+  return { code: changes ? pieces.join('').trimStart() : source, changes };
 }

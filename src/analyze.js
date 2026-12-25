@@ -1,4 +1,4 @@
-import { parseProgram } from './parse.js';
+import { parseModule, parseProgram, parseScript } from './parse.js';
 import { createReport, addFinding } from './report.js';
 import { validateSource } from './validate.js';
 import { extractIndicators } from './indicators.js';
@@ -219,6 +219,16 @@ export function analyzeSync(given, options = {}, captureDecryptionContext = fals
       continue;
     }
 
+    const lax = isLayer || Boolean(chunk.body);
+    const parseRewrite = (code, tree) => {
+      try {
+        return tree.sourceType === 'script' ? parseScript(code, lax) : parseModule(code, lax);
+      } catch (error) {
+        if (!(error instanceof SyntaxError) && !(error instanceof RangeError)) throw error;
+        totals.rejectedRewrite = true;
+        return undefined;
+      }
+    };
     // Reads one text: runs the rules on it, folds it, and queues the code it hands to eval and the like.
     // `known` names findings already reported for the same script, which a second reading must not repeat.
     const study = (tree, code, exact, known) => {
@@ -230,38 +240,42 @@ export function analyzeSync(given, options = {}, captureDecryptionContext = fals
       };
       const result = collectFindings(tree, code, evaluator, locate, { concealed });
       for (const finding of result.findings) if (!known?.has(finding.id)) mergeFinding(finding, chunk.depth);
-      const output = rewrite(tree, code, evaluator);
+      const folded = rewrite(tree, code, evaluator);
+      const foldedTree = folded.changes ? parseRewrite(folded.code, tree) : tree;
+      const output = foldedTree ? folded : { code, changes: 0 };
       totals.unresolvedLookups += evaluator.stats.unresolvedAccessorCalls + evaluator.stats.unreadArrays;
       totals.exhausted ||= evaluator.stats.exhausted;
       totals.unresolvedCode ||= result.stats.unresolvedCode;
-      return { result, output, locate };
+      return { result, output, outputTree: foldedTree ?? tree, locate };
     };
 
     try {
       const twin = !isLayer && chunk.pair ? pairs.get(chunk.pair) : undefined;
       const first = study(ast, chunk.code, chunk.exact, twin?.found);
       if (twin) { twin.read = true; for (const finding of first.result.findings) twin.found.add(finding.id); }
-      let { result, output, locate } = first;
+      let { result, output, outputTree, locate } = first;
       let tableCalls = result.stats.tableCalls;
       // Control-flow flattening is undone in the folded text, which is then read again: the calls it
       // hid are plain calls there. The first reading keeps the exact positions of what it found.
       // One table is often written in terms of another, so this is repeated while it still changes the text.
       try {
         const known = new Set(result.findings.map((finding) => finding.id));
-        const lax = isLayer || Boolean(chunk.body);
         for (let round = 0; round < MAX_UNFLATTEN_ROUNDS; round++) {
-          const flat = unflatten(parseProgram(output.code, lax), output.code);
+          const flat = unflatten(outputTree, output.code);
           if (!flat.changes) break;
-          const again = study(parseProgram(flat.code, lax), flat.code, false, known);
+          const flatTree = parseRewrite(flat.code, outputTree);
+          if (!flatTree) break;
+          const again = study(flatTree, flat.code, false, known);
           for (const finding of again.result.findings) known.add(finding.id);
           output = { code: again.output.code, changes: output.changes + flat.changes + again.output.changes };
+          outputTree = again.outputTree;
           tableCalls = again.result.stats.tableCalls;
           // A sink only the later reading sees may be given code that could not be read.
           const stats = { ...result.stats, unreadDynamicCode: result.stats.unreadDynamicCode || again.result.stats.unreadDynamicCode };
           result = { ...result, stats, layers: [...result.layers.map((layer) => ({ ...layer, at: layer.at ?? locate(layer.node) })), ...again.result.layers.map((layer) => ({ ...layer, at: again.locate(layer.node) }))] };
         }
       } catch (error) {
-        // Folded text that no longer parses is shown as it is and not read again.
+        // If a later analysis cannot finish, keep the last validated output.
         if (!(error instanceof SyntaxError) && !(error instanceof RangeError)) throw error;
       }
       totals.tableCalls += tableCalls;
@@ -297,6 +311,9 @@ export function analyzeSync(given, options = {}, captureDecryptionContext = fals
     }
   }
   report.metadata.parsed = parsed;
+  if (totals.rejectedRewrite) {
+    report.metadata.diagnostics.push('A rewrite was discarded because its output could not be parsed. The last valid code was kept.');
+  }
 
   // Keep real boundaries. A comment inside a script can look exactly like our display header.
   let deobfuscatedCode = rewritten[0]?.code ?? source;

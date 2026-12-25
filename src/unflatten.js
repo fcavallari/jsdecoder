@@ -8,6 +8,8 @@
 // use of its name is a plain read of one of its keys, and nothing in its scope can reach it by other
 // means. A loop is only straightened when it has exactly the shape above. Everything else is left as it is.
 
+import { directiveBoundary } from './parse.js';
+
 const SKIP = new Set(['type', 'start', 'end', 'loc', 'range']);
 const KEY = /^[A-Za-z]{5}$/;
 const WORD = /^[\w$]$/;
@@ -101,6 +103,7 @@ function rewriteFlattened(ast, source) {
   const parents = new Map(); // node -> [parent, key]
   const named = new Map(); // name -> every identifier node spelled that way
   const previous = new Map(); // expression statement -> the statement before it in its list
+  const boundaries = new Map();
   const candidates = [];
   const loopNodes = [];
   const barriers = []; // direct eval and with: code inside their function can reach any local by name
@@ -108,6 +111,8 @@ function rewriteFlattened(ast, source) {
 
   const walk = (node, parent, key) => {
     parents.set(node, [parent, key]);
+    const boundary = directiveBoundary(node, source);
+    if (boundary) boundaries.set(boundary.statement, boundary.separator);
     if (node.type === 'Identifier') {
       let list = named.get(node.name);
       if (!list) named.set(node.name, list = []);
@@ -347,7 +352,8 @@ function rewriteFlattened(ast, source) {
     if (text !== undefined) {
       const [parent, key] = parents.get(node);
       const open = uses.has(node) || atomic(node) || OPEN_SLOTS.has(`${parent.type}:${key}`);
-      const shown = open ? text : `(${text})`;
+      const mayBecomeDirective = boundaries.has(parent) && /^["']/.test(text);
+      const shown = open && !mayBecomeDirective ? text : `(${text})`;
       edits.push({ start: node.start, end: node.end, text: shown.startsWith('(') && needsSemicolon(node) ? `;${shown}` : shown });
       changes++;
       return;
@@ -355,7 +361,10 @@ function rewriteFlattened(ast, source) {
     if (node.type === 'VariableDeclaration' && node.declarations.some((declarator) => dropped.has(declarator))) {
       const kept = node.declarations.filter((declarator) => !dropped.has(declarator));
       changes++;
-      if (!kept.length) { edits.push({ start: node.start, end: node.end, text: '' }); return; }
+      if (!kept.length) {
+        edits.push({ start: node.start, end: node.end, text: boundaries.get(node) ?? '' });
+        return;
+      }
       const last = node.declarations[node.declarations.length - 1];
       edits.push({ start: node.start, end: node.end, text: source.slice(node.start, node.declarations[0].start) + kept.map(write).join(',') + source.slice(last.end, node.end) });
       return;
