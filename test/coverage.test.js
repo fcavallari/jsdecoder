@@ -3,6 +3,48 @@ import assert from 'node:assert/strict';
 import { analyzeSync as analyze, beautify, decodeStaticStrings, formatReadable } from '../src/index.js';
 import { formatInWorker } from '../bin/format-host.js';
 
+test('external scripts limit confidence without changing the parse result or inline findings', () => {
+  const external = '<script type="module" src="/assets/app.js"></script>';
+  const externalOnly = analyze(external);
+  assert.equal(externalOnly.metadata.parsed, true);
+  assert.equal(externalOnly.risk, 'none');
+  assert.equal(externalOnly.verdict.confidence, 'medium');
+  assert.deepEqual(externalOnly.input.externalScripts, ['/assets/app.js']);
+  assert.match(externalOnly.verdict.reasons.join(), /external script contents were not analyzed/i);
+
+  const mixed = analyze(`${external}<script>fetch("https://example.test/status")</script>${external}`);
+  assert.equal(mixed.metadata.parsed, true);
+  assert.equal(mixed.verdict.confidence, 'medium');
+  assert.deepEqual(mixed.input.externalScripts, ['/assets/app.js']);
+  assert.ok(mixed.findings.some(({ id }) => id === 'network-request'));
+
+  const broken = analyze(`${external}<script>let = (</script>`);
+  assert.equal(broken.metadata.parsed, false);
+  assert.equal(broken.verdict.confidence, 'low');
+  assert.match(broken.verdict.reasons.join(), /external script contents were not analyzed/i);
+});
+
+test('non-executable script data does not limit confidence as an external script', () => {
+  const report = analyze('<script type="application/json" src="/settings.json"></script><script>const ready = true;</script>');
+  assert.deepEqual(report.input.externalScripts, []);
+  assert.equal(report.verdict.confidence, 'high');
+});
+
+test('external SVG scripts contribute to partial coverage', () => {
+  const source = '<svg><script href="/draw.js" xlink:href="/fallback.js"></script>' +
+    '<script xlink:href="/legacy.js"></script><foreignObject><script src="/html.js"></script></foreignObject></svg>';
+  const report = analyze(source);
+  assert.deepEqual(report.input.externalScripts, ['/draw.js', '/legacy.js', '/html.js']);
+  assert.equal(report.verdict.confidence, 'medium');
+  assert.match(report.verdict.reasons.join(), /external script contents were not analyzed/i);
+});
+
+test('external scripts in markup pieced together by PHP are listed as unanalyzed', () => {
+  const report = analyze(`<?php echo '<scr' . 'ipt src="/assets/app.js"></scr' . 'ipt>'; ?>`);
+  assert.deepEqual(report.input.externalScripts, ['/assets/app.js']);
+  assert.match(report.verdict.reasons.join(), /external script contents were not analyzed/i);
+});
+
 test('constant character and byte conversions recover the same layer', () => {
   for (const expr of [
     'String.fromCodePoint(97,40,41)',

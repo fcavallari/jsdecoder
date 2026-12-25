@@ -308,8 +308,10 @@ function scan(text, depth, clip) {
       }
     }
     if (tagName !== 'script') continue;
-    const src = value('src');
-    if (src) externalScripts.push(src);
+    const isJavaScript = SCRIPT_TYPES.test((value('type') ?? '').trim());
+    const svgSource = foreign.at(-1) === 'svg' ? value('href') ?? value('xlink:href') : undefined;
+    const src = svgSource ?? value('src');
+    if (src?.trim() && isJavaScript) externalScripts.push(src);
     if (selfClosing && foreign.length) {
       // In an SVG this script has no body; elsewhere the slash means nothing. Each reading takes one.
       clipped = true;
@@ -326,7 +328,7 @@ function scan(text, depth, clip) {
     }
     end = within(end);
     const body = text.slice(at, end);
-    if (body.trim() && SCRIPT_TYPES.test((value('type') ?? '').trim())) {
+    if (isJavaScript && body.trim()) {
       const svg = foreign.length ? svgCode(body) : undefined;
       if (svg?.doubtful) ambiguous = true;
       const pair = svg && svg.code !== body ? `${at}-${end}` : undefined;

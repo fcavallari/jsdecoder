@@ -159,6 +159,25 @@ test('coverage does not use the absence or presence of a finding as a parse resu
   assert.ok(broken.coverage.reasons.includes('parse_incomplete'));
 });
 
+test('CLI reports external script exclusions as partial coverage even with emulation', () => {
+  const source = '<script src="https://cdn.example.test/app.js"></script>';
+  for (const mode of [[], ['--emulate']]) {
+    const result = invoke(['analyze', '-', '--json', ...mode], source);
+    assert.equal(result.status, 0, result.stderr);
+    const report = JSON.parse(result.stdout);
+    assert.equal(report.metadata.parsed, true);
+    assert.equal(report.coverage.state, 'partial');
+    assert.ok(report.coverage.reasons.includes('external_scripts_not_analyzed'));
+    assert.ok(!report.coverage.reasons.includes('parse_incomplete'));
+    assert.deepEqual(report.input.externalScripts, ['https://cdn.example.test/app.js']);
+    if (mode.length) assert.equal(report.emulation.ran, false);
+  }
+
+  const human = invoke(['analyze', '-'], source);
+  assert.equal(human.status, 0, human.stderr);
+  assert.match(human.stdout, /External script contents were not analyzed/);
+});
+
 test('deobfuscate formats minified source with nothing to decode', () => {
   const result = invoke(['deobfuscate', '-'], 'function f(a,b){if(a){return b}return a+b}');
   assert.equal(result.status, 0, result.stderr);
