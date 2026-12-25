@@ -11,20 +11,20 @@
   <body>
     <main id="top">
       <section class="board first" aria-label="JSDecoder">
-        <header class="tile name rise">
+        <header class="tile name">
           <nav aria-label="Sections">
             <a href="#signals">Signals</a>
             <a href="#how">Method</a>
             <a href="#terminal">Terminal</a>
             <a href="https://github.com/fcavallari/jsdecoder">GitHub</a>
           </nav>
-          <h1>jsdecoder</h1>
+          <h1>JSDecoder</h1>
         </header>
 
-        <div class="tile statement rise">
-          <p>Reads hostile JavaScript without running it.</p>
+        <div class="tile statement">
+          <p>Analyze suspicious code</p>
           <div class="note">
-            <p>Paste a script and the board fills with evidence: sinks, sockets, encoded strings and where they sit. Your code stays in this browser and is never uploaded. It runs only if you press Emulate, and then only inside a sandbox.</p>
+            <p>Static analysis runs locally in your browser. Emulation is optional and runs in a sandbox.</p>
             <a class="primary dark" href="#analyze">Analyze a script</a>
           </div>
         </div>
@@ -58,6 +58,12 @@
               <button id="clear-button" class="quiet" type="button">Clear</button>
               <small>Up to 2 MiB. Analyze only reads the text. Emulate also runs it, inside a sandboxed interpreter.</small>
             </div>
+            <details class="variables">
+              <summary>Sandbox variables</summary>
+              <p>Supply browser variables used by the script. Values are text and are used when you select Emulate.</p>
+              <div id="variable-rows"></div>
+              <button id="add-variable" class="quiet" type="button">Add variable</button>
+            </details>
           </div>
         </section>
       </section>
@@ -103,12 +109,13 @@
         </article>
       </section>
 
+      <details class="guide-disclosure">
+      <summary>Method, rules and limitations</summary>
       <div class="guide">
       <div class="guide-open">
         <h2>How it decides</h2>
         <p>Your report ends above. From here down is the manual: what gets scored, every rule, and how a script is read.</p>
       </div>
-
       <section id="signals" class="mosaic" aria-labelledby="signals-title">
         <div class="tile m-head rise"><h2 id="signals-title">Signals, one score</h2><p>Each finding adds its points once. The total stops at 100.</p></div>
 
@@ -120,7 +127,7 @@
 
         <article class="tile m-dyn rise" data-ui>
           <span class="figure num" aria-hidden="true">+25</span>
-          <div class="cap"><b>Dynamic code execution</b><span>eval, Function and string timers, aliased or spelled out of pieces.</span></div>
+          <div class="cap"><b>Dynamic code execution <span class="num">+25</span></b><span>eval, Function and string timers, aliased or spelled out of pieces.</span></div>
         </article>
 
         <article class="tile m-inject rise" data-ui>
@@ -140,7 +147,7 @@
 
         <article class="tile m-net rise" data-ui>
           <span class="figure num" aria-hidden="true">+10</span>
-          <div class="cap"><b>Network request</b><span>fetch, XMLHttpRequest and sendBeacon.</span></div>
+          <div class="cap"><b>Network request <span class="num">+10</span></b><span>fetch, XMLHttpRequest and sendBeacon.</span></div>
         </article>
 
         <article class="tile m-obf rise" data-ui>
@@ -256,10 +263,10 @@ console.log(report.findings, report.deobfuscated.layers);</code></pre>
         </div>
       </section>
       </div>
+      </details>
     </main>
 
     <footer>
-      <div class="mark" aria-hidden="true"><span>j</span><span>s</span><span>d</span><span>e</span><span>c</span><span>o</span><span>d</span><span>e</span><span>r</span></div>
       <div class="foot-row">
         <p>JSDecoder. Open source static JavaScript analysis.</p>
         <nav aria-label="Footer">

@@ -37,6 +37,7 @@ export function phpScripts(source, php, extract) {
     externalScripts: [...new Set([...clean.externalScripts, ...plain.externalScripts])],
     elements: clean.elements,
     tags: clean.tags,
+    ambiguous: clean.ambiguous,
   };
 }
 

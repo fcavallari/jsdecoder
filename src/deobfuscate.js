@@ -100,6 +100,11 @@ export function rewrite(ast, source, evaluator) {
     }
     const text = candidate(node, parent, key);
     if (text !== undefined) { edits.push({ start: node.start, end: node.end, text }); return; }
+    // A resolved lookup can still be too large to inline. Its accessor must remain available.
+    if (node.type === 'CallExpression' && evaluator.hasStringArray) {
+      const value = evaluator.string(node);
+      if (value !== undefined && value.length > MAX_INLINE) incomplete = true;
+    }
     if (node.type === 'Literal' && typeof node.value === 'string' && /\\[xu]/.test(node.raw) && node.value.length <= MAX_INLINE &&
         !(parent?.type === 'ExpressionStatement' && parent.directive)) {
       edits.push({ start: node.start, end: node.end, text: JSON.stringify(node.value) });

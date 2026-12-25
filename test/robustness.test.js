@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync, readdirSync } from 'node:fs';
 import { parse } from 'acorn';
-import { analyze } from '../src/index.js';
+import { analyzeSync as analyze } from '../src/index.js';
 import { mangledLoader, selfDefiningLoader, wrappedLoader } from './helpers/obfuscated.js';
 
 const read = (path) => readFileSync(new URL(path, import.meta.url), 'utf8');

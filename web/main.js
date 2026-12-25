@@ -32,6 +32,32 @@ const readable = $('#readable');
 const editor = $('.editor');
 const reportActions = $('#report-actions');
 
+function addVariable() {
+  const row = document.createElement('div');
+  row.className = 'variable-row';
+  const name = document.createElement('input');
+  name.placeholder = 'Variable, e.g. window.location.hostname';
+  name.setAttribute('aria-label', 'Variable name');
+  const value = document.createElement('input');
+  value.placeholder = 'Value';
+  value.setAttribute('aria-label', 'Variable value');
+  const remove = document.createElement('button');
+  remove.type = 'button';
+  remove.textContent = 'Remove';
+  remove.addEventListener('click', () => row.remove());
+  row.append(name, value, remove);
+  $('#variable-rows').append(row);
+}
+$('#add-variable').addEventListener('click', addVariable);
+addVariable();
+
+function sandboxVariables() {
+  return [...document.querySelectorAll('.variable-row')].map((row) => {
+    const [name, value] = row.querySelectorAll('input');
+    return { name: name.value.trim(), value: value.value };
+  }).filter((entry) => entry.name || entry.value);
+}
+
 const SEVERITY_ORDER = ['critical', 'high', 'medium', 'low'];
 const INDICATOR_GROUPS = [
   ['urls', 'URLs'],
@@ -196,6 +222,11 @@ function renderDecoded(report) {
 function renderReadable(report) {
   const { code, changed, layers } = report.deobfuscated;
   const blocks = [];
+  for (const item of report.decryptedStrings ?? []) {
+    const block = el('div', 'layer');
+    block.append(el('h4', '', `Decrypted embedded string: ${item.property}`), el('pre', '', item.text));
+    blocks.push(block);
+  }
   if (changed) {
     const block = el('div', 'layer');
     block.append(el('h4', '', report.input.kind === 'html' ? 'Scripts found in the page' : 'Source with strings and lookups resolved'));
@@ -212,7 +243,8 @@ function renderReadable(report) {
   }
   readable.replaceChildren(...blocks);
   if (!blocks.length) readable.replaceChildren(empty('Nothing was hidden: no folded strings, resolved lookups or code built at run time.'));
-  $('#readable-count').textContent = layers.length ? plural(layers.length, 'decoded layer') : '';
+  const count = layers.length + (report.decryptedStrings?.length ?? 0);
+  $('#readable-count').textContent = count ? plural(count, 'decoded layer') : '';
   $('#readable-tools').hidden = !blocks.length;
 }
 
@@ -255,18 +287,26 @@ function showEmpty() {
   reportActions.hidden = true;
 }
 
-function run() {
+let analysisRun = 0;
+async function run() {
+  const runId = ++analysisRun;
   if (!source.value.trim()) {
     showEmpty();
     say('Nothing to analyze yet');
-    return;
+    return false;
   }
   try {
-    present(analyze(source.value), source.value);
+    const text = source.value;
+    const report = await analyze(text);
+    if (runId !== analysisRun || source.value !== text) return false;
+    present(report, text);
+    return true;
   } catch (error) {
+    if (runId !== analysisRun) return false;
     // Never leave a previous script's report beside a failed run.
     showEmpty();
     say(error.message, 'error');
+    return false;
   }
 }
 
@@ -295,12 +335,11 @@ function present(report, text) {
 // Emulation is opt-in. The sample runs in a WebAssembly interpreter hosted by a worker; the worker is
 // ended from here if it does not answer, and the static report stays on screen.
 let cancelSandbox = () => {};
-function emulateSource() {
+async function emulateSource() {
   const text = source.value;
   if (!text.trim()) { run(); return; }
   cancelSandbox();
-  run();
-  if (!current) return;
+  if (!await run() || source.value !== text) return;
   const button = $('#emulate-button');
   button.disabled = true;
   say('Running in the sandbox');
@@ -309,7 +348,7 @@ function emulateSource() {
   cancelSandbox = startSandboxRun({
     createWorker: () => new Worker(new URL('./emulate-worker.js', import.meta.url), { type: 'module' }),
     text,
-    options: referrerOption($('#referrer').value),
+    options: { ...referrerOption($('#referrer').value), variables: sandboxVariables() },
     currentText: () => source.value,
     onReport: (report) => present(report, text),
     onEnd: (message, state) => {
@@ -319,7 +358,7 @@ function emulateSource() {
     },
   });
 }
-source.addEventListener('input', () => cancelSandbox());
+source.addEventListener('input', () => { analysisRun++; cancelSandbox(); });
 
 function load(text) {
   cancelSandbox();
@@ -390,6 +429,7 @@ $('#sample-select').addEventListener('change', (event) => {
   event.target.value = '';
 });
 $('#clear-button').addEventListener('click', () => {
+  analysisRun++;
   cancelSandbox();
   source.value = '';
   showEmpty();

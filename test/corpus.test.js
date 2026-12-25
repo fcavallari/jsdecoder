@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { analyze } from '../src/index.js';
+import { analyzeSync as analyze } from '../src/index.js';
 
 const fixture = (name) => readFileSync(new URL(`./fixtures/encoded/${name}.js.txt`, import.meta.url), 'utf8');
 const ids = (report) => report.findings.map((finding) => finding.id);

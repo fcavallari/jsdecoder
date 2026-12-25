@@ -125,3 +125,32 @@ test('--defang makes indicators unclickable in both output formats', () => {
   assert.deepEqual(report.indicators.urls, ['hxxps://c[.]example[.]net/x']);
   assert.deepEqual(report.indicators.domains, ['c[.]example[.]net']);
 });
+
+test('coverage distinguishes exact byte limit, refusal, and invalid UTF-8', () => {
+  const args = ['analyze', '-', '--json', '--coverage', '--max-bytes', '4'];
+  const exact = invoke(args, '/*' + '*/');
+  assert.equal(exact.status, 0);
+  assert.equal(JSON.parse(exact.stdout).coverage.observedBytes, 4);
+  const over = invoke(args, '12345');
+  assert.equal(over.status, 2);
+  assert.deepEqual(JSON.parse(over.stdout), { coverage: {
+    state: 'unread', reasons: ['source_limit'], observedBytes: 5, limitBytes: 4,
+  } });
+  const bytes = Buffer.from([47, 47, 255]);
+  const expanded = invoke(args, bytes);
+  assert.equal(expanded.status, 2);
+  assert.equal(JSON.parse(expanded.stdout).coverage.decodedBytes, 5);
+  const invalid = JSON.parse(invoke(['analyze', '-', '--json'], bytes).stdout);
+  assert.equal(invalid.coverage.state, 'partial');
+  assert.ok(invalid.coverage.reasons.includes('invalid_utf8'));
+  assert.equal(invalid.coverage.observedBytes, 3);
+  assert.equal(invoke(['analyze', '-', '--coverage'], '1').status, 1);
+});
+
+test('coverage does not use the absence or presence of a finding as a parse result', () => {
+  const run = s => JSON.parse(invoke(['analyze', '-', '--json'], s).stdout);
+  assert.equal(run('let n = 1;').coverage.state, 'parsed');
+  const broken = run('let = (');
+  assert.equal(broken.coverage.state, 'partial');
+  assert.ok(broken.coverage.reasons.includes('parse_incomplete'));
+});

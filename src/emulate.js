@@ -14,7 +14,7 @@ import { analyze } from './analyze.js';
 import { extractScripts } from './html.js';
 import { storedScripts, unescapeStored } from './unwrap.js';
 import { readPhp, startsLikePhp, phpScripts } from './php.js';
-import { validateSource, checkReferrer, DEFAULT_REFERRER } from './validate.js';
+import { validateSource, checkReferrer, checkVariables, DEFAULT_REFERRER } from './validate.js';
 import { GUEST_ENVIRONMENT } from './guest.js';
 
 const DEFAULTS = { timeoutMs: 2000, memoryBytes: 64 * 1024 * 1024, stackBytes: 160 * 1024 };
@@ -26,6 +26,7 @@ const MAX_FIELD = 64 * 1024;
 const MAX_RECORDED = 2 * 1024 * 1024;
 const MAX_INSTRUMENTED = 8 * 1024 * 1024;
 const DRAIN_ROUNDS = 30;
+const UNRECORDED = 'an action was taken that could not be recorded';
 const FIELDS = ['url', 'method', 'body', 'code', 'html'];
 const KINDS = new Set(['eval', 'Function', 'timer', 'fetch', 'xhr', 'beacon', 'websocket', 'websocket-send', 'worker',
   'image', 'script', 'frame', 'markup', 'document.write', 'redirect', 'clipboard-write']);
@@ -34,8 +35,9 @@ const KINDS = new Set(['eval', 'Function', 'timer', 'fetch', 'xhr', 'beacon', 'w
  * Rewrites mentions of eval so the guest can record what is evaluated without changing what it means.
  * A direct call keeps its callee, so it still sees local variables: eval(x) becomes eval(__jsd_e(x)).
  * Any other reference becomes the recording indirect eval. The text is only parsed here, never run.
+ * `names` says what the two recorders are called in this run.
  */
-export function instrument(code) {
+export function instrument(code, names = { direct: '__jsd_e', indirect: '__jsd_ie' }) {
   if (typeof code !== 'string' || !code.includes('eval')) return code;
   let ast;
   try {
@@ -51,16 +53,16 @@ export function instrument(code) {
         if (node.callee.type !== 'Identifier' || node.callee.name !== 'eval' || !node.arguments.length) return;
         if (node.arguments[0].type === 'SpreadElement') return;
         direct.add(node.callee);
-        edits.push({ at: node.arguments[0].start, text: '__jsd_e(' }, { at: node.arguments[0].end, text: ')' });
+        edits.push({ at: node.arguments[0].start, text: `${names.direct}(` }, { at: node.arguments[0].end, text: ')' });
       },
       Identifier(node, _state, ancestors) {
         if (node.name !== 'eval' || direct.has(node)) return;
         const parent = ancestors.at(-2);
         if (parent?.type === 'CallExpression' && parent.callee === node && parent.arguments.length) return;
         if (['VariableDeclarator', 'FunctionDeclaration', 'FunctionExpression', 'ArrowFunctionExpression', 'AssignmentPattern', 'RestElement', 'ArrayPattern', 'CatchClause'].includes(parent?.type) && parent.init !== node && parent.right !== node) return;
-        if (parent?.type === 'Property' && parent.shorthand) { edits.push({ at: node.end, text: ': __jsd_ie' }); return; }
+        if (parent?.type === 'Property' && parent.shorthand) { edits.push({ at: node.end, text: `: ${names.indirect}` }); return; }
         if (parent?.type === 'AssignmentExpression' && parent.left === node) return;
-        edits.push({ at: node.start, end: node.end, text: '__jsd_ie' });
+        edits.push({ at: node.start, end: node.end, text: names.indirect });
       },
     });
   } catch {
@@ -84,14 +86,28 @@ export function instrument(code) {
  */
 export { DEFAULT_REFERRER, checkReferrer };
 
+const isScript = (code) => {
+  try { parse(code, { ecmaVersion: 'latest', sourceType: 'script', allowReturnOutsideFunction: true }); return true; } catch { return false; }
+};
+
+/** Leaves one reading of each script that has two: the likely one, unless only the other parses. */
+function runnable(chunks) {
+  const chosen = new Map();
+  for (const chunk of chunks) {
+    if (!chunk.pair) continue;
+    const other = chosen.get(chunk.pair);
+    if (!other || (isScript(chunk.code) && (chunk.likely || !isScript(other.code)))) chosen.set(chunk.pair, chunk);
+  }
+  return chunks.filter((chunk) => !chunk.pair || chosen.get(chunk.pair) === chunk);
+}
+
 /** The scripts of a page. For a PHP file: the ones between its PHP blocks, then the ones it prints. */
 function pageScripts(source) {
   const php = startsLikePhp(source) || /<\?php\s/i.test(source) ? readPhp(source) : undefined;
-  if (!php) return extractScripts(source).chunks;
+  if (!php) return runnable(extractScripts(source).chunks);
   // A chunk that may be PHP text is run only if it is JavaScript at all; see phpScripts.
-  const isScript = (code) => { try { parse(code, { ecmaVersion: 'latest', sourceType: 'script', allowReturnOutsideFunction: true }); return true; } catch { return false; } };
-  const inMarkup = phpScripts(source, php, extractScripts).chunks.filter((chunk) => !chunk.maybePhp || isScript(chunk.code));
-  return [...inMarkup, ...(php.printed.trim() ? extractScripts(php.printed).chunks : [])];
+  const inMarkup = runnable(phpScripts(source, php, extractScripts).chunks).filter((chunk) => !chunk.maybePhp || isScript(chunk.code));
+  return [...inMarkup, ...(php.printed.trim() ? runnable(extractScripts(php.printed).chunks) : [])];
 }
 
 export async function emulate(source, options = {}) {
@@ -99,6 +115,10 @@ export async function emulate(source, options = {}) {
   for (const script of scripts) validateSource(script, options);
   const { timeoutMs, memoryBytes, stackBytes } = { ...DEFAULTS, ...options };
   const referrer = checkReferrer(options.referrer ?? DEFAULT_REFERRER);
+  const variables = checkVariables(options.variables);
+  // Fresh names for the eval recorders, so a sample cannot be written to shadow them; see guest.js.
+  const suffix = Array.from(globalThis.crypto.getRandomValues(new Uint8Array(10)), (byte) => String.fromCharCode(97 + (byte % 26))).join('');
+  const names = { direct: `__jsd_e_${suffix}`, indirect: `__jsd_ie_${suffix}` };
   const result = { ran: true, stopped: 'completed', truncated: false, events: [], diagnostics: [] };
   let recorded = 0;
   let instrumented = 0;
@@ -160,7 +180,7 @@ export async function emulate(source, options = {}) {
         const code = context.getString(codeHandle);
         instrumented += code.length;
         if (instrumented > MAX_INSTRUMENTED || overBudget()) return context.newString(code);
-        return context.newString(instrument(code));
+        return context.newString(instrument(code, names));
       } catch {
         return context.undefined;
       }
@@ -186,7 +206,7 @@ export async function emulate(source, options = {}) {
 
     const setup = evaluate(GUEST_ENVIRONMENT, 'environment.js');
     if (!setup.value) throw new Error('the sandbox environment did not start');
-    const settings = context.newString(JSON.stringify({ referrer }));
+    const settings = context.newString(JSON.stringify({ referrer, variables, names }));
     const made = context.callFunction(setup.value, context.undefined, record, prepare, settings);
     settings.dispose();
     setup.value.dispose();
@@ -197,7 +217,7 @@ export async function emulate(source, options = {}) {
     let fatal = false;
     for (const [index, script] of scripts.entries()) {
       if (fatal) break;
-      const run = evaluate(instrument(script), `script-${index + 1}.js`);
+      const run = evaluate(instrument(script, names),`script-${index + 1}.js`);
       run.value?.dispose();
       fatal = Boolean(run.fatal);
     }
@@ -212,8 +232,13 @@ export async function emulate(source, options = {}) {
       const left = context.callFunction(drain, context.undefined, limit);
       limit.dispose();
       if (left.error) { fatal = fail(context.dump(left.error)); left.error.dispose(); break; }
-      const waiting = context.getNumber(left.value);
+      let waiting = context.getNumber(left.value);
       left.value.dispose();
+      if (waiting < 0) { // an action was taken that the guest failed to record; see drain in guest.js
+        waiting = -1 - waiting;
+        if (result.stopped === 'completed') result.stopped = 'error';
+        if (!result.diagnostics.includes(UNRECORDED)) result.diagnostics.push(UNRECORDED);
+      }
       if (!waiting && !runtime.hasPendingJob()) { unfinished = false; break; }
     }
     // Callbacks were still queued, or had been dropped, when the rounds ran out: the run did not reach its end.
@@ -287,17 +312,17 @@ export function describeEvents(events) {
 
 /** Static analysis, plus one sandboxed run whose observations are analyzed as extra layers. */
 export async function analyzeWithEmulation(source, options = {}) {
-  const first = analyze(source, options);
+  const first = await analyze(source, options);
   options.onStatic?.(first); // a caller that may have to end the run early keeps this report to fall back on
   // A handler or javascript: URL is a function body: it may return, and it runs when its event fires.
   let prepared = source;
   for (let round = 0; round < (first.input.unwrapped?.rounds ?? 0); round++) prepared = unescapeStored(prepared).text;
-  const chunks = first.input.unwrapped ? storedScripts(prepared, extractScripts).chunks : pageScripts(prepared);
+  const chunks = first.input.unwrapped ? runnable(storedScripts(prepared, extractScripts).chunks) : pageScripts(prepared);
   const scripts = first.input.kind === 'javascript' ? [prepared]
     : chunks.map((chunk) => (chunk.body ? `(function () {\n${chunk.code}\n}).call(document);` : chunk.code));
   const emulation = scripts.length ? await emulate(scripts, options)
     : { ran: false, stopped: 'completed', truncated: false, events: [], diagnostics: ['no script to run'] };
-  const report = analyze(source, { ...options, observed: describeEvents(emulation.events) });
+  const report = await analyze(source, { ...options, observed: describeEvents(emulation.events) });
   report.emulation = emulation;
   const { reasons } = report.verdict;
   const seenActions = `${emulation.events.length} action${emulation.events.length === 1 ? '' : 's'}`;

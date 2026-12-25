@@ -11,6 +11,7 @@ import { decodeJJEncode } from './jjencode.js';
 import { unflatten } from './unflatten.js';
 import { readPhp, startsLikePhp, phpScripts } from './php.js';
 import { unwrapStored } from './unwrap.js';
+import { decryptEmbeddedStrings } from './decrypt.js';
 
 const MAX_LAYER_DEPTH = 5;
 const MAX_LAYERS = 40;
@@ -18,6 +19,18 @@ const MAX_LAYER_BYTES = 1024 * 1024;
 const MAX_OCCURRENCES = 50;
 const MAX_UNFLATTEN_ROUNDS = 6;
 const SEVERITIES = ['critical', 'high', 'medium', 'low'];
+// Internal extraction state stays out of the public, JSON-serializable report.
+const decryptionContexts = new WeakMap();
+
+function scoreReport(report, parsed) {
+  report.scoreBreakdown = report.findings.map((item) => ({ id: item.id, points: RULES[item.id].points }));
+  report.score = Math.min(100, report.scoreBreakdown.reduce((score, item) => score + item.points, 0));
+  const worst = SEVERITIES.find((severity) => report.findings.some((item) => item.severity === severity));
+  report.risk = worst === 'critical' ? 'critical'
+    : worst === 'high' || report.score >= 60 ? 'high'
+      : worst === 'medium' || report.score >= 30 ? 'medium'
+        : report.score > 0 ? 'low' : parsed ? 'none' : 'unknown';
+}
 
 function parseProgram(code, layer) {
   const options = { ecmaVersion: 'latest', locations: true, allowHashBang: true, allowReturnOutsideFunction: layer };
@@ -50,7 +63,7 @@ function encoderSignature(source) {
   return undefined;
 }
 
-export function analyze(given, options = {}) {
+export function analyzeSync(given, options = {}, captureDecryptionContext = false) {
   validateSource(given, options);
   const report = createReport(given, options.metadata ?? {}, options);
 
@@ -155,6 +168,8 @@ export function analyze(given, options = {}) {
   }
 
   const queue = input.chunks.map((chunk) => ({ ...chunk, depth: 0 }));
+  const pairs = new Map(); // per script with two readings: how many are left, whether one parsed, what it showed
+  for (const { pair } of input.chunks) if (pair) pairs.set(pair, { left: (pairs.get(pair)?.left ?? 0) + 1, read: false, found: new Set() });
   // Scripts a PHP file prints with echo are read as layers, as is text handed over by the emulator:
   // code and actions it observed. All of it is only ever parsed.
   const printedScripts = php?.printed.trim()
@@ -197,12 +212,16 @@ export function analyze(given, options = {}) {
       const tooDeep = error instanceof RangeError || /stack space/i.test(error.message);
       if (tooDeep) totals.aborted = true;
       if (isLayer || chunk.maybePhp) continue;
+      // One of two readings of the same script; only if neither parses is the script unread.
+      const twin = !tooDeep && chunk.pair ? pairs.get(chunk.pair) : undefined;
+      if (twin?.read) continue;
+      if (twin && twin.left-- > 1) continue;
       parsed = false;
       const where = input.kind === 'javascript' ? '' : ` in ${chunk.label} at line ${position(chunk.base).line}`;
       report.metadata.diagnostics.push(tooDeep
         ? `parse error: the source is nested too deeply to analyze${where}`
         : `parse error at line ${error.loc?.line ?? '?'} column ${error.loc?.column ?? '?'}${where}`);
-      if (!isLayer) rewritten.push({ chunk, code: chunk.code });
+      if (!isLayer) rewritten.push({ chunk, code: chunk.code, parsed: false });
       continue;
     }
 
@@ -224,7 +243,9 @@ export function analyze(given, options = {}) {
     };
 
     try {
-      const first = study(ast, chunk.code, chunk.exact);
+      const twin = !isLayer && chunk.pair ? pairs.get(chunk.pair) : undefined;
+      const first = study(ast, chunk.code, chunk.exact, twin?.found);
+      if (twin) { twin.read = true; for (const finding of first.result.findings) twin.found.add(finding.id); }
       let { result, output, locate } = first;
       let tableCalls = result.stats.tableCalls;
       // Control-flow flattening is undone in the folded text, which is then read again: the calls it
@@ -247,8 +268,10 @@ export function analyze(given, options = {}) {
         if (!(error instanceof SyntaxError) && !(error instanceof RangeError)) throw error;
       }
       totals.tableCalls += tableCalls;
+      // A hostname-keyed XOR decoder cannot be read without the original site's hostname.
+      if (result.stats.unreadDynamicCode && /\bcharCodeAt\s*\(/.test(chunk.code) && /\^/.test(chunk.code) && /\bhostname\b/.test(chunk.code)) totals.unreadDynamicCode = true;
       if (!isLayer) {
-        rewritten.push({ chunk, code: output.code });
+        rewritten.push({ chunk, code: output.code, parsed: true });
         totals.changes += output.changes;
         totals.calls += result.stats.calls;
         totals.opaqueCalls += result.stats.opaqueCalls;
@@ -273,7 +296,7 @@ export function analyze(given, options = {}) {
       // The rules for this script did not finish, so whatever it contains is unreported.
       totals.aborted = true;
       report.metadata.diagnostics.push('analysis stopped early: the source is nested too deeply');
-      if (!isLayer && !rewritten.some((item) => item.chunk === chunk)) rewritten.push({ chunk, code: chunk.code });
+      if (!isLayer && !rewritten.some((item) => item.chunk === chunk)) rewritten.push({ chunk, code: chunk.code, parsed: false });
     }
   }
   report.metadata.parsed = parsed;
@@ -290,6 +313,7 @@ export function analyze(given, options = {}) {
   const encoder = encoderSignature(source);
   if (!parsed) reasons.push('Part of the source could not be parsed, so no rules ran on it.');
   let opaque = false;
+  if (totals.unreadDynamicCode) { opaque = true; reasons.push('Code passed to a dynamic execution sink could not be recovered, so its behavior is unknown.'); }
   if (totals.unresolvedLookups > 0) { opaque = true; reasons.push('Strings are hidden behind lookups that could not be resolved.'); }
   if (totals.hexIdentifiers >= 4 && totals.hexIdentifiers / Math.max(1, totals.identifiers) >= 0.3 && totals.opaqueCalls > 0) {
     opaque = true;
@@ -311,6 +335,9 @@ export function analyze(given, options = {}) {
     merged.set('obfuscation', { id: 'obfuscation', severity, title, description, location: { line: totals.unwrapped.line, column: 0 }, evidence: { snippet: totals.unwrapped.snippet, occurrences: [] } });
   }
   if (php) reasons.push('This is a PHP file. Only the JavaScript between its PHP blocks, or printed by them as quoted text, was analysed; the PHP was not.');
+  // The page scan reads such a page both ways, but one can be written so that neither reading sees a script.
+  const ambiguous = Boolean(input.ambiguous);
+  if (ambiguous) reasons.push('The markup can be read more than one way, or is nested too deeply to follow, so a script may have been missed.');
   const cut = report.input.unwrapped && (report.input.unwrapped.cutAtStart || report.input.unwrapped.cutAtEnd);
   if (stored) {
     const times = stored.rounds === 1 ? '' : ` (${stored.rounds} levels)`;
@@ -318,7 +345,7 @@ export function analyze(given, options = {}) {
     if (input.cutAtStart) reasons.push('The text starts inside a script, so the start of that script is missing.');
     if (input.cutAtEnd) reasons.push('The text ends inside a script, so the end of that script may be missing.');
   }
-  report.verdict = { confidence: opaque || !parsed ? 'low' : totals.exhausted || totals.skippedLayers || php || cut ? 'medium' : 'high', reasons };
+  report.verdict = { confidence: opaque || !parsed || (ambiguous && !merged.size) ? 'low' : totals.exhausted || totals.skippedLayers || php || cut || ambiguous ? 'medium' : 'high', reasons };
   if (opaque) {
     const { severity, title, description } = RULES['opaque-code'];
     merged.set('opaque-code', { id: 'opaque-code', severity, title, description, location: { line: 1, column: 0 }, evidence: { snippet: source.trim().slice(0, 160), occurrences: [] } });
@@ -328,20 +355,71 @@ export function analyze(given, options = {}) {
   for (const finding of findings) addFinding(report, finding);
 
   report.indicators = extractIndicators([source, report.deobfuscated.changed ? deobfuscatedCode : '', ...layers.map((layer) => layer.code)].join('\n'));
-  report.scoreBreakdown = report.findings.map((item) => ({ id: item.id, points: RULES[item.id].points }));
-  report.score = Math.min(100, report.scoreBreakdown.reduce((score, item) => score + item.points, 0));
-  const worst = SEVERITIES.find((severity) => report.findings.some((item) => item.severity === severity));
-  report.risk = worst === 'critical' ? 'critical'
-    : worst === 'high' || report.score >= 60 ? 'high'
-      : worst === 'medium' || report.score >= 30 ? 'medium'
-        : report.score > 0 ? 'low'
-          // Source that could not be parsed has not been checked, which is not the same as having nothing in it.
-          : parsed ? 'none' : 'unknown';
+  scoreReport(report, parsed && !ambiguous);
+  if (captureDecryptionContext) decryptionContexts.set(report, { rewritten, source, at, position });
   return report;
 }
 
 /** The readable form of a script: folded strings, resolved lookups and every decoded layer. */
 export function deobfuscate(source, options = {}) {
-  const report = analyze(source, options);
+  const report = analyzeSync(source, options);
   return { code: report.deobfuscated.code, layers: report.deobfuscated.layers, diagnostics: report.metadata.diagnostics };
+}
+
+/** Include authenticated embedded plaintext in the static report without executing the input. */
+export async function analyze(source, options = {}) {
+  const report = analyzeSync(source, options, true);
+  report.decryptedStrings = [];
+  const { rewritten, source: normalized, at, position } = decryptionContexts.get(report);
+  decryptionContexts.delete(report);
+  const budget = { remaining: 16 }, occurrences = [], reconstructedUrls = [];
+  let checkedScripts = 0, skippedScripts = false;
+  for (const { chunk, code, parsed } of rewritten) {
+    if (!parsed) continue;
+    if (checkedScripts++ >= 512) { skippedScripts = true; break; }
+    let values;
+    try {
+      const context = {};
+      values = await decryptEmbeddedStrings(chunk.code, { ...options, allowReturnOutsideFunction: chunk.body }, budget, context);
+      reconstructedUrls.push(...(context.websocketUrls ?? []));
+    } catch (error) {
+      report.verdict.confidence = 'low';
+      report.verdict.reasons.push('Embedded encrypted strings could not be checked.');
+      report.metadata.diagnostics.push(`Encrypted-string analysis failed: ${error instanceof Error ? error.message : 'unknown error'}`);
+      continue;
+    }
+    const replacing = /\.srcdoc\s*=/.test(code) && /\.style\.display\s*=\s*["']none["']/.test(code);
+    const sending = /\bWebSocket\b/.test(code) && /\.send\s*\(/.test(code);
+    for (const value of values) {
+      const start = chunk.exact ? chunk.base + value.start : chunk.base;
+      const end = chunk.exact ? chunk.base + value.end : chunk.end;
+      const mapped = { ...value, start: at(start), end: at(end) };
+      report.decryptedStrings.push(mapped);
+      const text = value.text;
+      if (!replacing || !sending || !/<input\b/i.test(text) || !/(?:cc-number|cardnumber)/i.test(text) ||
+          !/(?:cc-exp|expir)/i.test(text) || !/(?:cc-csc|cvv|cvc)/i.test(text) || !/\bpostMessage\s*\(/.test(text)) continue;
+      const { line, column } = position(start);
+      const snippet = normalized.slice(start, end).replace(/\s+/g, ' ').slice(0, 160);
+      occurrences.push({ line, column, start: mapped.start, end: mapped.end, snippet,
+        detail: 'Decrypted card form posts data to parent; iframe replacement and WebSocket sending appear in the script.' });
+    }
+  }
+  if (budget.exhausted) {
+    if (report.verdict.confidence === 'high') report.verdict.confidence = 'medium';
+    report.verdict.reasons.push('The encrypted-string analysis limit was reached; some candidates were not checked.');
+  }
+  if (skippedScripts) {
+    if (report.verdict.confidence === 'high') report.verdict.confidence = 'medium';
+    report.verdict.reasons.push('The encrypted-string analysis script limit was reached; some scripts were not checked.');
+  }
+  const extra = extractIndicators(JSON.stringify([...report.decryptedStrings.map((item) => item.text), ...reconstructedUrls]));
+  for (const key of Object.keys(report.indicators)) report.indicators[key] = [...new Set([...report.indicators[key], ...extra[key]])];
+  if (occurrences.length) {
+    const rule = RULES['payment-form-skimmer'], first = occurrences[0];
+    addFinding(report, { id: 'payment-form-skimmer', severity: rule.severity, title: rule.title, description: rule.description,
+      location: { line: first.line, column: first.column }, evidence: { snippet: first.snippet, occurrences: occurrences.slice(0, MAX_OCCURRENCES) } });
+    report.findings.sort((a, b) => a.location.line - b.location.line || a.location.column - b.location.column);
+    scoreReport(report, report.metadata.parsed && report.risk !== 'unknown');
+  }
+  return report;
 }
