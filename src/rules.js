@@ -12,6 +12,8 @@ export const RULES = {
   'hosted-payment-form-replacement': { severity: 'critical', points: 80, category: 'Data theft', title: 'Hosted payment form replacement and card capture', description: 'A hosted payment widget is hidden while replacement fields are inserted and card values are passed to a function. Review the surrounding code and destination.', example: 'hideStripe(); insertCardFields(); send({number, exp, cvv})' },
   'stripe-checkout-replacement': { severity: 'critical', points: 80, category: 'Data theft', title: 'Stripe checkout replacement with card capture', description: 'A Stripe iframe is replaced, card fields are inserted, and their values are passed to a send wrapper. Review the receiving function and destination.', example: 'iframe.replaceBy(); replacement.writeHTML(form); runner(\"send\", cardData)' },
   'card-data-to-wrapper': { severity: 'high', points: 40, category: 'Data theft', title: 'Card data passed to a send wrapper', description: 'Card number, expiry and security code read from fields are passed together to a send operation. Review the receiving function and destination.', example: 'runner(\"send\", {card_number: number.getValue(), card_expiry: expiry.getValue(), card_cvc: cvc.getValue()})' },
+  'socket-execution-review': { severity: 'medium', points: 0, category: 'Network', title: 'Review socket and execution together', description: 'The same script handles socket messages and uses dynamic execution. Check whether they are related. No data flow was established by this finding.', example: 'socket.onmessage = show; new Function(code)()' },
+  'checkout-review': { severity: 'medium', points: 0, category: 'Data theft', title: 'Review payment field access', description: 'Payment field references coincide with browser data access and concealed or dynamic code in one script. Verify the payment integration and its approved version.', example: 'find("cc-number"); find("cc-csc"); document.cookie; atob(code)' },
   'remote-code-execution-chain': { severity: 'critical', points: 70, category: 'Execution', title: 'Remote code execution chain', description: 'A WebSocket message callback invokes a code execution sink, itself or through a function it calls.', example: 'socket.onmessage = (e) => eval(e.data)' },
   'webrtc-code-execution': { severity: 'critical', points: 70, category: 'Execution', title: 'WebRTC message reaches code execution', description: 'Data received by a WebRTC data channel can reach a JavaScript execution sink. The static trace follows buffers, supported transformations and function arguments; review control flow and runtime behavior.', example: 'channel.onmessage = e => eval(e.data)' },
   'payment-form-skimmer': { severity: 'critical', points: 80, category: 'Data theft', title: 'Payment form replacement and card capture', description: 'A recovered payment form sends card fields to its parent, while the surrounding script hides an iframe, supplies iframe content and sends WebSocket data. Review the static evidence and runtime behavior.', example: 'iframe.srcdoc = decryptedForm; original.style.display = "none"' },
@@ -125,6 +127,9 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
   const firstReassignment = new WeakMap();
   const fingerprints = new Map();
   let clipboardWrite;
+  let socketMessage;
+  let paymentNumber;
+  let paymentCode;
   let addressPattern = false;
 
   const add = (id, node, detail) => {
@@ -467,8 +472,9 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
       }
       if (callee.type === 'FunctionExpression' && /^p,a,c,k,e,[dr]$/.test(callee.params.map(name).join(','))) add('obfuscation', node);
       if (method === 'addEventListener' && websocketReceiver(callee.object, ancestors) &&
-          (literal(node.arguments[0], 'message') || evaluator.string(node.arguments[0]) === 'message') && directSink(handler(node.arguments[1]))) {
-        add('remote-code-execution-chain', node);
+          (literal(node.arguments[0], 'message') || evaluator.string(node.arguments[0]) === 'message')) {
+        socketMessage ??= node;
+        if (directSink(handler(node.arguments[1]))) add('remote-code-execution-chain', node);
       }
       if ((method === 'write' || method === 'writeln') && documentObject(callee.object) && node.arguments.some(markup)) { add('dom-injection', node); targeted(node, ancestors); }
       if (method === 'insertAdjacentHTML' && markup(node.arguments[1])) { add('dom-injection', node); targeted(node, ancestors); }
@@ -500,6 +506,12 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
     Literal(node) {
       if (node.regex) { if (ADDRESS_PATTERN.test(node.regex.pattern)) addressPattern = true; return; }
       if (typeof node.value !== 'string') return;
+      // Restrict to short literal labels/selectors in this AST. Never join
+      // payment fields from another script tag or inspect comment text.
+      if (node.value.length <= 256) {
+        if (/(?:card|cc)[-_. ]?(?:no|num(?:ber)?)\b/i.test(node.value)) paymentNumber ??= node;
+        if (/(?:\b|[_-])(?:cv[vc]2?|cc-csc|card[-_. ]?security[-_. ]?code)\b/i.test(node.value)) paymentCode ??= node;
+      }
       if (WALLET_METHODS.has(node.value) && (node.value.startsWith('eth_') || node.value === 'personal_sign')) add('wallet-interaction', node);
       if (MINER.test(node.value)) add('crypto-mining', node);
       if (node.value === 'WEBGL_debug_renderer_info') fingerprint('webgl', node);
@@ -513,8 +525,9 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
     AssignmentExpression(node, _state, ancestors) {
       const key = property(node.left);
       if (key === 'nonce' && property(node.right) === 'nonce' && scriptReceiver(node.left.object, ancestors)) add('script-nonce-reuse', node);
-      if (key === 'onmessage' && websocketReceiver(node.left.object, ancestors) && directSink(handler(node.right))) {
-        add('remote-code-execution-chain', node);
+      if (key === 'onmessage' && websocketReceiver(node.left.object, ancestors)) {
+        socketMessage ??= node;
+        if (directSink(handler(node.right))) add('remote-code-execution-chain', node);
       }
       if (key === 'src' && scriptReceiver(node.left.object, ancestors)) {
         if (node.right.type !== 'Literal') add(blobUrl(node.right) ? 'blob-code-execution' : 'script-injection', node);
@@ -541,6 +554,15 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
   for (const flow of collectFlows(ast, evaluator, helpers)) add(flow.id, flow.node, flow.detail);
   for (const node of collectRtcExecution(ast, evaluator, helpers, sinkOf)) add('webrtc-code-execution', node, 'WebRTC message data → JavaScript execution (static trace)');
 
+  // Triage signals, never additional risk points. Preserve the stronger
+  // direct-flow finding where one was actually established.
+  if (socketMessage && found.has('dynamic-code-execution') && !found.has('remote-code-execution-chain')) {
+    add('socket-execution-review', socketMessage, 'Co-occurrence in one script. Verify the handler and execution sites independently.');
+  }
+  if (paymentNumber && paymentCode && found.has('sensitive-browser-data') &&
+      (found.has('obfuscation') || found.has('dynamic-code-execution'))) {
+    add('checkout-review', paymentNumber, 'Payment field labels and sensitive browser data in one script.');
+  }
   const findings = [...found.values()];
   return { findings, layers, stats: { unresolvedCode: Boolean(stats.unresolvedCode), unreadDynamicCode: stats.unreadDynamicCode, calls: stats.calls, opaqueCalls: stats.opaqueCalls, tableCalls: stats.tableCalls, identifiers: stats.identifiers.size, hexIdentifiers: stats.hexIdentifiers.size } };
 }

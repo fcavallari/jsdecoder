@@ -7,15 +7,34 @@ import { analyzeInSandbox, EMULATION_MS } from './sandbox-host.js';
 import { formatInWorker } from './format-host.js';
 
 const MAX_SOURCE_BYTES = 2 * 1024 * 1024;
-const USAGE = `Usage: jsdecoder analyze <file|-> [--json] [--pretty] [--defang] [--emulate] [--emulate-ms <n>] [--referrer <url|none>] [--max-bytes <n>]
+const USAGE = `Usage: jsdecoder analyze <file|-> [--json] [--pretty] [--defang] [--emulate] [--emulate-ms <n>] [--referrer <url|none>] [--max-bytes <n>] [--coverage]
        jsdecoder deobfuscate <file|-> [--json] [--emulate] [--referrer <url|none>]
        jsdecoder beautify <file|->
        jsdecoder decode <file|-> [--json]
        jsdecoder decrypt <file|-> [--json]
 Reads JavaScript, HTML or a javascript: URL from a UTF-8 file, or stdin when the file is - (or omitted).
+--coverage adds a structured refusal on the size limit (analyze --json only, exit 2).
 The source is only parsed unless --emulate is given, which also runs it inside a sandboxed interpreter.
 --referrer sets the page the sandboxed visit claims to come from (default https://www.google.com/).
 --var name=value supplies a string variable to the sandbox; repeat for multiple values (requires --emulate).`;
+
+class SourceLimit extends RangeError {
+  constructor(limitBytes, observedBytes) {
+    super(`source exceeds the ${limitBytes === MAX_SOURCE_BYTES ? '2 MiB' : `${limitBytes} bytes`} limit`);
+    this.coverage = { state: 'unread', reasons: ['source_limit'], limitBytes, observedBytes };
+  }
+}
+
+// Findings and the quality of the input are independent. Never infer
+// complete inspection of the page or of code that was not supplied.
+function coverageFor(report, input) {
+  const reasons = [];
+  if (input.lossy) reasons.push('invalid_utf8');
+  if (report.metadata.parsed !== true) reasons.push('parse_incomplete');
+  if (report.input?.unwrapped?.cutAtStart || report.input?.unwrapped?.cutAtEnd) reasons.push('fragment');
+  if (report.verdict.confidence !== 'high') reasons.push('limited_confidence');
+  return { state: reasons.length ? 'partial' : 'parsed', reasons, observedBytes: input.bytes };
+}
 
 async function readSource(inputPath, maxSourceBytes = MAX_SOURCE_BYTES) {
   const stream = inputPath === '-' ? stdin : createReadStream(inputPath);
@@ -26,11 +45,21 @@ async function readSource(inputPath, maxSourceBytes = MAX_SOURCE_BYTES) {
     bytes += buffer.length;
     if (bytes > maxSourceBytes) {
       stream.destroy?.();
-      throw new RangeError(`source exceeds the ${maxSourceBytes === MAX_SOURCE_BYTES ? '2 MiB' : `${maxSourceBytes} bytes`} limit`);
+      throw new SourceLimit(maxSourceBytes, bytes);
     }
     chunks.push(buffer);
   }
-  return Buffer.concat(chunks).toString('utf8');
+  const raw = Buffer.concat(chunks);
+  const text = raw.toString('utf8');
+  const decoded = Buffer.from(text, 'utf8');
+  // Replacement characters can push a lossy input over the parser's own byte budget.
+  if (decoded.length > maxSourceBytes) {
+    const err = new SourceLimit(maxSourceBytes, bytes);
+    err.coverage.reasons = ['invalid_utf8', 'decoded_limit'];
+    err.coverage.decodedBytes = decoded.length;
+    throw err;
+  }
+  return { text, bytes, lossy: !raw.equals(decoded) };
 }
 
 // Text from a sample goes to a terminal here, and a terminal obeys escape sequences: one could move the
@@ -57,6 +86,7 @@ function humanReport(report) {
     : `Risk: ${report.risk} (score ${report.score}/100)${parsed ? '' : ', but part of the source could not be parsed'}`;
   const lines = [
     risk,
+    ...(report.coverage.state === 'partial' ? [`Partial input analysis (${report.coverage.reasons.join(', ')})`] : []),
     `Source: ${report.metadata.sourceBytes} bytes`,
     ...(report.input.unwrapped ? [unwrappedLine(report.input.unwrapped)] : []),
     `Confidence: ${report.verdict.confidence}`,
@@ -102,6 +132,7 @@ async function main(args) {
     usageError();
     return;
   }
+  let coverage = false;
   let json = false;
   let pretty = false;
   let safe = false;
@@ -113,7 +144,9 @@ async function main(args) {
   let inputPath;
   for (let index = 0; index < args.length; index++) {
     const arg = args[index];
-    if (arg === '--json') {
+    if (arg === '--coverage' && command === 'analyze' && !coverage) {
+      coverage = true;
+    } else if (arg === '--json') {
       if (json) {
         usageError();
         return;
@@ -163,16 +196,18 @@ async function main(args) {
     }
   }
   try { checkVariables(variables); } catch { usageError(); return; }
-  if ((json && command === 'beautify') || ((referrer !== undefined || variables.length) && !sandbox)) {
+  if ((coverage && !json) || (json && command === 'beautify') || ((referrer !== undefined || variables.length) && !sandbox)) {
     usageError();
     return;
   }
   const sandboxOptions = { maxSourceBytes, variables, ...(referrer === undefined ? {} : { referrer }) };
 
   try {
-    const source = await readSource(inputPath ?? '-', maxSourceBytes);
+    const input = await readSource(inputPath ?? '-', maxSourceBytes);
+    const source = input.text;
     if (command === 'analyze') {
       const report = sandbox ? await analyzeInSandbox(source, sandboxOptions, sandboxMs) : await analyze(source, { maxSourceBytes });
+      report.coverage = coverageFor(report, input);
       if (json || pretty) report.deobfuscated = await readableCode(report.deobfuscated, report.input.kind);
       if (safe) defangReport(report);
       stdout.write(json || pretty ? `${JSON.stringify(report, null, pretty ? 2 : 0)}\n` : humanReport(report));
@@ -204,7 +239,10 @@ async function main(args) {
     }
   } catch (error) {
     stderr.write(`${error instanceof Error ? error.message : 'Unable to process source'}\n`);
-    process.exitCode = error instanceof RangeError ? 2 : 1;
+    if (coverage && error instanceof SourceLimit) {
+      stdout.write(`${JSON.stringify({ coverage: error.coverage })}\n`);
+    }
+    process.exitCode = error instanceof SourceLimit ? 2 : 1;
   }
 }
 

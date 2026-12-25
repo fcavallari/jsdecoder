@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
-import { analyzeSync as analyze } from '../src/index.js';
+import { analyzeSync as analyze, RULES } from '../src/index.js';
 
 const ids = (report) => report.findings.map((finding) => finding.id);
 
@@ -169,4 +169,29 @@ test('reports dynamically executed code that cannot be recovered', () => {
   assert.equal(report.verdict.confidence, 'low');
   assert.ok(report.verdict.reasons.some((reason) => reason.includes('dynamic execution sink')));
   assert.ok(!analyze('new Function("return 1")()').findings.some((finding) => finding.id === 'opaque-code'));
+});
+
+test('every rule has an example for the rule list on the page', () => {
+  for (const [id, rule] of Object.entries(RULES)) assert.ok(rule.example, id);
+});
+
+test('socket triage is a co-occurrence, distinct from a confirmed flow and from unrelated tags', () => {
+  const messages = 'const s=new WebSocket(testEndpoint); s.onmessage=()=>{};';
+  const calc = 'new Function("return 1");';
+  const report = analyze(messages + calc);
+  assert.ok(ids(report).includes('socket-execution-review'));
+  assert.ok(!ids(report).includes('remote-code-execution-chain'));
+  assert.equal(report.scoreBreakdown.find(x=>x.id==='socket-execution-review').points, 0);
+  for (const s of [messages,calc,'<script>'+messages+'</script><script>'+calc+'</script>']) {
+    assert.ok(!ids(analyze(s)).includes('socket-execution-review'));
+  }
+});
+
+test('payment field review requires independent context in the same parsed script', () => {
+  const labels = 'void "cc-number"; void "cc-csc";';
+  const context = 'void document.cookie; void atob("YQ==");';
+  assert.ok(ids(analyze(labels + context)).includes('checkout-review'));
+  for (const s of [context, labels, '/* cc-number cc-csc */' + context, labels + 'void document.cookie;']) {
+    assert.ok(!ids(analyze(s)).includes('checkout-review'));
+  }
 });

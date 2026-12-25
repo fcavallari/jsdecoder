@@ -2,10 +2,20 @@
 // javascript: URL. HTML is scanned as text; it is never handed to a DOM parser.
 
 const ENTITIES = new Map(Object.entries({ quot: '"', amp: '&', lt: '<', gt: '>', apos: "'", nbsp: ' ' }));
+// Names for the characters code and addresses are made of. These need their semicolon, as in a browser:
+// without it, "?a=1&num=2" is a query string.
+const STRICT_ENTITIES = new Map(Object.entries({ Tab: '\t', NewLine: '\n', colon: ':', semi: ';', comma: ',', period: '.', sol: '/', bsol: '\\',
+  lpar: '(', rpar: ')', lsqb: '[', lbrack: '[', rsqb: ']', rbrack: ']', lcub: '{', lbrace: '{', rcub: '}', rbrace: '}', equals: '=', plus: '+',
+  ast: '*', excl: '!', quest: '?', num: '#', percnt: '%', dollar: '$', lowbar: '_', grave: '`', verbar: '|', vert: '|', commat: '@', Hat: '^' }));
+// A browser skips control characters and spaces before a scheme, and tabs and line breaks anywhere in it.
+const JAVASCRIPT_URL = new RegExp(`^[\\s\\u0000-\\u0020]*${[...'javascript:'].join('[\\t\\n\\r]*')}`, 'i');
+// Elements whose content is text to a browser, up to the first closing tag of the same name.
+const TEXT_ELEMENTS = new Set(['title', 'textarea', 'style', 'xmp', 'iframe', 'noembed', 'noframes', 'noscript']);
 // Every type a browser runs as JavaScript: the HTML standard's JavaScript MIME types, plus module.
 const SCRIPT_TYPES = /^(|module|(?:text|application)\/(?:x-)?(?:java|ecma)script|text\/javascript1\.[0-5]|text\/jscript|text\/livescript)$/i;
 const REMOTE = /^(?:https?:)?\/\/[^/\s]/i;
 const MAX_ELEMENTS = 200;
+const MAX_FRAMES = 3; // how many frames deep srcdoc pages are read
 const HTML_START =/^\s*(<!doctype|<!--|<[a-z][a-z0-9-]*[\s>/])/i;
 
 /** True for text that opens the way a document does, which JavaScript can only do with an HTML comment. */
@@ -19,8 +29,77 @@ function decodeEntities(text) {
       const code = body[1].toLowerCase() === 'x' ? parseInt(body.slice(2), 16) : parseInt(body.slice(1), 10);
       return Number.isFinite(code) && code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : match;
     }
-    return ENTITIES.get(body.toLowerCase()) ?? match;
+    return ENTITIES.get(body.toLowerCase()) ?? (match.endsWith(';') ? STRICT_ENTITIES.get(body) : undefined) ?? match;
   });
+}
+
+/** Undoes percent escapes. One that is not valid UTF-8 costs only itself, not the rest of the address. */
+function percentDecode(text) {
+  return text.replace(/(?:%[0-9a-f]{2})+/gi, (run) => {
+    try { return decodeURIComponent(run); } catch { /* decoded byte by byte below */ }
+    return run.replace(/%(..)/g, (match, hex) => (parseInt(hex, 16) < 0x80 ? String.fromCharCode(parseInt(hex, 16)) : '\ufffd'));
+  });
+}
+
+/**
+ * The code in a script inside an SVG, where the body is markup: comments are dropped, CDATA sections are
+ * taken as they are, and character references are decoded everywhere else. `doubtful` is true when it holds
+ * something this does not follow, such as an element or a reference by an uncommon name.
+ */
+function svgCode(body) {
+  let code = '';
+  let doubtful = false;
+  let at = 0;
+  const markup = (text) => {
+    doubtful ||= /<[a-z!/?]/i.test(text) || [...text.matchAll(/&([a-z][a-z0-9]*);/gi)].some(([, name]) => !ENTITIES.has(name.toLowerCase()) && !STRICT_ENTITIES.has(name));
+    code += decodeEntities(text);
+  };
+  for (const part of body.matchAll(/<!--(?:-?>|[^]*?--!?>)|<!\[CDATA\[([^]*?)\]\]>/g)) {
+    markup(body.slice(at, part.index));
+    code += part[1] ?? '';
+    at = part.index + part[0].length;
+  }
+  markup(body.slice(at));
+  return { code, doubtful };
+}
+
+/**
+ * Where the script whose body starts at `from` ends for a browser, or undefined if it runs to the end of the
+ * text. After "<!--" a nested "<script" makes the next closing tag count for the nested one, until "-->".
+ */
+function escapedScriptEnd(text, from, limit) {
+  const tokens = /<!--|-->|<(\/?)script(?=[\t\n\f\r />])/gi;
+  tokens.lastIndex = from;
+  let escaped = false;
+  let nested = false;
+  for (let token = tokens.exec(text); token; token = tokens.exec(text)) {
+    if (token.index >= limit) return limit;
+    if (token[0] === '<!--') {
+      if (!escaped) tokens.lastIndex -= 2; // "<!-->" opens and closes at once
+      escaped = true;
+    } else if (token[0] === '-->') escaped = nested = false;
+    else if (!token[1]) nested = escaped;
+    else if (nested) nested = false;
+    else return token.index;
+  }
+  return undefined;
+}
+
+/**
+ * Returns a search for `pattern` (a global regular expression) from a position on. The last answer is kept
+ * while it still holds, so a page that asks thousands of times about one distant match costs one search.
+ */
+function searcher(text, pattern) {
+  let from = -1;
+  let found;
+  return (position) => {
+    if (from < 0 || position < from || (found && position > found.index)) {
+      pattern.lastIndex = position;
+      found = pattern.exec(text);
+      from = position;
+    }
+    return found;
+  };
 }
 
 export function looksLikeHtml(text) {
@@ -31,16 +110,44 @@ export function looksLikeHtml(text) {
  * Splits pasted text into the scripts it contains.
  * Each chunk has `code`, the offset `base` where that code starts in the pasted text, and `exact`, which is
  * false when the code had to be decoded (entities, percent escapes) and offsets inside it no longer line up.
+ * Chunks with the same `pair` are two readings of one script, and one that does not parse is passed over if
+ * the other does. The one to run is the one marked `likely`, or else the first. `ambiguous` is true for a page whose markup can be read more than one way, or
+ * is not followed to its end, so that a script may have been missed.
  */
 export function extractScripts(text, depth = 0) {
-  const url = /^\s*javascript:/i.exec(text);
+  // Only what was pasted can be an address; a frame's srcdoc (depth 1 and up) is a page however it opens.
+  const url = depth === 0 && /^\s*javascript:/i.exec(text);
   if (url) {
     const raw = text.slice(url[0].length);
-    let code = raw;
-    try { code = decodeURIComponent(raw); } catch { /* keep the raw text */ }
-    return { kind: 'javascript-url', chunks: [{ code, base: url[0].length, end: text.length, exact: code === raw, label: 'javascript: URL' }], externalScripts: [] };
+    const code = percentDecode(raw);
+    const chunk = { code, base: url[0].length, end: text.length, exact: code === raw, label: 'javascript: URL' };
+    // In a link the line breaks would be dropped; in a bookmarklet copied out over several lines they belong.
+    const joined = percentDecode(raw.replace(/[\t\n\r]/g, ''));
+    const chunks = joined === code ? [chunk] : [{ ...chunk, pair: 'url' }, { ...chunk, code: joined, exact: false, pair: 'url' }];
+    return { kind: 'javascript-url', chunks, externalScripts: [] };
   }
 
+  // The content of a <title> or <style> is text, so a comment or quote left open in it ends with it. Inside
+  // an SVG the same tags hold markup, and there it does not. Telling which applies takes a full HTML parser,
+  // so a page where it matters is read both ways and whatever either reading finds is kept. Without an SVG,
+  // MathML or <select>, the first reading is the right one, and the page is not called ambiguous.
+  const page = scan(text, depth, true);
+  if (!page.clipped) return page;
+  const mixed = /<(?:svg|math|select)[\t\n\f\r />]/i.test(text);
+  const other = scan(text, depth, false);
+  const merged = (key, name) => [...new Map([...page[name], ...other[name]].map((item) => [key(item), item])).values()].sort((a, b) => a.base - b.base);
+  return {
+    kind: 'html',
+    chunks: merged((chunk) => `${chunk.base}:${chunk.end}:${chunk.label}:${chunk.code}`, 'chunks'),
+    externalScripts: [...new Set([...page.externalScripts, ...other.externalScripts])],
+    elements: merged((element) => `${element.base}:${element.kind}:${element.url}`, 'elements'),
+    tags: Math.max(page.tags, other.tags),
+    ambiguous: mixed || page.ambiguous || other.ambiguous,
+  };
+}
+
+/** One reading of a page. With `clip`, nothing opened inside a text element reaches past its closing tag. */
+function scan(text, depth, clip) {
   const chunks = [];
   const externalScripts = [];
   // Markup that acts without any script: a meta refresh to another site, a remote frame kept out of sight.
@@ -49,10 +156,33 @@ export function extractScripts(text, depth = 0) {
   // Inside <noscript>, which browsers running scripts skip: tag managers park a hidden frame there. It
   // does not nest: the first closing tag ends it, however many were opened.
   let noscript = false;
+  let noscriptLimit = 0; // it ends with the text element it was opened in, if any
   // Slices are lowercased one at a time: lowercasing the whole text can change its length and shift every offset.
-  const SPACE = /[\s/]/;
-  const COMMENT_END = /--!?>/g;
-  const SCRIPT_END = /<\/script/gi;
+  // HTML's own five spaces: a no-break space, say, is part of a name.
+  const BLANK = /[\t\n\f\r ]/;
+  const SPACE = /[\t\n\f\r /]/;
+  const commentEnd = searcher(text, /--!?>/g);
+  const tagStart = searcher(text, /</g);
+  const tagEnd = searcher(text, />/g);
+  const sectionEnd = searcher(text, /\]\]>/g);
+  // A closing tag cut off by the end of the text still counts, since what was pasted may be cut there.
+  const scriptEnd = searcher(text, /<\/script(?=[\t\n\f\r />]|$)/gi);
+  const scriptEscape = searcher(text, /<!--/g);
+  let endless = false; // a script was found that never closes
+  const foreign = []; // the open <svg> and <math> elements, and each <foreignObject> in them
+  let foreignObjects = 0; // how many of those are a <foreignObject>, so that a stray end tag costs no search
+  let ambiguous = false;
+  const quoteEnd = { '"': searcher(text, /"/g), "'": searcher(text, /'/g) };
+  // Where the open text elements close, innermost last. Nothing is read past `limit`, the nearest of them.
+  const closings = [];
+  const closingOf = new Map();
+  let limit = text.length;
+  let clipped = false; // something did reach past a closing tag, so the two readings differ
+  const within = (position) => {
+    if (position <= limit) return position;
+    if (limit < text.length) clipped = true;
+    return limit;
+  };
   // One pass over the text, tag by tag, the way a browser's tokenizer reads it: a quoted attribute value
   // may hold < and >, attributes may be separated by /, and a script's body runs to its closing tag.
   // Every position is visited once, so text built to look like thousands of unfinished tags stays cheap.
@@ -60,66 +190,106 @@ export function extractScripts(text, depth = 0) {
   while (at < text.length) {
     const open = text.indexOf('<', at);
     if (open < 0) break;
+    while (closings.length && closings.at(-1) <= open) closings.pop();
+    limit = closings.at(-1) ?? text.length;
+    if (open >= noscriptLimit) noscript = false;
     if (text.startsWith('<!--', open)) {
       // <!--> and <!---> are whole comments to a browser, and --!> closes one as --> does.
       const short = /^-?>/.exec(text.slice(open + 4, open + 6));
       if (short) { at = open + 4 + short[0].length; continue; }
-      COMMENT_END.lastIndex = open + 4;
-      const close = COMMENT_END.exec(text);
-      at = close ? close.index + close[0].length : text.length;
+      const close = commentEnd(open + 4);
+      at = within(close ? close.index + close[0].length : text.length);
       continue;
     }
-    if (!/[a-z]/i.test(text[open + 1] ?? '')) {
-      if (noscript && /^<\/noscript[\s>/]/i.test(text.slice(open, open + 11))) noscript = false;
-      at = open + 1;
+    if (text.startsWith('<![CDATA[', open)) {
+      // Text up to "]]>" in an SVG or a feed, a comment up to the first ">" in a page. One reading takes it as
+      // the comment; the other looks inside, since a feed keeps its pages there, but not past its end.
+      const end = sectionEnd(open)?.index ?? text.length;
+      if (tagStart(open + 9)?.index < end) clipped = true;
+      if (!clip) {
+        if (end < limit) closings.push(end);
+        at = open + 9;
+        continue;
+      }
+    }
+    const closingTag = text[open + 1] === '/';
+    const nameAt = open + (closingTag ? 2 : 1);
+    if (!/[a-z]/i.test(text[nameAt] ?? '')) {
+      // "<!x", "<?x" and "</ x" are comments that end at the first ">". Any other "<" is just text.
+      const bogus = closingTag || text[open + 1] === '!' || text[open + 1] === '?';
+      const past = bogus ? within((tagEnd(nameAt)?.index ?? text.length) + 1) : open + 1;
+      at = past;
+      // "<?" may also be PHP that was never closed, so one reading looks at the tags after it.
+      if (text[open + 1] === '?' && tagStart(nameAt)?.index < past) { clipped = true; if (!clip) at = nameAt; }
       continue;
     }
-    let cursor = open + 1;
-    while (cursor < text.length && !SPACE.test(text[cursor]) && text[cursor] !== '>') cursor++;
-    const tagName = text.slice(open + 1, cursor).toLowerCase();
+    let cursor = nameAt;
+    while (cursor < limit && !SPACE.test(text[cursor]) && text[cursor] !== '>') cursor++;
+    const tagName = text.slice(nameAt, cursor).toLowerCase();
     const attributes = [];
-    while (cursor < text.length && text[cursor] !== '>') {
+    let selfClosing = false; // the "/" is the last thing before ">", and not part of a value
+    while (cursor < limit && text[cursor] !== '>') {
+      selfClosing = text[cursor] === '/';
       if (SPACE.test(text[cursor])) { cursor++; continue; }
-      const nameStart = cursor;
-      while (cursor < text.length && !SPACE.test(text[cursor]) && text[cursor] !== '=' && text[cursor] !== '>') cursor++;
+      const nameStart = cursor++; // a name may start with "="
+      while (cursor < limit && !SPACE.test(text[cursor]) && text[cursor] !== '=' && text[cursor] !== '>') cursor++;
       const attributeName = text.slice(nameStart, cursor).toLowerCase();
-      while (cursor < text.length && /\s/.test(text[cursor])) cursor++;
-      if (text[cursor] !== '=') { if (cursor === nameStart) cursor++; continue; }
+      while (cursor < limit && BLANK.test(text[cursor])) cursor++;
+      if (cursor >= limit || text[cursor] !== '=') { attributes.push({ name: attributeName, raw: '', base: cursor }); continue; }
       cursor++;
-      while (cursor < text.length && /\s/.test(text[cursor])) cursor++;
+      while (cursor < limit && BLANK.test(text[cursor])) cursor++;
       let valueStart = cursor;
       let valueEnd;
-      if (text[cursor] === '"' || text[cursor] === "'") {
+      if (cursor < limit && (text[cursor] === '"' || text[cursor] === "'")) {
         valueStart = cursor + 1;
-        const close = text.indexOf(text[cursor], valueStart);
-        valueEnd = close < 0 ? text.length : close;
-        cursor = close < 0 ? text.length : close + 1;
+        const close = quoteEnd[text[cursor]](valueStart)?.index ?? text.length;
+        valueEnd = within(close);
+        cursor = within(close + 1);
       } else {
-        while (cursor < text.length && !/\s/.test(text[cursor]) && text[cursor] !== '>') cursor++;
+        while (cursor < limit && !BLANK.test(text[cursor]) && text[cursor] !== '>') cursor++;
         valueEnd = cursor;
       }
       attributes.push({ name: attributeName, raw: text.slice(valueStart, valueEnd), base: valueStart });
     }
-    at = Math.min(text.length, cursor + 1);
+    at = within(cursor + 1);
+    if (tagName === 'svg' || tagName === 'math' || (tagName === 'foreignobject' && foreign.length)) {
+      if (!closingTag) { if (!selfClosing) { foreign.push(tagName); if (tagName === 'foreignobject') foreignObjects++; } }
+      // An </svg> inside a <foreignObject> closes only an <svg> opened in there.
+      else if (tagName === 'foreignobject') { if (foreignObjects) { foreign.length = foreign.lastIndexOf(tagName); foreignObjects--; } }
+      else if (foreign.at(-1) === tagName) foreign.pop();
+    }
+    if (closingTag) {
+      if (tagName === 'noscript') noscript = false;
+      continue;
+    }
 
     for (const { name: attributeName, raw, base } of attributes) {
       const decoded = decodeEntities(raw);
       if (/^on[a-z]+$/.test(attributeName) && decoded.trim()) {
         // A handler is the body of a function, so it may return.
         chunks.push({ code: decoded, base, end: base + raw.length, exact: decoded === raw, label: `${attributeName} handler`, body: true });
-      } else if (/^\s*javascript:/i.test(decoded)) {
-        const skip = /^\s*javascript:/i.exec(decoded)[0].length;
-        chunks.push({ code: decoded.slice(skip), base: base + skip, end: base + raw.length, exact: decoded === raw, label: `javascript: URL in ${attributeName}`, body: true });
+      } else if (JAVASCRIPT_URL.test(decoded)) {
+        // A browser drops tabs and line breaks from the whole address, then undoes its percent escapes.
+        const skip = JAVASCRIPT_URL.exec(decoded)[0].length;
+        const code = percentDecode(decoded.slice(skip).replace(/[\t\n\r]/g, ''));
+        chunks.push({ code, base: base + Math.min(skip, raw.length), end: base + raw.length, exact: code === raw.slice(skip), label: `javascript: URL in ${attributeName}`, body: true });
       }
     }
     const value = (wanted) => { const found = attributes.find((item) => item.name === wanted); return found ? decodeEntities(found.raw) : undefined; };
     tags++;
-    if (tagName === 'noscript') noscript = true;
+    if (tagName === 'noscript' && !noscript) { noscript = true; noscriptLimit = limit; }
+    if (clip && TEXT_ELEMENTS.has(tagName)) {
+      if (!closingOf.has(tagName)) closingOf.set(tagName, searcher(text, new RegExp(`</${tagName}(?=[\\s>/])`, 'gi')));
+      const closing = closingOf.get(tagName)(at)?.index;
+      if (closing < limit) closings.push(limit = closing);
+    }
     // A frame's srcdoc is a page of its own, and its scripts run.
-    const inner = tagName === 'iframe' && depth < 3 ? attributes.find((item) => item.name === 'srcdoc') : undefined;
-    if (inner?.raw.trim()) {
+    const inner = tagName === 'iframe' ? attributes.find((item) => item.name === 'srcdoc') : undefined;
+    if (inner?.raw.trim() && depth >= MAX_FRAMES) ambiguous = true;
+    else if (inner?.raw.trim()) {
       const page = extractScripts(decodeEntities(inner.raw), depth + 1);
-      for (const chunk of page.chunks) chunks.push({ ...chunk, base: inner.base, end: inner.base + inner.raw.length, exact: false, label: `${chunk.label} in srcdoc` });
+      for (const chunk of page.chunks) chunks.push({ ...chunk, base: inner.base, end: inner.base + inner.raw.length, exact: false, label: `${chunk.label} in srcdoc`, ...(chunk.pair && { pair: `${inner.base}/${chunk.pair}` }) });
+      if (page.ambiguous) ambiguous = true;
       externalScripts.push(...page.externalScripts);
       for (const element of page.elements ?? []) elements.push({ ...element, base: open, end: at });
     }
@@ -127,12 +297,12 @@ export function extractScripts(text, depth = 0) {
       if (tagName === 'meta' && (value('http-equiv') ?? '').trim().toLowerCase() === 'refresh') {
         const target = /^\s*([\d.]*)\s*[;,]?\s*(?:url\s*=\s*)?["']?\s*(.*?)["']?\s*$/i.exec((value('content') ?? '').slice(0, 2048).trim());
         // A data: or javascript: address is a page or code of the sender's own making, which is not read here.
-        if (target && (REMOTE.test(target[2]) || /^\s*(?:data|javascript)\s*:/i.test(target[2]))) elements.push({ kind: 'meta-refresh', url: target[2], base: open, end: at });
+        if (target && (REMOTE.test(target[2]) || /^\s*data\s*:/i.test(target[2]) || JAVASCRIPT_URL.test(target[2]))) elements.push({ kind: 'meta-refresh', url: target[2], base: open, end: at });
       }
       if ((tagName === 'iframe' || tagName === 'frame') && !noscript && REMOTE.test((value('src') ?? '').trim())) {
         const tiny = (size) => size !== undefined && /^\s*[01](?:\.0+)?(?:px)?\s*$/i.test(size);
         const style = (value('style') ?? '').toLowerCase().replace(/\s+/g, '');
-        const hidden = tiny(value('width')) || tiny(value('height')) || value('hidden') !== undefined || attributes.some((item) => item.name === 'hidden') ||
+        const hidden = tiny(value('width')) || tiny(value('height')) || value('hidden') !== undefined ||
           /(?:^|;)(?:display:none|visibility:hidden|opacity:0(?:\.0+)?(?:;|$)|(?:width|height):[01](?:px)?(?:;|$|!)|(?:left|top):-\d{3,}px)/.test(style);
         if (hidden) elements.push({ kind: 'hidden-iframe', url: value('src').trim(), base: open, end: at });
       }
@@ -140,16 +310,32 @@ export function extractScripts(text, depth = 0) {
     if (tagName !== 'script') continue;
     const src = value('src');
     if (src) externalScripts.push(src);
-    SCRIPT_END.lastIndex = at;
-    const close = SCRIPT_END.exec(text);
-    const end = close ? close.index : text.length;
+    if (selfClosing && foreign.length) {
+      // In an SVG this script has no body; elsewhere the slash means nothing. Each reading takes one.
+      clipped = true;
+      if (!clip) continue;
+    }
+    const plain = scriptEnd(at)?.index ?? text.length;
+    let end = plain;
+    if (clip && !endless && scriptEscape(at)?.index < plain) {
+      // A browser never runs a script that is still open at the end of the page, nor anything after it. The
+      // plain ends are used from there on: looking again for every later script would take quadratic time.
+      const escapedEnd = escapedScriptEnd(text, at, limit);
+      if (escapedEnd === undefined) endless = true; else end = escapedEnd;
+      if (escapedEnd !== plain) clipped = true;
+    }
+    end = within(end);
     const body = text.slice(at, end);
     if (body.trim() && SCRIPT_TYPES.test((value('type') ?? '').trim())) {
-      chunks.push({ code: body, base: at, end, exact: true, label: '<script>' });
+      const svg = foreign.length ? svgCode(body) : undefined;
+      if (svg?.doubtful) ambiguous = true;
+      const pair = svg && svg.code !== body ? `${at}-${end}` : undefined;
+      chunks.push({ code: body, base: at, end, exact: true, label: '<script>', ...(pair && { pair }) });
+      if (pair) chunks.push({ code: svg.code, base: at, end, exact: false, label: '<script> in SVG', pair, likely: true });
     }
     at = end;
   }
 
   chunks.sort((a, b) => a.base - b.base);
-  return { kind: 'html', chunks, externalScripts, elements, tags };
+  return { kind: 'html', chunks, externalScripts, elements, tags, clipped, ambiguous };
 }

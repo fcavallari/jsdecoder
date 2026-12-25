@@ -158,6 +158,8 @@ export function analyzeSync(given, options = {}, captureDecryptionContext = fals
   }
 
   const queue = input.chunks.map((chunk) => ({ ...chunk, depth: 0 }));
+  const pairs = new Map(); // per script with two readings: how many are left, whether one parsed, what it showed
+  for (const { pair } of input.chunks) if (pair) pairs.set(pair, { left: (pairs.get(pair)?.left ?? 0) + 1, read: false, found: new Set() });
   // Scripts a PHP file prints with echo are read as layers, as is text handed over by the emulator:
   // code and actions it observed. All of it is only ever parsed.
   const printedScripts = php?.printed.trim()
@@ -204,6 +206,10 @@ export function analyzeSync(given, options = {}, captureDecryptionContext = fals
         continue;
       }
       if (chunk.maybePhp) continue;
+      // One of two readings of the same script; only if neither parses is the script unread.
+      const twin = !tooDeep && chunk.pair ? pairs.get(chunk.pair) : undefined;
+      if (twin?.read) continue;
+      if (twin && twin.left-- > 1) continue;
       parsed = false;
       const where = input.kind === 'javascript' ? '' : ` in ${chunk.label} at line ${position(chunk.base).line}`;
       report.metadata.diagnostics.push(tooDeep
@@ -232,7 +238,9 @@ export function analyzeSync(given, options = {}, captureDecryptionContext = fals
     };
 
     try {
-      const first = study(ast, chunk.code, chunk.exact);
+      const twin = !isLayer && chunk.pair ? pairs.get(chunk.pair) : undefined;
+      const first = study(ast, chunk.code, chunk.exact, twin?.found);
+      if (twin) { twin.read = true; for (const finding of first.result.findings) twin.found.add(finding.id); }
       let { result, output, locate } = first;
       let tableCalls = result.stats.tableCalls;
       // Control-flow flattening is undone in the folded text, which is then read again: the calls it
@@ -343,6 +351,9 @@ export function analyzeSync(given, options = {}, captureDecryptionContext = fals
     merged.set('obfuscation', { id: 'obfuscation', severity, title, description, location: { line: totals.unwrapped.line, column: 0 }, evidence: { snippet: totals.unwrapped.snippet, occurrences: [] } });
   }
   if (php) reasons.push('This is a PHP file. Only the JavaScript between its PHP blocks, or printed by them as quoted text, was analysed; the PHP was not.');
+  // The page scan reads such a page both ways, but one can be written so that neither reading sees a script.
+  const ambiguous = Boolean(input.ambiguous);
+  if (ambiguous) reasons.push('The markup can be read more than one way, or is nested too deeply to follow, so a script may have been missed.');
   const cut = report.input.unwrapped && (report.input.unwrapped.cutAtStart || report.input.unwrapped.cutAtEnd);
   if (stored) {
     const times = stored.rounds === 1 ? '' : ` (${stored.rounds} levels)`;
@@ -350,8 +361,8 @@ export function analyzeSync(given, options = {}, captureDecryptionContext = fals
     if (input.cutAtStart) reasons.push('The text starts inside a script, so the start of that script is missing.');
     if (input.cutAtEnd) reasons.push('The text ends inside a script, so the end of that script may be missing.');
   }
-  const partial = totals.exhausted || totals.invalidLayer || totals.unresolvedCode || totals.skippedLayers || php || cut;
-  report.verdict = { confidence: opaque || !parsed ? 'low' : partial ? 'medium' : 'high', reasons };
+  const partial = totals.exhausted || totals.invalidLayer || totals.unresolvedCode || totals.skippedLayers || php || cut || ambiguous;
+  report.verdict = { confidence: opaque || !parsed || (ambiguous && !merged.size) ? 'low' : partial ? 'medium' : 'high', reasons };
   if (opaque) {
     const { severity, title, description } = RULES['opaque-code'];
     merged.set('opaque-code', { id: 'opaque-code', severity, title, description, location: { line: 1, column: 0 }, evidence: { snippet: source.trim().slice(0, 160), occurrences: [] } });
@@ -361,7 +372,7 @@ export function analyzeSync(given, options = {}, captureDecryptionContext = fals
   for (const finding of findings) addFinding(report, finding);
 
   report.indicators = extractIndicators([source, report.deobfuscated.changed ? deobfuscatedCode : '', ...layers.map((layer) => layer.code)].join('\n'));
-  scoreReport(report, parsed);
+  scoreReport(report, parsed && !ambiguous);
   if (captureDecryptionContext) decryptionContexts.set(report, { rewritten, source, at, position });
   return report;
 }
@@ -425,7 +436,7 @@ export async function analyze(source, options = {}) {
     addFinding(report, { id: 'payment-form-skimmer', severity: rule.severity, title: rule.title, description: rule.description,
       location: { line: first.line, column: first.column }, evidence: { snippet: first.snippet, occurrences: occurrences.slice(0, MAX_OCCURRENCES) } });
     report.findings.sort((a, b) => a.location.line - b.location.line || a.location.column - b.location.column);
-    scoreReport(report, report.metadata.parsed);
+    scoreReport(report, report.metadata.parsed && report.risk !== 'unknown');
   }
   return report;
 }
