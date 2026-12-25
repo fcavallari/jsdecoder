@@ -17,6 +17,74 @@ test('property rewriting keeps parenthesised and numeric receivers valid', () =>
   assert.equal(parses(analyze('var s = 1["toFixed"](2), t = (1)["toFixed"](2), u = a /* c */ ["b"];').deobfuscated.code), true);
 });
 
+test('folded string statements do not become directives', () => {
+  const options = { ecmaVersion: 'latest', sourceType: 'script' };
+  const topLevel = analyze('"use client"; atob("dXNlIHN0cmljdA=="); function f(a, a) {}');
+  const body = parse(topLevel.deobfuscated.code, options).body;
+  assert.equal(body[0].directive, 'use client');
+  assert.equal(body[1].directive, undefined);
+  assert.equal(body[1].expression.value, 'use strict');
+
+  const nested = analyze('function f(a = 1) { "use " + "strict"; return a; }');
+  const [statement] = parse(nested.deobfuscated.code, options).body[0].body.body;
+  assert.equal(statement.directive, undefined);
+  assert.equal(statement.expression.value, 'use strict');
+});
+
+test('rewriting preserves statements that keep a string out of the directive prologue', () => {
+  const options = { ecmaVersion: 'latest', sourceType: 'script' };
+  const folded = analyze('; "use strict"; const greeting = atob("aGk=");');
+  const [empty, string, declaration] = parse(folded.deobfuscated.code, options).body;
+  assert.equal(empty.type, 'EmptyStatement');
+  assert.equal(string.directive, undefined);
+  assert.equal(declaration.declarations[0].init.value, 'hi');
+
+  for (const following of ['table.abcde;', '; "use strict"; table.abcde;']) {
+    const flattened = analyze(`function f() { "custom"\nconst table = { abcde: "use strict" }; ${following} }`);
+    const statements = parse(flattened.deobfuscated.code, options).body[0].body.body;
+    assert.deepEqual(statements.flatMap((statement) => statement.directive ?? []), ['custom']);
+    assert.equal(statements.at(-1).expression.value, 'use strict');
+    assert.doesNotMatch(flattened.deobfuscated.code, /table/);
+  }
+});
+
+test('removing rotation plumbing from a comma expression does not create a directive', () => {
+  const options = { ecmaVersion: 'latest', sourceType: 'script' };
+  const rotation = `!function(A,B){var d=D,a=A();while(!![]){try{
+    var C=parseInt(d(0x0))/0x1+parseInt(d(0x1))/0x2;
+    if(C===B)break;else a.push(a.shift());
+  }catch(E){a.push(a.shift());}}}(T,0x2)`;
+  const setup = `function T(){var a=["1x","2x","hello"]; T=function(){return a;}; return T();}
+  function D(i){i=i-0x0; var arr=T(); var out=arr[i]; return out;}
+  const label = D(0x2);`;
+  for (const expression of [`${rotation}, "use strict"`, `"use " + "strict", ${rotation}`]) {
+    const { deobfuscated } = analyze(`${expression};\n${setup}`);
+    const body = parse(deobfuscated.code, options).body;
+    assert.ok(body.every((statement) => statement.directive === undefined));
+    assert.match(deobfuscated.code, /"use strict"/);
+    assert.match(deobfuscated.code, /const label = "hello"/);
+    assert.doesNotMatch(deobfuscated.code, /while/);
+  }
+});
+
+test('an invalid first rewrite keeps the original source and reports the rejection', () => {
+  const source = 'const label = entry?. /* ?. */ ["name"];';
+  const report = analyze(source);
+  assert.equal(report.deobfuscated.code, source);
+  assert.equal(report.deobfuscated.changed, false);
+  assert.equal(report.metadata.parsed, true);
+  assert.ok(report.metadata.diagnostics.some((line) => /rewrite.*could not be parsed/i.test(line)));
+});
+
+test('an invalid unflattening keeps the last valid output and reports the rejection', () => {
+  const source = 'var T = { abcde: function(a, b) { return a in b; } }; ' +
+    'for (let x = T.abcde("p", obj); x;) {} const greeting = atob("aGk=");';
+  const report = analyze(source);
+  assert.equal(report.deobfuscated.code, source.replace('atob("aGk=")', '"hi"'));
+  assert.equal(report.metadata.parsed, true);
+  assert.ok(report.metadata.diagnostics.some((line) => /rewrite.*could not be parsed/i.test(line)));
+});
+
 const sources = [
   ...readdirSync(new URL('./fixtures/encoded/', import.meta.url)).map((name) => [`fixture ${name}`, read(`./fixtures/encoded/${name}`)]),
   ['generated self-defining loader', selfDefiningLoader()],

@@ -694,7 +694,7 @@ test('a dispatch loop is put back in the order it runs', () => {
   assert.ok(ids(report).includes('script-injection'), ids(report).join());
   // The order comes from a table, the loop is a for (;;), and the last case returns.
   assert.match(flat(`function f() { var _0xt = { 'abcde': '1|0' }; var _0x1 = _0xt.abcde.split('|'), _0x2 = 0; for (;;) { switch (_0x1[_0x2++]) { case '0': return a + b; case '1': var a = 1; continue; } break; } }`).replace(/\s+/g, ' '),
-    /function f\(\) \{ *var a = 1; return a \+ b; \}/);
+    /function f\(\) \{ *;? *var a = 1; return a \+ b; \}/);
   // Anything that is not exactly this shape is left as it is.
   const kept = [
     loader('1|3|0'), // a case that never runs
