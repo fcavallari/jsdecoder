@@ -194,8 +194,8 @@ export function analyzeSync(given, options = {}, captureDecryptionContext = fals
   for (const { pair } of input.chunks) if (pair) pairs.set(pair, { left: (pairs.get(pair)?.left ?? 0) + 1, read: false, found: new Set() });
   // Scripts a PHP file prints with echo are read as layers, as is text handed over by the emulator:
   // code and actions it observed. All of it is only ever parsed.
-  const printedScripts = php?.printed.trim()
-    ? extractScripts(php.printed).chunks.map((chunk) => ({ code: chunk.code, via: `PHP output, ${chunk.label}` })) : [];
+  const printedPage = php?.printed.trim() ? extractScripts(php.printed) : undefined;
+  const printedScripts = printedPage?.chunks.map((chunk) => ({ code: chunk.code, via: `PHP output, ${chunk.label}` })) ?? [];
   let outputIndex = 0;
   for (const item of [...printedScripts, ...(options.observed ?? [])]) {
     outputIndex++;
@@ -361,13 +361,16 @@ export function analyzeSync(given, options = {}, captureDecryptionContext = fals
       scripts.push({ start, end: deobfuscatedCode.length, body: Boolean(chunk.body) });
     }
   }
-  report.input = { kind: input.kind, scripts: input.chunks.length, externalScripts: [...new Set(input.externalScripts)] };
+  const externalScripts = [...new Set([...input.externalScripts, ...(printedPage?.externalScripts ?? [])])];
+  report.input = { kind: input.kind, scripts: input.chunks.length, externalScripts };
   if (stored) report.input.unwrapped = { rounds: stored.rounds, serialized: stored.serialized, cutAtStart: Boolean(input.cutAtStart), cutAtEnd: Boolean(input.cutAtEnd) };
   report.deobfuscated = { code: deobfuscatedCode, changed: totals.changes > 0 || input.kind !== 'javascript' || Boolean(stored), layers };
   if (scripts.length) report.deobfuscated.scripts = scripts;
 
   // How much of the code the rules could actually read.
   const reasons = [];
+  const omittedExternalScripts = externalScripts.length > 0;
+  if (omittedExternalScripts) reasons.push('External script contents were not analyzed.');
   const encoder = encoderSignature(source);
   if (!parsed) reasons.push('Part of the source could not be parsed, so no rules ran on it.');
   let opaque = false;
@@ -416,7 +419,7 @@ export function analyzeSync(given, options = {}, captureDecryptionContext = fals
     if (input.cutAtEnd) reasons.push('The text ends inside a script, so the end of that script may be missing.');
   }
   const partial = totals.exhausted || totals.invalidLayer || totals.unresolvedCode || totals.skippedLayers ||
-    totals.skippedLayerOrigins || totals.skippedFoldedLayers || php || cut || ambiguous;
+    totals.skippedLayerOrigins || totals.skippedFoldedLayers || omittedExternalScripts || php || cut || ambiguous;
   report.verdict = { confidence: opaque || !parsed || (ambiguous && !merged.size) ? 'low' : partial ? 'medium' : 'high', reasons };
   if (opaque) {
     const { severity, title, description } = RULES['opaque-code'];

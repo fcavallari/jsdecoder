@@ -11,7 +11,7 @@ Try it in the browser at <https://fcavallari.github.io/jsdecoder/>. The page ana
 - **Deobfuscates statically.** Constant expressions are folded by a small evaluator that models values instead of running code: joined strings, `atob`, `String.fromCharCode`, `String.fromCodePoint`, escapes, array tricks, obfuscator.io string arrays (plain, Base64 and RC4, with rotation and lookup wrappers, in both its current format and the one used before 2020) and its control-flow flattening (helper tables and dispatch loops), Dean Edwards' packer, JSFuck and JJEncode. Code passed to `eval`, `Function` or a string timer is decoded and analyzed again as a layer, up to five deep.
 - **Finds sinks through disguises.** Aliases (`const e = eval`), indirect calls (`(0, eval)(x)`), computed names (`window['ev' + 'al']`), and `x.constructor.constructor`.
 - **Follows data.** Cookies, storage, form values, keystrokes and clipboard text are tracked through lexical bindings to `fetch`, XHR, `sendBeacon`, WebSocket, image beacons and redirects.
-- **Says how far to trust itself.** `report.verdict.confidence` is `low` when the code could not be parsed or stayed unreadable. Code that stayed unreadable raises an `opaque-code` finding; code that could not be parsed sets `metadata.parsed` to `false`, and `risk` is then `unknown` rather than `none` unless the part that did parse raised findings. Either way an empty report is not mistaken for a clean one.
+- **Says how far to trust itself.** `report.verdict.confidence` is `low` when the code could not be parsed or stayed unreadable. Unreadable code raises an `opaque-code` finding. If parsing fails, `metadata.parsed` is `false` and `risk` is `unknown` when there are no findings. External script references found in the markup cap confidence at `medium` because their contents are outside the analysis.
 
 ### Decoding limits
 
@@ -153,7 +153,7 @@ The web page is served with a Content Security Policy that allows only its own f
 
 ### CLI analysis coverage
 
-`analyze - --json` includes `coverage` independently of risk. `parsed` means the supplied input was parsed with high confidence. `partial` preserves findings while flagging decoding loss, incomplete parsing, a fragment or limited confidence. Neither state establishes that a checkout was fully observed.
+`analyze - --json` includes `coverage` independently of risk. `parsed` means the supplied input was parsed with high confidence. `partial` preserves findings while flagging decoding loss, incomplete parsing, a fragment or limited confidence. When `input.externalScripts` lists references left outside the analysis, `coverage.reasons` includes `external_scripts_not_analyzed`, even if `metadata.parsed` is `true`. Neither state establishes that a checkout was fully observed.
 
 With `analyze - --json --coverage` a size refusal also emits JSON with only a coverage object, state `unread` and reason `source_limit`. Exit code 2 still means a size refusal. The number of bytes observed through the first overflowing chunk is a lower bound. Without this option, stdout stays empty on refusal. Check the exit status before consuming a report.
 
