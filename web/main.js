@@ -1,4 +1,3 @@
-import '@fontsource/league-spartan/latin-700.css';
 import '@fontsource/figtree/latin-400.css';
 import '@fontsource/figtree/latin-600.css';
 import './style.css';
@@ -584,14 +583,3 @@ if (shared && 'DecompressionStream' in window) {
 
 // Motion is switched on from here, so nothing is ever hidden if this script fails.
 document.documentElement.classList.add('motion');
-const seen = new IntersectionObserver((entries) => {
-  for (const entry of entries) {
-    if (!entry.isIntersecting) continue;
-    entry.target.classList.add('is-in');
-    seen.unobserve(entry.target);
-  }
-}, { rootMargin: '0px 0px -8% 0px' });
-document.querySelectorAll('.rise, .shutter').forEach((node, index) => {
-  node.style.setProperty('--d', `${(index % 4) * 70}ms`);
-  seen.observe(node);
-});

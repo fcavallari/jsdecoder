@@ -24,13 +24,11 @@
         <div class="tile statement">
           <p>Analyze suspicious code</p>
           <div class="note">
-            <p>Static analysis runs locally in your browser. Emulation is optional and runs in a sandbox.</p>
-            <a class="primary dark" href="#analyze">Analyze a script</a>
-          </div>
+            <p>Static analysis runs locally in your browser. Emulation is optional and runs in a sandbox.</p>          </div>
         </div>
 
-        <section id="analyze" class="tile source shutter" data-ui aria-labelledby="source-title">
-          <div class="shutter-inner">
+        <section id="analyze" class="tile source" aria-labelledby="source-title">
+          <div class="source-inner">
             <div class="source-head">
               <h2 id="source-title">Suspicious source</h2>
               <span id="status" role="status">Ready</span>
@@ -75,7 +73,7 @@
       </section>
 
       <section id="result" class="board results" aria-label="Report">
-        <article class="tile risk rise" data-ui data-level="none">
+        <article class="tile risk" data-level="none">
           <h3>Risk</h3>
           <strong id="risk">No report yet</strong>
           <p><span id="score" class="num"></span><span id="score-note"></span></p>
@@ -86,12 +84,12 @@
           </div>
         </article>
 
-        <article class="tile findings rise" data-ui>
+        <article class="tile findings">
           <div class="tile-head"><h3>Findings</h3><span id="findings-count" class="num"></span></div>
           <ul id="findings"></ul>
         </article>
 
-        <article class="tile readable rise" data-ui>
+        <article class="tile readable">
           <div class="tile-head"><h3>Readable source</h3><span id="readable-count" class="num"></span></div>
           <div id="readable"></div>
           <div id="readable-tools" class="tools" hidden>
@@ -99,7 +97,7 @@
           </div>
         </article>
 
-        <article class="tile indicators rise" data-ui>
+        <article class="tile indicators">
           <div class="tile-head"><h3>Indicators</h3><span id="indicators-count" class="num"></span></div>
           <div id="indicators"></div>
           <div id="indicator-tools" class="tools" hidden>
@@ -109,7 +107,7 @@
           </div>
         </article>
 
-        <article class="tile decoded rise" data-ui>
+        <article class="tile decoded">
           <div class="tile-head"><h3>Decoded strings</h3><span id="decoded-count" class="num"></span></div>
           <div id="decoded"></div>
         </article>
@@ -123,65 +121,57 @@
         <p>Your report ends above. From here down is the manual: what gets scored, every rule, and how a script is read.</p>
       </div>
       <section id="signals" class="mosaic" aria-labelledby="signals-title">
-        <div class="tile m-head rise"><h2 id="signals-title">Signals, one score</h2><p>Each finding adds its points once. The total stops at 100.</p></div>
+        <div class="tile m-head"><h2 id="signals-title">Signals, one score</h2><p>Each finding adds its points once. The total stops at 100.</p></div>
 
-        <article class="tile m-chain rise" data-ui>
-          <code class="big" aria-hidden="true">socket.onmessage =<br />&nbsp;&nbsp;(e) =&gt; eval(e.data)</code>
-          <span class="sev" data-level="critical">critical</span>
+        <article class="tile">
           <div class="cap"><b>Remote code execution chain <span class="num">+70</span></b><span>A WebSocket message callback that calls an execution sink, inline or through a named handler. The only critical signal.</span></div>
         </article>
 
-        <article class="tile m-dyn rise" data-ui>
-          <span class="figure num" aria-hidden="true">+25</span>
+        <article class="tile">
           <div class="cap"><b>Dynamic code execution <span class="num">+25</span></b><span>eval, Function and string timers, aliased or spelled out of pieces.</span></div>
         </article>
 
-        <article class="tile m-inject rise" data-ui>
-          <span class="sev fit" data-level="high" aria-hidden="true">high</span>
+        <article class="tile">
           <div class="cap"><b>Dynamic script source <span class="num">+15</span></b><span>A script element fed a computed URL.</span></div>
         </article>
 
-        <article class="tile m-socket rise" data-ui>
-          <code class="big" aria-hidden="true">new <br />WebSocket(<br />&nbsp;'wss://</code>
+        <article class="tile">
           <div class="cap"><b>WebSocket connection <span class="num">+15</span></b><span>Every new WebSocket, with its endpoint listed under indicators.</span></div>
         </article>
 
-        <article class="tile m-data rise" data-ui>
-          <code class="big" aria-hidden="true">document.cookie</code>
+        <article class="tile">
           <div class="cap"><b>Browser data access <span class="num">+15</span></b><span>Cookies, localStorage and sessionStorage.</span></div>
         </article>
 
-        <article class="tile m-net rise" data-ui>
-          <span class="figure num" aria-hidden="true">+10</span>
+        <article class="tile">
           <div class="cap"><b>Network request <span class="num">+10</span></b><span>fetch, XMLHttpRequest and sendBeacon.</span></div>
         </article>
 
-        <article class="tile m-obf rise" data-ui>
-          <code class="big" aria-hidden="true">atob('aHR0cHM6Ly9jb2xs</code>
+        <article class="tile">
           <div class="cap"><b>Obfuscated content <span class="num">+10</span></b><span>Base64, escape-heavy literals and character-code strings. Printable Base64, hex and percent-encoded text is decoded for you.</span></div>
         </article>
       </section>
 
       <section class="board catalogue" aria-labelledby="catalogue-title">
-        <div class="tile rules rise">
+        <div class="tile rules">
           <h2 id="catalogue-title">Every rule</h2>
           <div id="rule-list"></div>
         </div>
       </section>
 
       <section id="how" class="grow" aria-labelledby="how-title">
-        <h2 id="how-title" class="rise">Parse, fold, match, score</h2>
+        <h2 id="how-title">Parse, fold, match, score</h2>
 
-        <div class="stage s1 rise">
-          <div class="tile" data-ui>
+        <div class="stage s1">
+          <div class="tile">
             <pre><code>eval(payload);</code></pre>
           </div>
           <h3>Read as text</h3>
           <p>The source is a string of at most 2 MiB. Your browser never imports, evaluates or runs it.</p>
         </div>
 
-        <div class="stage s2 rise">
-          <div class="tile" data-ui>
+        <div class="stage">
+          <div class="tile">
             <pre><code>CallExpression
   callee  Identifier "eval"
   arguments
@@ -192,8 +182,8 @@
           <p>Acorn turns the text into a syntax tree. Constant expressions are then folded on paper: joined strings, decoded Base64, string-array lookups, packed and JSFuck payloads.</p>
         </div>
 
-        <div class="stage s3 rise">
-          <div class="tile" data-ui>
+        <div class="stage">
+          <div class="tile">
             <ul class="mini">
               <li><span>Remote code execution chain</span><span class="num">+70</span><span class="sev" data-level="critical">critical</span></li>
               <li><span>Dynamic code execution</span><span class="num">+25</span><span class="sev" data-level="high">high</span></li>
@@ -207,7 +197,7 @@
       </section>
 
       <section id="terminal" class="board close" aria-labelledby="terminal-title">
-        <div class="tile cli rise">
+        <div class="tile cli">
           <h2 id="terminal-title">terminal</h2>
           <details open name="cli">
             <summary>Analyze</summary>

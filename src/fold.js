@@ -1203,8 +1203,6 @@ export function createEvaluator(ast, source) {
     string(node) { const result = value(node); return typeof result === 'string' ? result : undefined; },
     /** The name of the built-in a callee resolves to (eval, Function, setTimeout, ...), or undefined. */
     nativeName(node) { const result = value(node); return isObject(result) && result.t === 'native' ? result.name : undefined; },
-    /** The source of a Function() built from folded text, when `node` evaluates to one. */
-    builtCode(node) { const result = value(node); return isObject(result) && result.t === 'code' && result.code !== UNKNOWN ? result.code : undefined; },
     /** The function node an identifier or expression resolves to. */
     functionNode(node) { if (isFunction(node)) return node; const result = value(node); return isObject(result) && result.t === 'fn' ? result.node : undefined; },
     /** The single expression the variable an Identifier node refers to is ever given, when it has exactly one. */
