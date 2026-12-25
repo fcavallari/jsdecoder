@@ -222,7 +222,7 @@ export function analyzeSync(given, options = {}, captureDecryptionContext = fals
     // Reads one text: runs the rules on it, folds it, and queues the code it hands to eval and the like.
     // `known` names findings already reported for the same script, which a second reading must not repeat.
     const study = (tree, code, exact, known) => {
-      const evaluator = createEvaluator(tree, code);
+      const evaluator = createEvaluator(tree, code, { runsAgain: isLayer || Boolean(chunk.body) });
       const locate = (node) => {
         const start = exact ? chunk.base + node.start : chunk.base;
         const end = exact ? chunk.base + node.end : chunk.end;

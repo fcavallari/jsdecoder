@@ -16,6 +16,7 @@ import { storedScripts, unescapeStored } from './unwrap.js';
 import { readPhp, startsLikePhp, phpScripts } from './php.js';
 import { validateSource, checkReferrer, checkVariables, DEFAULT_REFERRER } from './validate.js';
 import { GUEST_ENVIRONMENT } from './guest.js';
+import { stackGauge } from './stack-depth.js';
 
 const DEFAULTS = { timeoutMs: 2000, memoryBytes: 64 * 1024 * 1024, stackBytes: 160 * 1024 };
 // QuickJS's own limit counts about eight bytes per allocation in this build, so it bounds the number of
@@ -27,6 +28,7 @@ const MAX_RECORDED = 2 * 1024 * 1024;
 const MAX_INSTRUMENTED = 8 * 1024 * 1024;
 const DRAIN_ROUNDS = 30;
 const UNRECORDED = 'an action was taken that could not be recorded';
+const OUT_OF_STACK = 'the sample ran out of stack, or came close, and an action taken then may not have been recorded';
 const FUNCTIONS = new Set(['FunctionDeclaration', 'FunctionExpression', 'ArrowFunctionExpression']);
 const FIELDS = ['url', 'method', 'body', 'code', 'html'];
 const KINDS = new Set(['eval', 'Function', 'timer', 'fetch', 'xhr', 'beacon', 'websocket', 'websocket-send', 'worker',
@@ -36,10 +38,11 @@ const KINDS = new Set(['eval', 'Function', 'timer', 'fetch', 'xhr', 'beacon', 'w
  * Rewrites mentions of eval so the guest can record what is evaluated without changing what it means.
  * A direct call keeps its callee, so it still sees local variables: eval(x) becomes eval(__jsd_e(x)).
  * Any other reference becomes the recording indirect eval. The text is only parsed here, never run.
- * `names` says what the two recorders are called in this run.
+ * `names` says what the two recorders are called in this run. When it also names a `room` function, every
+ * catch and finally calls that first; see emulate.
  */
 export function instrument(code, names = { direct: '__jsd_e', indirect: '__jsd_ie' }) {
-  if (typeof code !== 'string' || !code.includes('eval')) return code;
+  if (typeof code !== 'string' || !(names.room ? /eval|catch|finally/ : /eval/).test(code)) return code;
   let ast;
   try {
     ast = parse(code, { ecmaVersion: 'latest', sourceType: 'script', allowReturnOutsideFunction: true, allowHashBang: true });
@@ -87,12 +90,18 @@ export function instrument(code, names = { direct: '__jsd_e', indirect: '__jsd_i
         if (parent?.type === 'AssignmentExpression' && parent.left === node) return;
         edits.push({ at: node.start, end: node.end, text: recorder });
       },
+      TryStatement(node) {
+        if (!names.room) return;
+        for (const block of [node.handler?.body, node.finalizer]) if (block) edits.push({ at: block.start + 1, text: `${names.room}();` });
+      },
     });
   } catch {
     return code;
   }
   if (!edits.length) return code;
-  edits.sort((a, b) => a.at - b.at || (a.text === ')' ? -1 : 1));
+  // At one place: what closes an argument, then what is only put in, then what replaces the text there.
+  const rank = (edit) => (edit.text === ')' ? 0 : edit.end === undefined ? 1 : 2);
+  edits.sort((a, b) => a.at - b.at || rank(a) - rank(b));
   let out = '';
   let cursor = 0;
   for (const edit of edits) {
@@ -103,10 +112,6 @@ export function instrument(code, names = { direct: '__jsd_e', indirect: '__jsd_i
   return out + code.slice(cursor);
 }
 
-/**
- * Runs source in the sandbox and returns what it tried to do.
- * `source` is one script, or a list of scripts that share one page.
- */
 export { DEFAULT_REFERRER, checkReferrer };
 
 const isScript = (code) => {
@@ -133,27 +138,72 @@ function pageScripts(source) {
   return [...inMarkup, ...(php.printed.trim() ? runnable(extractScripts(php.printed).chunks) : [])];
 }
 
+/** A fresh interpreter instance. Nothing carries over between two of them, and memory is released with each. */
+async function startInstance(stackBytes) {
+  const QuickJS = await newQuickJSWASMModuleFromVariant(variant);
+  const runtime = QuickJS.newRuntime();
+  runtime.setMemoryLimit(ALLOCATION_LIMIT);
+  runtime.setMaxStackSize(stackBytes);
+  const context = runtime.newContext();
+  return { memory: QuickJS.getWasmMemory(), runtime, context, dispose() { context.dispose(); runtime.dispose(); } };
+}
+
+/**
+ * Runs source in the sandbox and returns what it tried to do.
+ * `source` is one script, or a list of scripts that share one page.
+ *
+ * A sample may run out of stack and act just then, when nothing can be recorded. So one that used a good
+ * part of its stack is run once more, in the time that is left, with twice as much. If that turns out
+ * differently, the first run was cut short: it is not called complete, and what only the second one shows is
+ * added to the events. In the second run each catch and finally also starts with a call that fails until there is stack
+ * enough to record an action, so that the sample's own handler runs in the first caller where it can be seen.
+ */
 export async function emulate(source, options = {}) {
   const scripts = Array.isArray(source) ? source : [source];
   for (const script of scripts) validateSource(script, options);
-  const { timeoutMs, memoryBytes, stackBytes } = { ...DEFAULTS, ...options };
-  const referrer = checkReferrer(options.referrer ?? DEFAULT_REFERRER);
-  const variables = checkVariables(options.variables);
+  const settings = { ...DEFAULTS, ...options };
+  settings.referrer = checkReferrer(options.referrer ?? DEFAULT_REFERRER);
+  settings.variables = checkVariables(options.variables);
+  const { deadline, depth, ...result } = await runOnce(scripts, settings);
+  if (!(depth > settings.stackBytes / 4)) return result;
+  const isStopped = result.stopped === 'timeout' || result.stopped === 'memory';
+  const left = deadline - Date.now();
+  // A second run needs about as long as the first. Without the time for it, whether the stack was enough is not known.
+  const again = isStopped || left < settings.timeoutMs / 2 ? undefined
+    : await runOnce(scripts, { ...settings, stackBytes: settings.stackBytes * 2, deadline, room: true });
+  // The time, a random number or the length of a function may differ between the runs. That is not another action.
+  const alike = (event) => JSON.stringify(event).replace(/(\/\/[^/?#"\\]*)|\d+/g, (_, host) => host ?? '#');
+  const seen = new Set(result.events.map(alike));
+  const added = (again?.events ?? []).filter((event) => !seen.has(alike(event)));
+  if (again && (again.stopped === result.stopped || again.stopped === 'completed')) {
+    // With stack to spare both runs go equally deep. One that was cut short comes near the limit in either run,
+    // but not always deeper in the second: raising the error can take more stack than the action would have.
+    const isNear = Math.max(depth, again.depth) > settings.stackBytes - 2048;
+    if (!isNear || (again.depth === depth && !added.length)) return result;
+  }
+  if (!isStopped) result.stopped = 'error';
+  result.diagnostics.push(OUT_OF_STACK);
+  result.truncated ||= Boolean(again?.truncated) || result.events.length + added.length > MAX_EVENTS;
+  result.events = [...result.events, ...added].slice(0, MAX_EVENTS);
+  return result;
+}
+
+async function runOnce(scripts, { timeoutMs, memoryBytes, stackBytes, referrer, variables, room, deadline }) {
   // Fresh names for the eval recorders, so a sample cannot be written to shadow them; see guest.js.
   const suffix = Array.from(globalThis.crypto.getRandomValues(new Uint8Array(10)), (byte) => String.fromCharCode(97 + (byte % 26))).join('');
-  const names = { direct: `__jsd_e_${suffix}`, indirect: `__jsd_ie_${suffix}` };
+  const names = { direct: `__jsd_e_${suffix}`, indirect: `__jsd_ie_${suffix}`, ...(room ? { room: `__jsd_r_${suffix}` } : {}) };
   const result = { ran: true, stopped: 'completed', truncated: false, events: [], diagnostics: [] };
   let recorded = 0;
   let instrumented = 0;
   let halted; // set by the host when it interrupts the guest; the guest cannot fake it
   const seen = new Set(); // anti-debugging loops repeat one action thousands of times; keep each once
-  let runtime;
-  let context;
+  let instance;
+  let used;
   try {
-    // A fresh interpreter instance for every run: nothing carries over, and its memory is released after.
-    const QuickJS = await newQuickJSWASMModuleFromVariant(variant);
-    const memory = QuickJS.getWasmMemory();
-    const deadline = Date.now() + timeoutMs;
+    used = await stackGauge(startInstance);
+    instance = await startInstance(stackBytes);
+    const { memory, runtime, context } = instance;
+    deadline ??= Date.now() + timeoutMs;
     const ceiling = memory.buffer.byteLength + memoryBytes;
     // The interpreter asks the host to enlarge its memory. Refusing here is a hard cap that holds even
     // inside one native operation, where the deadline below is not polled.
@@ -169,11 +219,7 @@ export async function emulate(source, options = {}) {
       if (Date.now() > deadline) halted ??= 'timeout';
       return Boolean(halted);
     };
-    runtime = QuickJS.newRuntime();
-    runtime.setMemoryLimit(ALLOCATION_LIMIT);
-    runtime.setMaxStackSize(stackBytes);
     runtime.setInterruptHandler(overBudget);
-    context = runtime.newContext();
 
     // The guest's two doors. Arguments are copied out as strings; one is parsed as JSON data, the other
     // as JavaScript syntax. Neither is evaluated.
@@ -273,10 +319,11 @@ export async function emulate(source, options = {}) {
       result.stopped = 'error';
       result.diagnostics.push(`sandbox error: ${String(error?.message ?? error).slice(0, 200)}`);
     }
-  } finally {
-    // An interrupted or exhausted guest may not tear down cleanly. The instance is dropped either way.
-    try { context?.dispose(); runtime?.dispose(); } catch { /* released with the instance */ }
   }
+  result.deadline = deadline;
+  result.depth = instance ? used(instance.memory, stackBytes * 1.5) : 0;
+  // An interrupted or exhausted guest may not tear down cleanly. The instance is dropped either way.
+  try { instance?.dispose(); } catch { /* released with the instance */ }
   return result;
 }
 
