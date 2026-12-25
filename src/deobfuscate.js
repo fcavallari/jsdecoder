@@ -18,7 +18,90 @@ function literalText(value) {
   return undefined;
 }
 
+const ACTS = new Set(['AssignmentExpression', 'UpdateExpression', 'AwaitExpression', 'YieldExpression', 'TaggedTemplateExpression', 'ImportExpression', 'ClassExpression']);
+// Decoding helpers the evaluator reads as part of the call around them; making one does nothing by itself.
+const isHelper = (node) => (node.type === 'NewExpression' && ['TextDecoder', 'Uint8Array'].includes(node.callee.name)) ||
+  (node.type === 'CallExpression' && node.callee.type === 'MemberExpression' && node.callee.object.name === 'Buffer');
+
+/**
+ * Finds what an expression does besides having a value: atob("aGk=", send()) is "hi", but it also calls
+ * send. The evaluator reads the value and ignores the rest, so a fold has to keep it.
+ */
+function createEffects(evaluator) {
+  const known = new Map(); // node -> whether running it does something
+  const callers = new Set(); // calls whose value is known but whose function does something: the call is kept
+  // v ? 1 : send(), v?.[send()]: whether send runs is not known, so the choice has to be kept with it.
+  const undecided = (node) => node.type === 'ChainExpression' || (node.type === 'LogicalExpression' && evaluator.value(node.left) === UNKNOWN) ||
+    (node.type === 'ConditionalExpression' && evaluator.value(node.test) === UNKNOWN);
+  const acts = (node) => ACTS.has(node.type) || (node.type === 'UnaryExpression' && node.operator === 'delete') ||
+    ((node.type === 'CallExpression' || node.type === 'NewExpression') && evaluator.value(node) === UNKNOWN && !isHelper(node));
+  // The parts of an expression that run whenever it does.
+  const parts = (node) => {
+    if (/Function/.test(node.type) || node.type === 'Literal' || node.type === 'Identifier') return [];
+    if (node.type === 'LogicalExpression') {
+      const left = evaluator.value(node.left);
+      const decided = left === UNKNOWN ? false : node.operator === '??' ? left !== undefined && left !== null
+        : Boolean(left) === (node.operator === '||');
+      return decided ? [node.left] : [node.left, node.right];
+    }
+    if (node.type === 'ConditionalExpression') {
+      const test = evaluator.value(node.test);
+      return test === UNKNOWN ? [node.test, node.consequent, node.alternate] : [node.test, test ? node.consequent : node.alternate];
+    }
+    const out = [];
+    for (const [key, child] of Object.entries(node)) {
+      if (SKIP_KEYS.has(key)) continue;
+      if (Array.isArray(child)) { for (const item of child) if (typeof item?.type === 'string') out.push(item); }
+      else if (typeof child?.type === 'string') out.push(child);
+    }
+    return out;
+  };
+  // What a call the evaluator followed returns: function () { return void send() || "a"; }
+  const returned = (node) => {
+    if (node.type !== 'CallExpression' || evaluator.value(node) === UNKNOWN) return undefined;
+    const fn = evaluator.functionNode(node.callee);
+    if (!fn || fn.params.length) return undefined;
+    return fn.body.type !== 'BlockStatement' ? fn.body : fn.body.body[0]?.type === 'ReturnStatement' ? fn.body.body[0].argument : undefined;
+  };
+  // Without recursion, since encoders write expressions thousands of terms deep; each node is looked at once.
+  const has = (root) => {
+    const stack = [root];
+    const opened = new Set();
+    while (stack.length) {
+      const node = stack.at(-1);
+      if (known.has(node)) { stack.pop(); continue; }
+      const inner = parts(node);
+      const body = returned(node);
+      if (body) inner.push(body);
+      if (!opened.has(node)) {
+        opened.add(node);
+        if (acts(node)) { known.set(node, true); continue; }
+        for (const item of inner) if (!known.has(item) && !opened.has(item)) stack.push(item);
+        continue;
+      }
+      known.set(node, inner.some((item) => known.get(item)));
+      if (body && known.get(body)) callers.add(node);
+      stack.pop();
+    }
+    return known.get(root);
+  };
+  /** The outermost expressions in `root` that do something, in order. It can be `root` itself. */
+  const list = (root) => {
+    const out = [];
+    const stack = [root];
+    while (stack.length) {
+      const node = stack.pop();
+      if (!has(node)) continue;
+      if (acts(node) || undecided(node) || callers.has(node)) out.push(node);
+      else for (const item of parts(node)) stack.push(item);
+    }
+    return out.sort((a, b) => a.start - b.start);
+  };
+  return { has, list };
+}
+
 export function rewrite(ast, source, evaluator) {
+  const effects = createEffects(evaluator);
   const edits = [];
   const removable = [];
   const plumbing = new Set(evaluator.plumbing);
@@ -76,7 +159,10 @@ export function rewrite(ast, source, evaluator) {
     return kept;
   };
 
-  const visit = (node, parent, key) => {
+  // Statements that follow one with no semicolon. A fold that starts with ( would turn the two into a call.
+  const unseparated = new Set();
+  // `used` is false for an expression kept only for what it does: its value need not be shown.
+  const visit = (node, parent, key, used = true) => {
     if (!node || typeof node.type !== 'string') return;
     if (plumbing.has(node)) {
       // A declaration can be taken out whole. An expression can only go with its statement or from a comma list.
@@ -99,7 +185,21 @@ export function rewrite(ast, source, evaluator) {
       return;
     }
     const text = candidate(node, parent, key);
-    if (text !== undefined) { edits.push({ start: node.start, end: node.end, text }); return; }
+    let kept = text !== undefined ? effects.list(node) : undefined;
+    if (parent?.type === 'ExpressionStatement' || (parent?.type === 'SequenceExpression' && node !== parent.expressions.at(-1))) used = false;
+    if (kept?.[0] === node && !used) kept = undefined;
+    if (kept && !kept.length) { edits.push({ start: node.start, end: node.end, text }); return; }
+    if (kept) {
+      // atob("aGk=", send()) becomes (send(), "hi"): the text around each kept part is replaced.
+      let from = node.start;
+      kept.forEach((item, index) => {
+        edits.push({ start: from, end: item.start, text: index ? ', ' : '(' });
+        visit(item, null, null, false);
+        from = item.end;
+      });
+      edits.push({ start: from, end: node.end, text: `, ${text})` });
+      return;
+    }
     // A resolved lookup can still be too large to inline. Its accessor must remain available.
     if (node.type === 'CallExpression' && evaluator.hasStringArray) {
       const value = evaluator.string(node);
@@ -118,7 +218,7 @@ export function rewrite(ast, source, evaluator) {
       const bracket = source.lastIndexOf('[', node.property.start - 1);
       const direct = bracket >= node.object.end && /^[\s(]*$/.test(source.slice(bracket + 1, node.property.start));
       const between = direct ? source.slice(node.object.end, bracket) : undefined;
-      if (property !== undefined && IDENTIFIER.test(property) && !numeric && between !== undefined) {
+      if (property !== undefined && IDENTIFIER.test(property) && !numeric && between !== undefined && !effects.has(node.property)) {
         const optional = between.lastIndexOf('?.');
         edits.push(optional >= 0
           ? { start: node.object.end + optional, end: node.end, text: `?.${property}` }
@@ -131,8 +231,14 @@ export function rewrite(ast, source, evaluator) {
       if (SKIP_KEYS.has(childKey)) continue;
       if (node.type === 'MemberExpression' && childKey === 'property' && !node.computed) continue;
       if (node.type === 'Property' && childKey === 'key' && !node.computed) continue;
-      if (Array.isArray(child)) for (const item of child) visit(item, node, childKey);
-      else if (child && typeof child.type === 'string') visit(child, node, childKey);
+      if (Array.isArray(child)) {
+        let before;
+        for (const item of child) {
+          if (item?.type === 'ExpressionStatement' && before && source.charAt(before.end - 1) !== ';') unseparated.add(item.start);
+          visit(item, node, childKey);
+          before = item;
+        }
+      } else if (child && typeof child.type === 'string') visit(child, node, childKey);
     }
   };
 
@@ -149,7 +255,9 @@ export function rewrite(ast, source, evaluator) {
     !evaluator.stats.plumbingKept && !incomplete;
   if (resolved) edits.push(...removable);
 
-  edits.sort((a, b) => a.start - b.start || b.end - a.end);
+  // At one place, an insertion goes before what follows it, and the longest replacement goes first.
+  const inserts = (edit) => edit.start === edit.end;
+  edits.sort((a, b) => a.start - b.start || inserts(b) - inserts(a) || b.end - a.end);
   // The output is gathered as pieces and joined once. Reading the last character of a string that is
   // being appended to makes the engine flatten it every time, which is quadratic over many edits.
   const pieces = [];
@@ -164,6 +272,7 @@ export function rewrite(ast, source, evaluator) {
   for (const edit of edits) {
     if (edit.start < cursor) continue;
     put(source.slice(cursor, edit.start));
+    if (edit.text.startsWith('(') && unseparated.delete(edit.start)) put(';');
     // return!![] must not become returntrue, nor typeof(x) typeof"y" glued to a name on either side.
     if (WORD.test(last) && WORD.test(edit.text.charAt(0))) put(' ');
     put(edit.text);

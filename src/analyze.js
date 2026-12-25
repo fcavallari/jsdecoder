@@ -256,7 +256,9 @@ export function analyzeSync(given, options = {}, captureDecryptionContext = fals
           for (const finding of again.result.findings) known.add(finding.id);
           output = { code: again.output.code, changes: output.changes + flat.changes + again.output.changes };
           tableCalls = again.result.stats.tableCalls;
-          result = { ...result, layers: [...result.layers.map((layer) => ({ ...layer, at: layer.at ?? locate(layer.node) })), ...again.result.layers.map((layer) => ({ ...layer, at: again.locate(layer.node) }))] };
+          // A sink only the later reading sees may be given code that could not be read.
+          const stats = { ...result.stats, unreadDynamicCode: result.stats.unreadDynamicCode || again.result.stats.unreadDynamicCode };
+          result = { ...result, stats, layers: [...result.layers.map((layer) => ({ ...layer, at: layer.at ?? locate(layer.node) })), ...again.result.layers.map((layer) => ({ ...layer, at: again.locate(layer.node) }))] };
         }
       } catch (error) {
         // Folded text that no longer parses is shown as it is and not read again.

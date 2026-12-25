@@ -301,6 +301,7 @@ export const GUEST_ENVIRONMENT = String.raw`
   var realEval = G.eval, RealFunction = G.Function;
   function prepared(code) { try { var out = instrument(code); return typeof out === 'string' ? out : code; } catch (e) { return code; } }
   function passThrough(code) {
+    if (code === realEval) return recordedEval;
     if (typeof code !== 'string') return code;
     if (apply(S.trim, code, [])) emit('eval', { code: code });
     return prepared(code);
