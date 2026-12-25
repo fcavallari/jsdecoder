@@ -219,7 +219,24 @@ test('the CLI runs emulation only when asked, in a thread it can kill', () => {
   assert.equal(JSON.parse(loop.stdout).emulation.stopped, 'timeout');
 });
 
-test('the CLI honours --emulate-ms and reports when one native call outlasts it', () => {
+test('the CLI gives the sandbox the time --emulate-ms asks for', () => {
+  // The sample watches the clock for a second, which fits the default two seconds. How fast the machine
+  // is does not matter: only a limit below a second can end the run before the request.
+  const source = 'var start = Date.now(); while (Date.now() - start < 1000) {} fetch("https://c.example.net/late");';
+  const emulation = (limit) => {
+    const result = spawnSync(process.execPath, [cli, 'analyze', '-', '--json', '--emulate', '--emulate-ms', limit], { input: source, encoding: 'utf8', timeout: 30000 });
+    assert.equal(result.status, 0, result.stderr);
+    return JSON.parse(result.stdout).emulation;
+  };
+  const short = emulation('300');
+  assert.equal(short.stopped, 'timeout');
+  assert.deepEqual(kinds(short), []);
+  const long = emulation('10000');
+  assert.equal(long.stopped, 'completed');
+  assert.deepEqual(kinds(long), ['fetch']);
+});
+
+test('the CLI reports when one native call outlasts the sandbox limit', () => {
   // A regular expression with catastrophic backtracking. QuickJS polls the deadline inside it, so this
   // normally ends as a timeout; the worker kill ("killed") is the backstop and is not forced here.
   const stuck = 'fetch("https://c.example.net/a"); /^(a+)+$/.test("a".repeat(64) + "!");';
