@@ -1,8 +1,41 @@
-// The page's pieces of work that finish later: a sandbox run in a worker, formatting the readable code in
-// a worker, and the Format button. Each must give way when the text or report it started from is no longer
-// the one on screen. Nothing here touches the DOM, so the tests drive it with a stand-in worker.
+// The page's worker tasks must give way when the text or report they started from is no longer
+// the one on screen. Nothing here touches the DOM, so the tests drive them with stand-in workers.
 
+const ANALYSIS_ANSWER_MS = 30000;
 const SANDBOX_ANSWER_MS = 12000;
+
+/** Analyze in one worker. Cancellation terminates it and resolves the result to null. */
+export function startAnalysisRun({ createWorker, text, timeoutMs = ANALYSIS_ANSWER_MS }) {
+  let finish;
+  const result = new Promise((resolve, reject) => {
+    let worker;
+    let timer;
+    let done = false;
+    finish = (error, report = null) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      worker?.terminate();
+      if (error) reject(error);
+      else resolve(report);
+    };
+
+    try {
+      worker = createWorker();
+      worker.onmessage = ({ data }) => {
+        if (data?.report) finish(null, data.report);
+        else finish(new Error(data?.error || 'The analysis worker returned no report.'));
+      };
+      worker.onerror = () => finish(new Error('The analysis worker could not finish.'));
+      worker.onmessageerror = () => finish(new Error('The analysis report could not be read.'));
+      timer = setTimeout(() => finish(new Error('The analysis did not answer and was stopped.')), timeoutMs);
+      worker.postMessage({ source: text });
+    } catch (error) {
+      finish(error);
+    }
+  });
+  return { result, cancel: () => finish() };
+}
 
 /** Stop an in-flight run when any of the environment inputs changes. */
 export function watchSandboxSettings({ rows, addButton, referrer, cancel }) {

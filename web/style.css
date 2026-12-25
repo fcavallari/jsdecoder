@@ -119,6 +119,7 @@ textarea:focus-visible { outline-offset: -2px; }
 .scan { position: absolute; inset: 0 0 auto 0; height: 72px; background: var(--accent); opacity: 0; pointer-events: none; }
 .actions { display: flex; align-items: center; gap: 8px; }
 .actions button { flex: none; }
+#cancel-analysis[hidden] { display: none; }
 .actions small { margin-left: 8px; color: var(--muted); font-size: 13px; line-height: 1.4; }
 
 /* Sandbox settings */

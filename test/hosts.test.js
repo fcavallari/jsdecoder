@@ -6,7 +6,7 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { analyzeInSandbox } from '../bin/sandbox-host.js';
 import { formatInWorker } from '../bin/format-host.js';
-import { startSandboxRun, startFormatRun, editorFormatter, referrerOption, watchSandboxSettings } from '../web/runs.js';
+import { startAnalysisRun, startSandboxRun, startFormatRun, editorFormatter, referrerOption, watchSandboxSettings } from '../web/runs.js';
 import { emulate, analyzeWithEmulation } from '../src/emulate.js';
 
 const cli = fileURLToPath(new URL('../bin/jsdecoder.js', import.meta.url));
@@ -68,6 +68,55 @@ test('the format worker formats every piece within its budget', async () => {
   assert.equal(result.stopped, false);
   assert.ok(result.deobfuscated.code.includes('function f(a, b) {'));
   assert.ok(result.deobfuscated.layers[0].code.includes('function g(x) {'));
+});
+
+// --- the page's static analysis run --------------------------------------------------------------
+
+function fakeAnalysisRun(overrides = {}) {
+  const posted = [];
+  const worker = { terminated: 0, terminate() { this.terminated++; }, postMessage(message) { posted.push(message); } };
+  const run = startAnalysisRun({ createWorker: () => worker, text: 'const value = 1;', ...overrides });
+  return { ...run, worker, posted };
+}
+
+test('static analysis delivers one report and terminates its worker', async () => {
+  const { result, worker, posted, cancel } = fakeAnalysisRun();
+  const report = { risk: 'none' };
+  assert.deepEqual(posted, [{ source: 'const value = 1;' }]);
+  worker.onmessage({ data: { report } });
+  cancel();
+  worker.onmessage({ data: { report: { risk: 'high' } } });
+  assert.equal(await result, report);
+  assert.equal(worker.terminated, 1);
+});
+
+test('cancelling static analysis terminates the worker and discards a late report', async () => {
+  const { result, worker, cancel } = fakeAnalysisRun();
+  cancel();
+  cancel();
+  worker.onmessage({ data: { report: { risk: 'high' } } });
+  worker.onerror();
+  assert.equal(await result, null);
+  assert.equal(worker.terminated, 1);
+});
+
+test('static analysis reports worker failures and timeouts', async () => {
+  const failed = fakeAnalysisRun();
+  failed.worker.onmessage({ data: { error: 'source exceeds the limit' } });
+  await assert.rejects(failed.result, /source exceeds the limit/);
+  assert.equal(failed.worker.terminated, 1);
+
+  const broken = fakeAnalysisRun();
+  broken.worker.onerror();
+  await assert.rejects(broken.result, /worker could not finish/);
+  assert.equal(broken.worker.terminated, 1);
+
+  const silent = fakeAnalysisRun({ timeoutMs: 20 });
+  await assert.rejects(silent.result, /analysis did not answer/);
+  assert.equal(silent.worker.terminated, 1);
+
+  const cannotStart = fakeAnalysisRun({ createWorker() { throw new Error('Cannot create worker'); } });
+  await assert.rejects(cannotStart.result, /Cannot create worker/);
 });
 
 // --- the page's sandbox run ----------------------------------------------------------------------
