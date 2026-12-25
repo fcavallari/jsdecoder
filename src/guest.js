@@ -374,6 +374,10 @@ export const GUEST_ENVIRONMENT = String.raw`
   }
   defineProperty(G, CONFIG.names.direct, { value: passThrough });
   defineProperty(G, CONFIG.names.indirect, { value: recordedEval });
+  // Only in a run made because an earlier one ran out of stack; see emulate. Fails with the same error
+  // unless there is stack enough left for an action to be recorded.
+  function descend(depth) { return depth ? descend(depth - 1) + 1 : stringify('room').length; }
+  if (CONFIG.names.room) defineProperty(G, CONFIG.names.room, { value: function () { descend(24); } });
   defineLocation(G);
   // Add ordinary global variables and properties to the pretend environment only.
   CONFIG.variables.forEach(function (entry) {

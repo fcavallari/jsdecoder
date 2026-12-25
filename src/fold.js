@@ -8,6 +8,7 @@ import { full, ancestor } from 'acorn-walk';
 import { parse } from 'acorn';
 import { decodeBase64, decodeHex } from './bytes.js';
 import { bindingKeys } from './scope.js';
+import { createOrder } from './order.js';
 import { findXorDecoders, decodeXorBase64url } from './xor-reader.js';
 
 export const UNKNOWN = Symbol('unknown');
@@ -191,7 +192,8 @@ function unpack(payload, radix, count, words) {
   return cap(payload.replace(/\b\w+\b/g, (word) => (table.has(word) ? table.get(word) : word)));
 }
 
-export function createEvaluator(ast, source) {
+/** `runsAgain`: the code is not a script of its own, but text such as a handler that may run many times. */
+export function createEvaluator(ast, source, { runsAgain = false } = {}) {
   // Every table below is keyed by binding, not by spelling: `E` in one function is not `E` in another.
   const bindingOf = bindingKeys(ast);
   const name = (node) => (node?.type === 'Identifier' ? bindingOf(node) : undefined);
@@ -500,11 +502,15 @@ export function createEvaluator(ast, source) {
     return UNKNOWN;
   }
 
-  function identifier(id, depth) {
+  const readEarly = createOrder(ast, name, (id) => !reassigned.has(id) && Boolean(soleDefinition(id)), runsAgain);
+
+  /** What a name stands for, where `at` (when given) reads it. */
+  function identifier(id, depth, at) {
     if (reassigned.has(id)) return UNKNOWN;
     if (!definitions.has(id)) return lookupGlobal(id);
     const node = soleDefinition(id);
     if (!node) return UNKNOWN;
+    if (at && readEarly(at, node)) return UNKNOWN;
     if (isFunction(node)) return { t: 'fn', node };
     const value = evaluate(node, depth + 1);
     return isObject(value) && value.t === 'array' && (impure.has(id) || handedOver.has(id)) ? UNKNOWN : value;
@@ -781,7 +787,7 @@ export function createEvaluator(ast, source) {
         }
         return array(items);
       }
-      case 'Identifier': return identifier(name(node), depth);
+      case 'Identifier': return identifier(name(node), depth, node);
       case 'UnaryExpression': {
         if (node.operator === 'void') return undefined;
         const value = evaluate(node.argument, depth + 1);
