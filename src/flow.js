@@ -1,10 +1,10 @@
 // Source-to-sink data flow: does something sensitive reach something that leaves the page?
 //
-// The analysis is name-based and flow-insensitive within one script: a variable that is ever assigned
-// tainted data is tainted everywhere. That over-approximates, so findings are limited to destinations that
-// are absolute URLs, or (for cookies, keystrokes and clipboard text) destinations that could not be read.
+// The analysis tracks lexical bindings within one script. Any assignment of tainted data marks the
+// binding throughout that script. Findings require an absolute URL, or an unresolved destination
+// for cookies, keystrokes and clipboard text.
 import { full } from 'acorn-walk';
-import { bindingKeys } from './scope.js';
+import { patternIdentifiers } from './scope.js';
 
 const KEY_EVENTS = new Set(['keydown', 'keyup', 'keypress']);
 const KEY_PROPERTIES = new Set(['key', 'keyCode', 'which', 'code', 'charCode']);
@@ -34,18 +34,18 @@ function given(node, depth = 0) {
   return [node];
 }
 
-export function collectFlows(ast, evaluator, helpers) {
+export function collectFlows(ast, evaluator, helpers, bindingOf) {
   const { property, browserObject, isNew, prefix } = helpers;
-  const tainted = new Map(); // variable name -> Set of kinds
+  const keyOf = (node) => node?.type === 'Identifier' ? bindingOf(node) : undefined;
+  const tainted = new Map(); // binding -> Set of kinds
   const keyParams = new Set(); // first parameter of key event listeners
-  // What a variable has held: { request, url, socket, image }. Kept by binding, so that `t` in one function
-  // is not `t` in another. A name declared as a request is also kept by name, for code that hands it to a
-  // function whose parameter is spelled the same.
-  const bindingOf = bindingKeys(ast);
+  // Which receiver each binding can refer to. Aliases of one receiver share its XHR URL.
   const held = new Map();
-  const heldByName = new Map();
-  const holder = (node) => (name(node) ? held.get(bindingOf(node)) ?? heldByName.get(node.name) : undefined);
-  const holderFor = (map, id) => { if (!map.has(id)) map.set(id, {}); return map.get(id); };
+  const holder = (node) => held.get(keyOf(node));
+  const calls = new WeakMap();
+  const receiverArguments = new Map(); // parameter binding -> argument binding, when consistent across calls
+  const minimumArity = new Map();
+  const writes = new Map();
   const flows = [];
 
   const destination = (node) => {
@@ -66,7 +66,7 @@ export function collectFlows(ast, evaluator, helpers) {
       if (key === 'cookie' && browserObject(node.object, 'document')) return 'cookie';
       if (browserObject(node, 'localStorage') || browserObject(node, 'sessionStorage')) return 'storage';
       if (key === 'value') return 'form';
-      if (KEY_PROPERTIES.has(key) && keyParams.has(name(node.object))) return 'keys';
+      if (KEY_PROPERTIES.has(key) && keyParams.has(keyOf(node.object))) return 'keys';
     }
     if (node.type === 'CallExpression') {
       const method = property(node.callee);
@@ -82,10 +82,11 @@ export function collectFlows(ast, evaluator, helpers) {
     if (depth > 200) { evaluator.stats.exhausted = true; return into; }
     const kind = sourceKind(node);
     if (kind) into.add(kind);
-    if (node.type === 'Identifier') for (const item of tainted.get(node.name) ?? []) into.add(item);
+    if (node.type === 'Identifier') for (const item of tainted.get(keyOf(node)) ?? []) into.add(item);
     if (isFunction(node)) return into;
     for (const child of children(node)) {
       if (node.type === 'MemberExpression' && child === node.property && !node.computed) continue;
+      if (node.type === 'Property' && child === node.key && child !== node.value && !node.computed) continue;
       taintOf(child, into, depth + 1);
     }
     return into;
@@ -98,62 +99,110 @@ export function collectFlows(ast, evaluator, helpers) {
     const set = tainted.get(id);
     for (const kind of kinds) if (!set.has(kind)) { set.add(kind); changed = true; }
   };
-  const root = (node) => { let current = node; while (current?.type === 'MemberExpression') current = current.object; return name(current); };
+  const rootBinding = (node) => { let current = node; while (current?.type === 'MemberExpression') current = current.object; return keyOf(current); };
+  const noteWrites = (pattern) => {
+    for (const identifier of patternIdentifiers(pattern)) {
+      const key = bindingOf(identifier);
+      writes.set(key, (writes.get(key) ?? 0) + 1);
+    }
+  };
 
   full(ast, (node) => {
     if (node.type === 'CallExpression' && property(node.callee) === 'addEventListener' &&
         KEY_EVENTS.has(evaluator.string(node.arguments[0]))) {
       const listener = evaluator.functionNode(node.arguments[1]);
-      if (name(listener?.params[0])) keyParams.add(listener.params[0].name);
+      const key = keyOf(listener?.params[0]);
+      if (key) keyParams.add(key);
     }
     if (node.type === 'AssignmentExpression' && /^onkey(down|up|press)$/.test(property(node.left) ?? '')) {
       const listener = evaluator.functionNode(node.right);
-      if (name(listener?.params[0])) keyParams.add(listener.params[0].name);
+      const key = keyOf(listener?.params[0]);
+      if (key) keyParams.add(key);
     }
-    const target = node.type === 'VariableDeclarator' ? node.id : node.type === 'AssignmentExpression' ? node.left : undefined;
-    if (name(target)) for (const value of given(node.init ?? node.right)) {
-      const holds = { request: isNew(value, 'XMLHttpRequest'), socket: isNew(value, 'WebSocket'), image: isImage(value) };
-      if (!holds.request && !holds.socket && !holds.image) continue;
-      const kept = [holderFor(held, bindingOf(target))];
-      if (node.type === 'VariableDeclarator') kept.push(holderFor(heldByName, target.name));
-      for (const entry of kept) {
-        if (holds.request) entry.request = true;
-        if (holds.image) entry.image = true;
-        // Of several addresses, the one that says most about where the data goes.
-        if (holds.socket) {
-          const to = destination(value.arguments[0]);
-          if (!entry.socket || REACH[to.kind] > REACH[entry.socket.kind]) entry.socket = to;
+    if (node.type === 'CallExpression') {
+      const target = evaluator.functionNode(node.callee);
+      if (target) {
+        calls.set(node, target);
+        const spread = node.arguments.findIndex((argument) => argument.type === 'SpreadElement');
+        const arity = Math.min(target.params.length, spread === -1 ? node.arguments.length : spread);
+        minimumArity.set(target, Math.min(minimumArity.get(target) ?? arity, arity));
+        for (let index = 0; index < arity; index++) {
+          const id = keyOf(target.params[index]);
+          if (!id) continue;
+          const argument = keyOf(node.arguments[index]);
+          if (argument === id) continue;
+          // Combining different receivers here could pair a destination from one call with data from another.
+          if (!receiverArguments.has(id)) receiverArguments.set(id, argument);
+          else if (receiverArguments.get(id) !== argument) receiverArguments.set(id, undefined);
         }
       }
     }
+    const target = node.type === 'VariableDeclarator' ? node.id : node.type === 'AssignmentExpression' ? node.left : undefined;
+    if (node.type === 'AssignmentExpression' || (node.type === 'VariableDeclarator' && node.init)) noteWrites(target);
+    if (node.type === 'UpdateExpression') noteWrites(node.argument);
+    if (node.type === 'ForInStatement' || node.type === 'ForOfStatement') {
+      if (node.left.type === 'VariableDeclaration') for (const declaration of node.left.declarations) noteWrites(declaration.id);
+      else noteWrites(node.left);
+    }
+    const key = keyOf(target);
+    if (key) for (const value of given(node.init ?? node.right)) {
+      const holds = { request: isNew(value, 'XMLHttpRequest'), socket: isNew(value, 'WebSocket'), image: isImage(value) };
+      if (!holds.request && !holds.socket && !holds.image) continue;
+      if (!held.has(key)) held.set(key, {});
+      const entry = held.get(key);
+      if (holds.request) entry.request = true;
+      if (holds.image) entry.image = true;
+      // Of several addresses, the one that says most about where the data goes.
+      if (holds.socket) {
+        const to = destination(value.arguments[0]);
+        if (!entry.socket || REACH[to.kind] > REACH[entry.socket.kind]) entry.socket = to;
+      }
+    }
   });
-  full(ast, (node) => {
-    if (node.type !== 'CallExpression' || property(node.callee) !== 'open' || !name(node.callee.object)) return;
-    for (const entry of [held.get(bindingOf(node.callee.object)), heldByName.get(node.callee.object.name)]) if (entry?.request) entry.url = node.arguments[1];
-  });
+  // Missing arguments and unknown spread positions invalidate a link, without walking
+  // the full parameter list at every call.
+  for (const [target, arity] of minimumArity) {
+    for (let index = arity; index < target.params.length; index++) receiverArguments.delete(keyOf(target.params[index]));
+  }
+  for (const [parameter, argument] of receiverArguments) {
+    if (writes.has(parameter) || (writes.get(argument) ?? 0) > 1) receiverArguments.delete(parameter);
+  }
 
   for (let pass = 0; pass < 12; pass++) {
     changed = false;
+    for (const [parameter, argument] of receiverArguments) {
+      const entry = held.get(argument);
+      if (entry && !held.has(parameter)) {
+        held.set(parameter, entry);
+        changed = true;
+      }
+    }
     full(ast, (node) => {
-      if (node.type === 'VariableDeclarator' && node.init) mark(name(node.id), taintOf(node.init));
-      if (node.type === 'AssignmentExpression') mark(root(node.left), taintOf(node.right));
+      if (node.type === 'VariableDeclarator' && node.init) mark(keyOf(node.id), taintOf(node.init));
+      if (node.type === 'AssignmentExpression') mark(rootBinding(node.left), taintOf(node.right));
       if (node.type === 'CallExpression') {
         const method = property(node.callee);
         if (['push', 'unshift', 'append', 'set', 'add'].includes(method)) {
           const kinds = new Set();
           for (const argument of node.arguments) taintOf(argument, kinds);
-          mark(root(node.callee.object), kinds);
+          mark(rootBinding(node.callee.object), kinds);
         }
         // promise.then(text => ...) and array.forEach(item => ...): the callback's first parameter carries the data.
         if (['then', 'forEach', 'map'].includes(method) && isFunction(node.arguments[0])) {
-          mark(name(node.arguments[0].params[0]), taintOf(node.callee.object));
+          mark(keyOf(node.arguments[0].params[0]), taintOf(node.callee.object));
         }
-        const target = evaluator.functionNode(node.callee);
-        if (target && !isFunction(node.callee)) node.arguments.forEach((argument, index) => mark(name(target.params[index]), taintOf(argument)));
+        const target = calls.get(node);
+        if (target && !isFunction(node.callee)) node.arguments.forEach((argument, index) => mark(keyOf(target.params[index]), taintOf(argument)));
       }
     });
     if (!changed) break;
   }
+
+  full(ast, (node) => {
+    if (node.type !== 'CallExpression' || property(node.callee) !== 'open') return;
+    const entry = holder(node.callee.object);
+    if (entry?.request) entry.url = node.arguments[1];
+  });
 
   const report = (node, kinds, dest, how) => {
     const leaving = [...kinds].filter((kind) => dest.kind === 'absolute' || (dest.kind === 'unresolved' && ALWAYS_SENSITIVE.has(kind)));
