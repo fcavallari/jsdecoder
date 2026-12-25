@@ -240,6 +240,7 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
     return !ancestors.filter(isExecutionScope).some((scope) => (changes?.get(scope) ?? Infinity) < node.start);
   };
   const assignmentsTo = new Map();
+  const assignmentsByScope = new Map();
   let aliasesDocument = false;
   // (function (d) { ... })(document): the parameter is the document inside the function.
   const bindParameters = (node, _state, ancestors) => {
@@ -264,14 +265,22 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
   const assignedScript = (node, ancestors) => {
     const identifier = name(node);
     if (!identifier) return false;
-    const scope = resolveBinding(identifier, ancestors)?.scope;
-    let latest;
-    for (const assignment of assignmentsTo.get(identifier) ?? []) {
-      if (assignment.start >= node.start || (latest && assignment.start < latest.start)) continue;
-      if (!('scope' in assignment)) assignment.scope = resolveBinding(identifier, assignment.ancestors)?.scope;
-      if (assignment.scope === scope) latest = assignment;
+    // Grouped by scope and in order of position, so that a name reused thousands of times stays cheap.
+    if (!assignmentsByScope.has(identifier)) {
+      const byScope = new Map();
+      for (const assignment of assignmentsTo.get(identifier) ?? []) {
+        const scope = resolveBinding(identifier, assignment.ancestors)?.scope;
+        if (!byScope.has(scope)) byScope.set(scope, []);
+        byScope.get(scope).push(assignment);
+      }
+      for (const list of byScope.values()) list.sort((a, b) => a.start - b.start);
+      assignmentsByScope.set(identifier, byScope);
     }
-    return Boolean(latest) && scriptCreation(latest.right, latest.ancestors);
+    const list = assignmentsByScope.get(identifier).get(resolveBinding(identifier, ancestors)?.scope) ?? [];
+    let low = 0;
+    let high = list.length; // how many of them start before this point
+    while (low < high) { const middle = (low + high) >> 1; if (list[middle].start < node.start) low = middle + 1; else high = middle; }
+    return low > 0 && scriptCreation(list[low - 1].right, list[low - 1].ancestors);
   };
   const websocketReceiver = (node, ancestors) => isNew(node, 'WebSocket') || boundSocket(node, ancestors);
   const scriptReceiver = (node, ancestors) => scriptCreation(node, ancestors) || boundScript(node, ancestors) || assignedScript(node, ancestors);

@@ -23,6 +23,15 @@ function children(node) {
   return out;
 }
 
+/** What a variable may be given: x = a ? new XMLHttpRequest() : new ActiveXObject(...), or x = y = new ... */
+function given(node, depth = 0) {
+  if (!node || depth > 8) return [];
+  if (node.type === 'ConditionalExpression') return [...given(node.consequent, depth + 1), ...given(node.alternate, depth + 1)];
+  if (node.type === 'LogicalExpression') return [...given(node.left, depth + 1), ...given(node.right, depth + 1)];
+  if (node.type === 'AssignmentExpression') return given(node.right, depth + 1);
+  return [node];
+}
+
 export function collectFlows(ast, evaluator, helpers) {
   const { property, browserObject, isNew, prefix } = helpers;
   const tainted = new Map(); // variable name -> Set of kinds
@@ -86,10 +95,11 @@ export function collectFlows(ast, evaluator, helpers) {
       const listener = evaluator.functionNode(node.right);
       if (name(listener?.params[0])) keyParams.add(listener.params[0].name);
     }
-    if (node.type === 'VariableDeclarator' && name(node.id)) {
-      if (isNew(node.init, 'XMLHttpRequest')) requests.set(node.id.name, undefined);
-      if (isNew(node.init, 'WebSocket')) sockets.set(node.id.name, node.init.arguments[0]);
-      if (isImage(node.init)) images.add(node.id.name);
+    const target = node.type === 'VariableDeclarator' ? name(node.id) : node.type === 'AssignmentExpression' ? name(node.left) : undefined;
+    if (target) for (const value of given(node.init ?? node.right)) {
+      if (isNew(value, 'XMLHttpRequest')) requests.set(target, undefined);
+      if (isNew(value, 'WebSocket')) sockets.set(target, value.arguments[0]);
+      if (isImage(value)) images.add(target);
     }
   });
   full(ast, (node) => {

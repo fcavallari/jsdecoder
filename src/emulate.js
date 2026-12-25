@@ -51,15 +51,18 @@ export function instrument(code, names = { direct: '__jsd_e', indirect: '__jsd_i
     ancestor(ast, {
       CallExpression(node) {
         if (node.callee.type !== 'Identifier' || node.callee.name !== 'eval' || !node.arguments.length) return;
-        if (node.arguments[0].type === 'SpreadElement') return;
         direct.add(node.callee);
-        edits.push({ at: node.arguments[0].start, text: `${names.direct}(` }, { at: node.arguments[0].end, text: ')' });
+        // eval(...list) is still a direct call. The recorder takes the whole list and gives back its first
+        // item, which is all eval looks at.
+        const last = node.arguments[0].type === 'SpreadElement' ? node.arguments.at(-1) : node.arguments[0];
+        edits.push({ at: node.arguments[0].start, text: `${names.direct}(` }, { at: last.end, text: ')' });
       },
       Identifier(node, _state, ancestors) {
         if (node.name !== 'eval' || direct.has(node)) return;
         const parent = ancestors.at(-2);
         if (parent?.type === 'CallExpression' && parent.callee === node && parent.arguments.length) return;
-        if (['VariableDeclarator', 'FunctionDeclaration', 'FunctionExpression', 'ArrowFunctionExpression', 'AssignmentPattern', 'RestElement', 'ArrayPattern', 'CatchClause'].includes(parent?.type) && parent.init !== node && parent.right !== node) return;
+        if (parent?.type === 'ArrowFunctionExpression' && parent.params.includes(node)) return; // but its body may be eval
+        if (['VariableDeclarator', 'FunctionDeclaration', 'FunctionExpression', 'AssignmentPattern', 'RestElement', 'ArrayPattern', 'CatchClause'].includes(parent?.type) && parent.init !== node && parent.right !== node) return;
         if (parent?.type === 'Property' && parent.shorthand) { edits.push({ at: node.end, text: `: ${names.indirect}` }); return; }
         if (parent?.type === 'AssignmentExpression' && parent.left === node) return;
         edits.push({ at: node.start, end: node.end, text: names.indirect });

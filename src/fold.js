@@ -562,7 +562,7 @@ export function createEvaluator(ast, source) {
       const { items } = recv;
       const plain = args.every(isPrimitive);
       switch (method) {
-        case 'join': { const sep = args.length ? toStr(args[0]) : ','; const parts = items.map((item) => (item == null ? '' : toStr(item))); return sep === UNKNOWN || parts.includes(UNKNOWN) ? UNKNOWN : cap(parts.join(sep)); }
+        case 'join': { const sep = args[0] === undefined ? ',' : toStr(args[0]); const parts = items.map((item) => (item == null ? '' : toStr(item))); return sep === UNKNOWN || parts.includes(UNKNOWN) ? UNKNOWN : cap(parts.join(sep)); }
         case 'reverse': return array([...items].reverse());
         case 'slice': return plain ? array(items.slice(...args)) : UNKNOWN;
         case 'concat': {
@@ -592,7 +592,7 @@ export function createEvaluator(ast, source) {
     if (typeof recv === 'boolean') return String(recv);
     if (method === 'split') {
       if (args[0] !== undefined && typeof args[0] !== 'string') return UNKNOWN;
-      const parts = recv.split(args[0], typeof args[1] === 'number' ? args[1] : undefined);
+      const parts = recv.split(args[0], args[1]); // the limit is a primitive: "" and false mean 0
       return parts.length > MAX_ARRAY ? UNKNOWN : array(parts);
     }
     if (method === 'replace' || method === 'replaceAll') {
@@ -820,8 +820,7 @@ export function createEvaluator(ast, source) {
         return test === UNKNOWN ? UNKNOWN : evaluate(test ? node.consequent : node.alternate, depth + 1);
       }
       case 'SequenceExpression':
-        // (a, b) is only b when a does nothing; folding it otherwise would drop a's effect from the readable source.
-        if (!node.expressions.slice(0, -1).every((item) => item.type === 'Literal' || isPrimitive(evaluate(item, depth + 1)))) return UNKNOWN;
+        // (a, b) is b. Whatever a does is kept in the readable source by the rewriter.
         return evaluate(node.expressions.at(-1), depth + 1);
       case 'MemberExpression': {
         if (node.object.type === 'Super') return UNKNOWN;
