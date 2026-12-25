@@ -213,10 +213,28 @@ test('an SVG script is run once, in the reading that parses', async () => {
   }
 });
 
-test('large Base64 payloads are decoded within the time limit', async () => {
-  const { events, stopped } = await emulate(`var t = btoa(new Array(30001).join("x")); for (var i = 0; i < 70; i++) var d = atob(t); fetch("https://c.example.net/" + d.length);`);
-  assert.equal(stopped, 'completed');
-  assert.deepEqual(events.map((event) => event.url), ['https://c.example.net/30000']);
+test('large Base64 payloads are decoded without a call per character', async () => {
+  // Timed against a decoder that makes those calls, on the same machine, since a slow one can take any time.
+  const slow = `function (text) {
+    var alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/", out = "", bits = 0, count = 0;
+    for (var j = 0; j < text.length; j++) {
+      bits = (bits << 6) | Reflect.apply("".indexOf, alphabet, [text[j]]); count += 6;
+      if (count >= 8) { count -= 8; out += Reflect.apply(String.fromCharCode, String, [(bits >> count) & 255]); }
+    }
+    return out;
+  }`;
+  const time = async (decoder) => {
+    const started = performance.now();
+    const { events, stopped } = await emulate(`var decode = ${decoder}, t = btoa(new Array(30001).join("x"));
+      for (var i = 0; i < 10; i++) var d = decode(t); fetch("https://c.example.net/" + d.length);`, { timeoutMs: 20_000 });
+    assert.equal(stopped, 'completed');
+    assert.deepEqual(events.map((event) => event.url), ['https://c.example.net/30000']);
+    return performance.now() - started;
+  };
+  // The best of three each, taken in turns, so that a pause on a busy runner does not decide it.
+  let own = Infinity, reference = Infinity;
+  for (let round = 0; round < 3; round++) { own = Math.min(own, await time('atob')); reference = Math.min(reference, await time(slow)); }
+  assert.ok(own < reference * 0.75, `${own.toFixed(0)} ms, against ${reference.toFixed(0)} ms with a call per character`);
 });
 
 test('stand-ins still answer for what every object has', async () => {
