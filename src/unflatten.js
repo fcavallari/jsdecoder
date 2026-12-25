@@ -138,9 +138,7 @@ function rewriteFlattened(ast, source) {
   };
   walk(ast, null, null);
   const parentOf = (node) => parents.get(node)[0];
-  const keyOf = (node) => parents.get(node)[1];
   const functionOf = (node) => { let at = parentOf(node); while (at && !FUNCTIONS.has(at.type) && at.type !== 'Program') at = parentOf(at); return at; };
-  const inside = (node, outer) => node.start >= outer.start && node.end <= outer.end;
   // Lists are searched by position, so that many small functions reusing one name stay cheap to read.
   const firstAt = (list, start) => {
     let low = 0;

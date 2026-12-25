@@ -181,7 +181,6 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
     }
     return undefined;
   }
-  const dynamicSink = (node) => Boolean(sinkOf(node));
 
   const sinkCache = new WeakMap(); // one handler is often registered at many sites
   function directSink(callback) {

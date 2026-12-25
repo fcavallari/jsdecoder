@@ -36,7 +36,6 @@ export function phpScripts(source, php, extract) {
     chunks: [...clean.chunks, ...extra].sort((a, b) => a.base - b.base),
     externalScripts: [...new Set([...clean.externalScripts, ...plain.externalScripts])],
     elements: clean.elements,
-    tags: clean.tags,
     ambiguous: clean.ambiguous,
   };
 }
