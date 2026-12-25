@@ -16,6 +16,7 @@ import { decryptEmbeddedStrings } from './decrypt.js';
 const MAX_LAYER_DEPTH = 5;
 const MAX_LAYERS = 40;
 const MAX_LAYER_BYTES = 1024 * 1024;
+const MAX_LAYER_ORIGINS = 1000;
 const MAX_OCCURRENCES = 50;
 const MAX_UNFLATTEN_ROUNDS = 6;
 const SEVERITIES = ['critical', 'high', 'medium', 'low'];
@@ -124,8 +125,10 @@ export function analyzeSync(given, options = {}, captureDecryptionContext = fals
   const layers = [];
   const rewritten = [];
   const totals = { calls: 0, opaqueCalls: 0, tableCalls: 0, identifiers: 0, hexIdentifiers: 0, unresolvedLookups: 0, exhausted: false, changes: 0 };
-  const seenLayers = new Set();
+  const layersByCode = new Map();
   let layerBytes = 0;
+  let foldedLayerBytes = 0;
+  let layerOrigins = 0;
   let parsed = true;
 
   const mergeFinding = (finding, layer) => {
@@ -135,7 +138,7 @@ export function analyzeSync(given, options = {}, captureDecryptionContext = fals
       if (occurrences.length >= MAX_OCCURRENCES) break;
       // Offsets are kept in the text being read until here, where they are taken to the text as given.
       const placed = stored ? { ...occurrence, start: at(occurrence.start), end: at(occurrence.end) } : occurrence;
-      occurrences.push(layer ? { ...placed, layer } : placed);
+      occurrences.push(layer ? { ...placed, layer: layer.depth, layerId: layer.id } : placed);
     }
   };
 
@@ -157,20 +160,47 @@ export function analyzeSync(given, options = {}, captureDecryptionContext = fals
     mergeFinding({ id, severity, title, description, location: place, evidence: { snippet, occurrences: [{ ...place, start: element.base, end: element.end, snippet }] } });
   }
 
-  const queue = input.chunks.map((chunk) => ({ ...chunk, depth: 0 }));
+  const queue = input.chunks.map((chunk, index) => ({ ...chunk, depth: 0, script: index + 1 }));
+  const sourceOrigin = (via, anchor, exact, site) => ({
+    via, ...anchor, start: at(anchor.start), end: at(anchor.end), ...(!exact && { approximate: true, site }),
+  });
+  const queueLayer = (code, depth, anchor, origin) => {
+    let entry = layersByCode.get(code);
+    if (!entry) {
+      if (depth > MAX_LAYER_DEPTH || layers.length >= MAX_LAYERS || layerBytes + code.length > MAX_LAYER_BYTES) {
+        totals.skippedLayers = true;
+        return false;
+      }
+      const layer = { id: layers.length + 1, depth, via: origin.via, line: anchor.line, code, originalCode: code, origins: [] };
+      entry = { layer, keys: new Set() };
+      layersByCode.set(code, entry);
+      layers.push(layer);
+      layerBytes += code.length;
+      queue.push({ code, depth, base: anchor.start, end: anchor.end, layer });
+    }
+    const key = JSON.stringify(origin);
+    if (entry.keys.has(key)) return true;
+    // A layer retains its first origin even if other layers have used up the origin budget.
+    if (entry.layer.origins.length && layerOrigins >= MAX_LAYER_ORIGINS) {
+      totals.skippedLayerOrigins = true;
+    } else {
+      entry.keys.add(key);
+      entry.layer.origins.push(origin);
+      layerOrigins++;
+    }
+    return true;
+  };
   const pairs = new Map(); // per script with two readings: how many are left, whether one parsed, what it showed
   for (const { pair } of input.chunks) if (pair) pairs.set(pair, { left: (pairs.get(pair)?.left ?? 0) + 1, read: false, found: new Set() });
   // Scripts a PHP file prints with echo are read as layers, as is text handed over by the emulator:
   // code and actions it observed. All of it is only ever parsed.
   const printedScripts = php?.printed.trim()
     ? extractScripts(php.printed).chunks.map((chunk) => ({ code: chunk.code, via: `PHP output, ${chunk.label}` })) : [];
+  let outputIndex = 0;
   for (const item of [...printedScripts, ...(options.observed ?? [])]) {
-    if (typeof item?.code !== 'string' || !item.code.trim() || seenLayers.has(item.code)) continue;
-    if (layers.length >= MAX_LAYERS || layerBytes + item.code.length > MAX_LAYER_BYTES) { totals.skippedLayers = true; continue; }
-    seenLayers.add(item.code);
-    layerBytes += item.code.length;
-    layers.push({ depth: 1, via: String(item.via), line: 1, code: item.code });
-    queue.push({ code: item.code, base: 0, end: source.length, exact: false, label: String(item.via), depth: 1 });
+    outputIndex++;
+    if (typeof item?.code !== 'string' || !item.code.trim()) continue;
+    queueLayer(item.code, 1, { line: 1, start: 0, end: source.length }, { via: String(item.via), outputIndex });
   }
   // Read by position: shift() moves every remaining entry, which is quadratic over a page of many scripts.
   for (let next = 0; next < queue.length; next++) {
@@ -180,14 +210,12 @@ export function analyzeSync(given, options = {}, captureDecryptionContext = fals
     if (JJENCODE_START.test(chunk.code)) {
       const payload = decodeJJEncode(chunk.code);
       if (!payload?.trim()) totals.encodedUnread = 'JJEncode';
-      else if (!seenLayers.has(payload)) {
-        if (chunk.depth >= MAX_LAYER_DEPTH || layers.length >= MAX_LAYERS || layerBytes + payload.length > MAX_LAYER_BYTES) totals.skippedLayers = true;
-        else {
-          seenLayers.add(payload);
-          layerBytes += payload.length;
-          layers.push({ depth: chunk.depth + 1, via: 'JJEncode', line: position(chunk.base).line, code: payload });
-          totals.unwrapped ??= { line: position(chunk.base).line, snippet: chunk.code.trim().slice(0, 160) };
-          queue.push({ code: payload, base: chunk.base, end: chunk.end, exact: false, label: 'JJEncode', depth: chunk.depth + 1 });
+      else {
+        const anchor = { ...position(chunk.base), start: chunk.base, end: chunk.end };
+        const origin = isLayer ? { via: 'JJEncode', parentLayer: chunk.layer.id, start: 0, end: chunk.code.length }
+          : sourceOrigin('JJEncode', anchor, chunk.exact, { script: chunk.script, pass: 0, start: 0, end: chunk.code.length });
+        if (queueLayer(payload, chunk.depth + 1, anchor, origin)) {
+          totals.unwrapped ??= { line: anchor.line, snippet: chunk.code.trim().slice(0, 160) };
         }
       }
     }
@@ -231,29 +259,41 @@ export function analyzeSync(given, options = {}, captureDecryptionContext = fals
     };
     // Reads one text: runs the rules on it, folds it, and queues the code it hands to eval and the like.
     // `known` names findings already reported for the same script, which a second reading must not repeat.
-    const study = (tree, code, exact, known) => {
+    const study = (tree, code, pass, known) => {
       const evaluator = createEvaluator(tree, code, { runsAgain: isLayer || Boolean(chunk.body) });
+      const original = pass === 0;
+      const exact = original && chunk.exact;
       const locate = (node) => {
         const start = exact ? chunk.base + node.start : chunk.base;
         const end = exact ? chunk.base + node.end : chunk.end;
         return { ...position(start), start, end };
       };
       const result = collectFindings(tree, code, evaluator, locate, { concealed });
-      for (const finding of result.findings) if (!known?.has(finding.id)) mergeFinding(finding, chunk.depth);
+      for (const finding of result.findings) if (!known?.has(finding.id)) mergeFinding(finding, chunk.layer);
+      for (const { code: payload, node, via } of result.layers) {
+        // This is how encoders fetch a global, not a payload worth showing.
+        if (/^\s*return\s*[\w$./]+\s*;?\s*$/.test(payload)) continue;
+        const anchor = locate(node);
+        const site = { pass, start: node.start, end: node.end };
+        const origin = isLayer ? {
+          via, parentLayer: chunk.layer.id, ...(original ? { start: site.start, end: site.end } : { approximate: true, site }),
+        } : sourceOrigin(via, anchor, exact, { script: chunk.script, ...site });
+        queueLayer(payload, chunk.depth + 1, anchor, origin);
+      }
       const folded = rewrite(tree, code, evaluator);
       const foldedTree = folded.changes ? parseRewrite(folded.code, tree) : tree;
       const output = foldedTree ? folded : { code, changes: 0 };
       totals.unresolvedLookups += evaluator.stats.unresolvedAccessorCalls + evaluator.stats.unreadArrays;
       totals.exhausted ||= evaluator.stats.exhausted;
       totals.unresolvedCode ||= result.stats.unresolvedCode;
-      return { result, output, outputTree: foldedTree ?? tree, locate };
+      return { result, output, outputTree: foldedTree ?? tree };
     };
 
     try {
       const twin = !isLayer && chunk.pair ? pairs.get(chunk.pair) : undefined;
-      const first = study(ast, chunk.code, chunk.exact, twin?.found);
+      const first = study(ast, chunk.code, 0, twin?.found);
       if (twin) { twin.read = true; for (const finding of first.result.findings) twin.found.add(finding.id); }
-      let { result, output, outputTree, locate } = first;
+      let { result, output, outputTree } = first;
       let tableCalls = result.stats.tableCalls;
       // Control-flow flattening is undone in the folded text, which is then read again: the calls it
       // hid are plain calls there. The first reading keeps the exact positions of what it found.
@@ -265,14 +305,14 @@ export function analyzeSync(given, options = {}, captureDecryptionContext = fals
           if (!flat.changes) break;
           const flatTree = parseRewrite(flat.code, outputTree);
           if (!flatTree) break;
-          const again = study(flatTree, flat.code, false, known);
+          const again = study(flatTree, flat.code, round + 1, known);
           for (const finding of again.result.findings) known.add(finding.id);
           output = { code: again.output.code, changes: output.changes + flat.changes + again.output.changes };
           outputTree = again.outputTree;
           tableCalls = again.result.stats.tableCalls;
           // A sink only the later reading sees may be given code that could not be read.
           const stats = { ...result.stats, unreadDynamicCode: result.stats.unreadDynamicCode || again.result.stats.unreadDynamicCode };
-          result = { ...result, stats, layers: [...result.layers.map((layer) => ({ ...layer, at: layer.at ?? locate(layer.node) })), ...again.result.layers.map((layer) => ({ ...layer, at: again.locate(layer.node) }))] };
+          result = { ...result, stats };
         }
       } catch (error) {
         // If a later analysis cannot finish, keep the last validated output.
@@ -288,19 +328,12 @@ export function analyzeSync(given, options = {}, captureDecryptionContext = fals
         totals.opaqueCalls += result.stats.opaqueCalls;
         totals.identifiers += result.stats.identifiers;
         totals.hexIdentifiers += result.stats.hexIdentifiers;
-      }
-
-      for (const layer of result.layers) {
-        // `Function("return escape")()` is how encoders fetch a global, not a payload worth showing.
-        if (/^\s*return\s*[\w$./]+\s*;?\s*$/.test(layer.code)) continue;
-        if (seenLayers.has(layer.code)) continue;
-        // A layer left unread is unread code: decoys must not be able to push the real one past a limit quietly.
-        if (chunk.depth >= MAX_LAYER_DEPTH || layers.length >= MAX_LAYERS || layerBytes + layer.code.length > MAX_LAYER_BYTES) { totals.skippedLayers = true; continue; }
-        seenLayers.add(layer.code);
-        layerBytes += layer.code.length;
-        const anchor = layer.at ?? locate(layer.node);
-        layers.push({ depth: chunk.depth + 1, via: layer.via, line: anchor.line, code: layer.code });
-        queue.push({ code: layer.code, base: anchor.start, end: anchor.end, exact: false, label: layer.via, depth: chunk.depth + 1 });
+      } else if (output.changes) {
+        if (foldedLayerBytes + output.code.length > MAX_LAYER_BYTES) totals.skippedFoldedLayers = true;
+        else {
+          chunk.layer.code = output.code;
+          foldedLayerBytes += output.code.length;
+        }
       }
     } catch (error) {
       if (!(error instanceof RangeError)) throw error;
@@ -364,6 +397,8 @@ export function analyzeSync(given, options = {}, captureDecryptionContext = fals
     report.metadata.diagnostics.push(message);
   }
   if (totals.skippedLayers) reasons.push('More decoded layers exist than were analysed; the ones past the limit are unread.');
+  if (totals.skippedLayerOrigins) reasons.push('The decoded layer origin limit was reached; some origins are missing.');
+  if (totals.skippedFoldedLayers) reasons.push('The rewritten layer output limit was reached; indicator extraction used only the original text for some layers.');
   // Code that had to be unwrapped from an encoder was hidden on purpose, whatever it turns out to do.
   if (totals.unwrapped && !merged.has('obfuscation')) {
     const { severity, title, description } = RULES.obfuscation;
@@ -380,7 +415,8 @@ export function analyzeSync(given, options = {}, captureDecryptionContext = fals
     if (input.cutAtStart) reasons.push('The text starts inside a script, so the start of that script is missing.');
     if (input.cutAtEnd) reasons.push('The text ends inside a script, so the end of that script may be missing.');
   }
-  const partial = totals.exhausted || totals.invalidLayer || totals.unresolvedCode || totals.skippedLayers || php || cut || ambiguous;
+  const partial = totals.exhausted || totals.invalidLayer || totals.unresolvedCode || totals.skippedLayers ||
+    totals.skippedLayerOrigins || totals.skippedFoldedLayers || php || cut || ambiguous;
   report.verdict = { confidence: opaque || !parsed || (ambiguous && !merged.size) ? 'low' : partial ? 'medium' : 'high', reasons };
   if (opaque) {
     const { severity, title, description } = RULES['opaque-code'];
@@ -390,7 +426,8 @@ export function analyzeSync(given, options = {}, captureDecryptionContext = fals
   const findings = [...merged.values()].sort((a, b) => a.location.line - b.location.line || a.location.column - b.location.column);
   for (const finding of findings) addFinding(report, finding);
 
-  report.indicators = extractIndicators([source, report.deobfuscated.changed ? deobfuscatedCode : '', ...layers.map((layer) => layer.code)].join('\n'));
+  const layerTexts = layers.flatMap(({ code, originalCode }) => code === originalCode ? [code] : [originalCode, code]);
+  report.indicators = extractIndicators([source, report.deobfuscated.changed ? deobfuscatedCode : '', ...layerTexts].join('\n'));
   scoreReport(report, parsed && !ambiguous);
   if (captureDecryptionContext) decryptionContexts.set(report, { rewritten, source, at, position });
   return report;
