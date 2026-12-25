@@ -1,10 +1,9 @@
 import '@fontsource/figtree/latin-400.css';
 import '@fontsource/figtree/latin-600.css';
 import './style.css';
-import { analyze } from '../src/analyze.js';
 import { defang } from '../src/indicators.js';
 import { RULES } from '../src/rules.js';
-import { startSandboxRun, startFormatRun, editorFormatter, referrerOption, watchSandboxSettings } from './runs.js';
+import { startAnalysisRun, startSandboxRun, startFormatRun, editorFormatter, referrerOption, watchSandboxSettings } from './runs.js';
 import backdoor from './samples/websocket-backdoor.txt?raw';
 import skimmer from './samples/skimmer.txt?raw';
 import stringArray from './samples/string-array.txt?raw';
@@ -19,6 +18,8 @@ const MAX_SHARE = 24000;
 const $ = (selector) => document.querySelector(selector);
 const source = $('#source');
 const status = $('#status');
+const analyzeButton = $('#analyze-button');
+const cancelAnalysisButton = $('#cancel-analysis');
 const riskTile = $('.risk');
 const risk = $('#risk');
 const score = $('#score');
@@ -289,6 +290,7 @@ function renderRisk(report) {
 }
 
 function showEmpty() {
+  cancelAnalysis();
   formatter.cancel();
   cancelFormat();
   current = undefined;
@@ -322,27 +324,49 @@ function markStale() {
   else if (current) say(...reportStatus);
 }
 
-let analysisRun = 0;
+let analysisRun;
+function setAnalysisRun(run) {
+  analysisRun = run;
+  if (!run && document.activeElement === cancelAnalysisButton) analyzeButton.focus({ preventScroll: true });
+  cancelAnalysisButton.hidden = !run;
+}
+
+function cancelAnalysis(message) {
+  if (!analysisRun) return;
+  analysisRun.cancel();
+  setAnalysisRun(undefined);
+  if (message) say(message);
+}
+
 async function run() {
-  const runId = ++analysisRun;
+  cancelAnalysis();
+  cancelSandbox('');
   formatter.cancel();
-  if (!source.value.trim()) {
+  const text = source.value;
+  if (!text.trim()) {
     showEmpty();
     say('Nothing to analyze yet');
     return false;
   }
+  const job = startAnalysisRun({
+    createWorker: () => new Worker(new URL('./analyze-worker.js', import.meta.url), { type: 'module' }),
+    text,
+  });
+  setAnalysisRun(job);
+  say('Analyzing');
   try {
-    const text = source.value;
-    const report = await analyze(text);
-    if (runId !== analysisRun || source.value !== text) return false;
+    const report = await job.result;
+    if (!report || analysisRun !== job || source.value !== text) return false;
     present(report, text);
     return true;
   } catch (error) {
-    if (runId !== analysisRun) return false;
+    if (analysisRun !== job || source.value !== text) return false;
     // Never leave a previous script's report beside a failed run.
     showEmpty();
-    say(error.message, 'error');
+    say(error.message || 'The analysis could not start.', 'error');
     return false;
+  } finally {
+    if (analysisRun === job) setAnalysisRun(undefined);
   }
 }
 
@@ -433,10 +457,10 @@ async function emulateSource() {
   });
 }
 source.addEventListener('input', () => {
-  analysisRun++;
   const formatting = status.textContent === 'Formatting';
   // First, so that the reason a run was stopped is the message that stays.
   markStale();
+  cancelAnalysis('Analysis stopped because the source changed.');
   cancelSandbox();
   formatter.cancel();
   if (formatting) say('Formatting stopped because the source changed');
@@ -505,10 +529,11 @@ async function unpack(packed) {
   return new TextDecoder().decode(await new Blob(chunks).arrayBuffer());
 }
 
-$('#analyze-button').addEventListener('click', run);
+analyzeButton.addEventListener('click', run);
+cancelAnalysisButton.addEventListener('click', () => cancelAnalysis('Analysis cancelled.'));
 $('#reanalyze-button').addEventListener('click', () => {
   // The button disappears with the notice, so focus goes to the control that does the same job.
-  $('#analyze-button').focus({ preventScroll: true });
+  analyzeButton.focus({ preventScroll: true });
   run();
 });
 $('#emulate-button').addEventListener('click', emulateSource);
@@ -517,7 +542,6 @@ $('#sample-select').addEventListener('change', (event) => {
   event.target.value = '';
 });
 $('#clear-button').addEventListener('click', () => {
-  analysisRun++;
   cancelSandbox();
   source.value = '';
   showEmpty();
@@ -543,6 +567,7 @@ const formatter = editorFormatter({
 });
 $('#format-button').addEventListener('click', () => {
   if (!source.value.trim()) return;
+  cancelAnalysis();
   say('Formatting');
   try {
     formatter.start();
