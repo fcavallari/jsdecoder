@@ -75,14 +75,34 @@ test('ordinary words and URLs do not cause Base64 diagnostics; repetitive payloa
   const ordinary = decodeStaticStrings("const word = 'ordinarywords'; const url = 'https://example.test/path';");
   assert.deepEqual(ordinary.diagnostics, []);
   const repeated = decodeStaticStrings(Array.from({ length: 3000 }, () => "'SGVsbG8gZnJvbSBzdGF0aWMgZGF0YQ=='").join(';'));
-  assert.ok(repeated.decodedStrings.length <= 1024);
-  assert.ok(repeated.diagnostics.length <= 32);
+  assert.equal(repeated.decodedStrings.length, 1024);
+  assert.deepEqual(repeated.diagnostics, ['Decoded string count limit reached']);
+});
+
+test('no more than 32 decoding diagnostics are kept', () => {
+  // Four literals fill the 1 MiB of decoded output, so each one after them is refused with its own message.
+  // The invalid literal is counted apart and reported last, so it would be the 33rd.
+  const full = `'${Buffer.from('a'.repeat(256 * 1024)).toString('base64')}'`;
+  const refused = "'SGVsbG8gZnJvbSBzdGF0aWMgZGF0YQ=='";
+  const invalid = "'SGVsbG8gZnJvbSBzdGF0aWMgZGF0YQ='";
+  const decode = (count) => decodeStaticStrings([invalid, ...Array(4).fill(full), ...Array(count).fill(refused)].join(';'));
+  const { decodedStrings, diagnostics } = decode(40);
+  assert.equal(decodedStrings.length, 4);
+  assert.equal(diagnostics.length, 32);
+  assert.ok(diagnostics.every((message) => message.includes('1 MiB aggregate decoded limit reached')));
+  // One place fewer taken, and the invalid literal is reported.
+  const room = decode(31).diagnostics;
+  assert.equal(room.length, 32);
+  assert.match(room.at(-1), /^Skipped invalid Base64 literal/);
 });
 
 test('CLI pretty, max-bytes and decode JSON modes preserve streams and exits', () => {
   const pretty = run(['analyze', '-', '--pretty'], 'eval(value)');
   assert.equal(pretty.status, 0, pretty.stderr);
-  assert.match(pretty.stdout, /dynamic-code-execution/);
+  const report = JSON.parse(pretty.stdout);
+  assert.equal(report.findings[0].id, 'dynamic-code-execution');
+  assert.equal(pretty.stdout, `${JSON.stringify(report, null, 2)}\n`);
+  assert.equal(run(['analyze', '-', '--json'], 'eval(value)').stdout, `${JSON.stringify(report)}\n`);
   const limit = run(['analyze', '-', '--max-bytes', '1'], 'é');
   assert.equal(limit.status, 2);
   assert.equal(limit.stdout, '');
