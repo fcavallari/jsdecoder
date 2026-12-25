@@ -8,7 +8,7 @@
 
 const SKIP_KEYS = new Set(['type', 'start', 'end', 'loc', 'range']);
 
-function patternIdentifiers(pattern, out = []) {
+export function patternIdentifiers(pattern, out = []) {
   if (!pattern) return out;
   switch (pattern.type) {
     case 'Identifier': out.push(pattern); break;

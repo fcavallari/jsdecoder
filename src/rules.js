@@ -559,7 +559,7 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
   const cardCaptures = cardDataToWrapper(ast, evaluator, property);
   for (const capture of cardCaptures) add('card-data-to-wrapper', capture, 'Card field values passed to a send wrapper; destination not established.');
   for (const capture of checkoutReplacement(ast, evaluator, property, cardCaptures)) add('stripe-checkout-replacement', capture, 'Stripe iframe replacement and card-field capture in connected callbacks; destination not established.');
-  for (const flow of collectFlows(ast, evaluator, helpers)) add(flow.id, flow.node, flow.detail);
+  for (const flow of collectFlows(ast, evaluator, helpers, bindingKey)) add(flow.id, flow.node, flow.detail);
   for (const node of collectRtcExecution(ast, evaluator, helpers, sinkOf)) add('webrtc-code-execution', node, 'WebRTC message data → JavaScript execution (static trace)');
 
   // Triage signals, never additional risk points. Preserve the stronger
