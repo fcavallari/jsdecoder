@@ -10,9 +10,9 @@ const cli = new URL('../bin/jsdecoder.js', import.meta.url).pathname;
 const run = (args, input) => spawnSync(process.execPath, [cli, ...args], { input, encoding: 'utf8' });
 
 test('public report shape and exports follow the documented contract', () => {
-  assert.deepEqual(Object.keys(publicApi).sort(), ['RULES', 'analyze', 'analyzeSync', 'beautify', 'decodeStaticStrings', 'decryptEmbeddedStrings', 'defang', 'deobfuscate', 'extractIndicators']);
+  assert.deepEqual(Object.keys(publicApi).sort(), ['RULES', 'analyze', 'analyzeSync', 'beautify', 'decodeStaticStrings', 'decryptEmbeddedStrings', 'defang', 'deobfuscate', 'extractIndicators', 'formatReadable']);
   const report = analyze('eval(value)');
-  assert.deepEqual(report.metadata, { sourceBytes: 11, parsed: true, diagnostics: [] });
+  assert.deepEqual(report.metadata, { sourceBytes: 11, parsed: true, diagnostics: ['Some dynamically executed code could not be resolved statically.'] });
   assert.deepEqual(Object.keys(report.findings[0]).filter((key) => !['location', 'evidence'].includes(key)).sort(),
     ['description', 'id', 'severity', 'title']);
   assert.equal(report.findings[0].id, 'dynamic-code-execution');

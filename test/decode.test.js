@@ -88,3 +88,11 @@ test("public decode rejects source above the default 2 MiB limit", () => {
     /2 MiB/,
   );
 });
+
+
+test('groups repeated invalid literal diagnostics without hiding other limits', () => {
+  const source = Array(40).fill('"Abcd12345"').join(';') + ';"' + 'Q'.repeat(400000) + '"';
+  const { diagnostics } = decodeStaticStrings(source);
+  assert.ok(diagnostics.some(message => message.includes('40 similar literals')));
+  assert.ok(diagnostics.some(message => message.includes('256 KiB')));
+});

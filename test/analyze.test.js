@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
-import { analyzeSync as analyze } from '../src/index.js';
+import { analyzeSync as analyze, RULES } from '../src/index.js';
 
 const ids = (report) => report.findings.map((finding) => finding.id);
 
@@ -153,7 +153,7 @@ test('assignment in an uncalled nested function does not erase outer WebSocket p
 test('valid classic-script with syntax is analyzed', () => {
   const report = analyze('with (obj) { eval(code); }');
   assert.ok(ids(report).includes('dynamic-code-execution'));
-  assert.deepEqual(report.metadata.diagnostics, []);
+  assert.match(report.metadata.diagnostics.join(), /could not be resolved statically/);
 });
 
 test('score gives a per-rule explanation and remains capped', () => {
@@ -169,6 +169,10 @@ test('reports dynamically executed code that cannot be recovered', () => {
   assert.equal(report.verdict.confidence, 'low');
   assert.ok(report.verdict.reasons.some((reason) => reason.includes('dynamic execution sink')));
   assert.ok(!analyze('new Function("return 1")()').findings.some((finding) => finding.id === 'opaque-code'));
+});
+
+test('every rule has an example for the rule list on the page', () => {
+  for (const [id, rule] of Object.entries(RULES)) assert.ok(rule.example, id);
 });
 
 test('socket triage is a co-occurrence, distinct from a confirmed flow and from unrelated tags', () => {

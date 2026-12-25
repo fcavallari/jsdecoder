@@ -1,11 +1,19 @@
+import { UNKNOWN } from './fold.js';
 import { ancestor } from 'acorn-walk';
+import { bindingKeys } from './scope.js';
 import { collectFlows } from './flow.js';
+import { cardDataToWrapper } from './card-wrapper.js';
+import { checkoutReplacement } from './checkout-replacement.js';
 import { collectRtcExecution } from './rtc-flow.js';
+import { hostedPaymentReplacement } from './payment-skimmer.js';
 
 // Every rule the analyzer can report. `points` feed the score; the page's rule list is generated from this.
 export const RULES = {
-  'socket-execution-review': { severity: 'medium', points: 0, category: 'Network', title: 'Review socket and execution together', description: 'The same script handles socket messages and uses dynamic execution. Check whether they are related. No data flow was established by this finding.' },
-  'checkout-review': { severity: 'medium', points: 0, category: 'Data theft', title: 'Review payment field access', description: 'Payment field references coincide with browser data access and concealed or dynamic code in one script. Verify the payment integration and its approved version.' },
+  'hosted-payment-form-replacement': { severity: 'critical', points: 80, category: 'Data theft', title: 'Hosted payment form replacement and card capture', description: 'A hosted payment widget is hidden while replacement fields are inserted and card values are passed to a function. Review the surrounding code and destination.', example: 'hideStripe(); insertCardFields(); send({number, exp, cvv})' },
+  'stripe-checkout-replacement': { severity: 'critical', points: 80, category: 'Data theft', title: 'Stripe checkout replacement with card capture', description: 'A Stripe iframe is replaced, card fields are inserted, and their values are passed to a send wrapper. Review the receiving function and destination.', example: 'iframe.replaceBy(); replacement.writeHTML(form); runner(\"send\", cardData)' },
+  'card-data-to-wrapper': { severity: 'high', points: 40, category: 'Data theft', title: 'Card data passed to a send wrapper', description: 'Card number, expiry and security code read from fields are passed together to a send operation. Review the receiving function and destination.', example: 'runner(\"send\", {card_number: number.getValue(), card_expiry: expiry.getValue(), card_cvc: cvc.getValue()})' },
+  'socket-execution-review': { severity: 'medium', points: 0, category: 'Network', title: 'Review socket and execution together', description: 'The same script handles socket messages and uses dynamic execution. Check whether they are related. No data flow was established by this finding.', example: 'socket.onmessage = show; new Function(code)()' },
+  'checkout-review': { severity: 'medium', points: 0, category: 'Data theft', title: 'Review payment field access', description: 'Payment field references coincide with browser data access and concealed or dynamic code in one script. Verify the payment integration and its approved version.', example: 'find("cc-number"); find("cc-csc"); document.cookie; atob(code)' },
   'remote-code-execution-chain': { severity: 'critical', points: 70, category: 'Execution', title: 'Remote code execution chain', description: 'A WebSocket message callback invokes a code execution sink, itself or through a function it calls.', example: 'socket.onmessage = (e) => eval(e.data)' },
   'webrtc-code-execution': { severity: 'critical', points: 70, category: 'Execution', title: 'WebRTC message reaches code execution', description: 'Data received by a WebRTC data channel can reach a JavaScript execution sink. The static trace follows buffers, supported transformations and function arguments; review control flow and runtime behavior.', example: 'channel.onmessage = e => eval(e.data)' },
   'payment-form-skimmer': { severity: 'critical', points: 80, category: 'Data theft', title: 'Payment form replacement and card capture', description: 'A recovered payment form sends card fields to its parent, while the surrounding script hides an iframe, supplies iframe content and sends WebSocket data. Review the static evidence and runtime behavior.', example: 'iframe.srcdoc = decryptedForm; original.style.display = "none"' },
@@ -110,6 +118,7 @@ export function createHelpers(evaluator) {
 export function collectFindings(ast, source, evaluator, locate, options = {}) {
   const helpers = createHelpers(evaluator);
   const { property, globalObject, browserObject, isCall, isNew, stringPieces, documentAliases } = helpers;
+  const bindingKey = bindingKeys(ast);
   const found = new Map();
   const layers = [];
   const stats = { calls: 0, opaqueCalls: 0, tableCalls: 0, unreadDynamicCode: false, identifiers: new Set(), hexIdentifiers: new Set() };
@@ -153,6 +162,13 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
     return ['eval', 'Function', 'setTimeout', 'setInterval'].includes(direct) ? direct : undefined;
   };
 
+  // A string operand makes the whole + chain a string even when the other side is unknown.
+  function stringExpression(node) {
+    if (node?.type === 'TemplateLiteral' || evaluator.string(node) !== undefined) return true;
+    return node?.type === 'BinaryExpression' && node.operator === '+' &&
+      (stringExpression(node.left) || stringExpression(node.right));
+  }
+
   /** Which execution sink a call is, with the code it runs when that code is readable. */
   function sinkOf(node) {
     if (node?.type !== 'CallExpression' && node?.type !== 'NewExpression') return undefined;
@@ -161,8 +177,7 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
     if (target === 'Function') return { via: 'Function', code: node.arguments.length ? evaluator.string(node.arguments.at(-1)) : undefined };
     if ((target === 'setTimeout' || target === 'setInterval') && node.type === 'CallExpression') {
       const code = node.arguments[0];
-      const text = evaluator.string(code);
-      if ((code?.type === 'Literal' && typeof code.value === 'string') || code?.type === 'TemplateLiteral' || text !== undefined) return { via: target, code: text };
+      if (stringExpression(code)) return { via: target, code: evaluator.string(code) };
     }
     return undefined;
   }
@@ -343,7 +358,12 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
     const sink = sinkOf(node);
     if (!sink) return;
     add('dynamic-code-execution', node);
-    if (sink.code === undefined && node.arguments.length) stats.unreadDynamicCode = true;
+    // eval ignores non-strings. Function coerces its body to text.
+    if (sink.code === undefined && node.arguments.length &&
+        (sink.via !== 'eval' || evaluator.value(node.arguments[0]) === UNKNOWN)) {
+      stats.unresolvedCode = true;
+      stats.unreadDynamicCode = true;
+    }
     if (sink.code !== undefined && sink.code.trim()) layers.push({ via: sink.via, code: sink.code, node });
     if (sink.code !== undefined && /\bdebugger\b/.test(sink.code)) add('anti-debugging', node);
   };
@@ -396,10 +416,44 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
       });
       if (proxies.length >= 2) stats.tableCalls++;
     },
-    BinaryExpression(node) {
-      if (node.operator !== '-') return;
-      const pair = [property(node.left), property(node.right)].sort().join(',');
-      if (pair === 'innerWidth,outerWidth' || pair === 'innerHeight,outerHeight') add('anti-debugging', node);
+    BinaryExpression(node, _state, ancestors) {
+      if (node.operator !== '-' || node.left.type !== 'MemberExpression' || node.right.type !== 'MemberExpression') return;
+      const leftObject = node.left.object, rightObject = node.right.object;
+      if (leftObject.type !== 'Identifier' || rightObject.type !== 'Identifier' ||
+          !['window', 'globalThis'].includes(leftObject.name) || bindingKey(leftObject) !== bindingKey(rightObject) || evaluator.definitionOf(leftObject)) return;
+      const shadows = pattern => {
+        if (!pattern) return false;
+        if (pattern.type === 'Identifier') return pattern.name === leftObject.name;
+        if (pattern.type === 'AssignmentPattern') return shadows(pattern.left);
+        if (pattern.type === 'RestElement') return shadows(pattern.argument);
+        if (pattern.type === 'ArrayPattern') return pattern.elements.some(shadows);
+        if (pattern.type === 'ObjectPattern') return pattern.properties.some(p => shadows(p.type === 'RestElement' ? p.argument : p.value));
+        return false;
+      };
+      if (ancestors.some(n => isFunction(n) && n.params.some(shadows))) return;
+      const comparison = ancestors.at(-2);
+      if (comparison?.type !== 'BinaryExpression' || !['>', '>=', '<', '<='].includes(comparison.operator)) return;
+      if (comparison.left === node ? !['>', '>='].includes(comparison.operator) : !['<', '<='].includes(comparison.operator)) return;
+      const thresholdNode = comparison.left === node ? comparison.right : comparison.left;
+      const threshold = evaluator.value(thresholdNode);
+      if (typeof threshold !== 'number' || threshold <= 0) return;
+      const dimension = member => {
+        const direct = property(member);
+        if (direct !== undefined) return direct;
+        const call = member.property;
+        if (call?.type !== 'CallExpression' || call.callee.type !== 'Identifier') return;
+        for (const seq of [...ancestors].reverse()) {
+          if (seq.type !== 'SequenceExpression') continue;
+          const position = seq.expressions.findIndex(expr => node.start >= expr.start && node.end <= expr.end);
+          if (position < 0) continue;
+          const preceding = seq.expressions.slice(0, position).filter(expr => expr.type === 'AssignmentExpression' && expr.operator === '=' &&
+            expr.left.type === 'Identifier' && bindingKey(expr.left) === bindingKey(call.callee));
+          if (preceding.length !== 1 || preceding[0].right.type !== 'Identifier') return;
+          return evaluator.string({ ...call, callee: preceding[0].right });
+        }
+      };
+      const pair = [dimension(node.left), dimension(node.right)].join(',');
+      if (pair === 'outerWidth,innerWidth' || pair === 'outerHeight,innerHeight') add('anti-debugging', node);
     },
     CallExpression(node, _state, ancestors) {
       stats.calls++;
@@ -492,6 +546,11 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
   if (clipboardWrite && addressPattern) add('clipboard-hijack', clipboardWrite);
   if (fingerprints.size >= 4) for (const node of fingerprints.values()) add('fingerprinting', node);
 
+  const paymentCapture = hostedPaymentReplacement(ast, evaluator, property);
+  if (paymentCapture) add('hosted-payment-form-replacement', paymentCapture, 'Hosted payment widget hidden; card values passed to a function.');
+  const cardCaptures = cardDataToWrapper(ast, evaluator, property);
+  for (const capture of cardCaptures) add('card-data-to-wrapper', capture, 'Card field values passed to a send wrapper; destination not established.');
+  for (const capture of checkoutReplacement(ast, evaluator, property, cardCaptures)) add('stripe-checkout-replacement', capture, 'Stripe iframe replacement and card-field capture in connected callbacks; destination not established.');
   for (const flow of collectFlows(ast, evaluator, helpers)) add(flow.id, flow.node, flow.detail);
   for (const node of collectRtcExecution(ast, evaluator, helpers, sinkOf)) add('webrtc-code-execution', node, 'WebRTC message data → JavaScript execution (static trace)');
 
@@ -505,5 +564,5 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
     add('checkout-review', paymentNumber, 'Payment field labels and sensitive browser data in one script.');
   }
   const findings = [...found.values()];
-  return { findings, layers, stats: { calls: stats.calls, opaqueCalls: stats.opaqueCalls, tableCalls: stats.tableCalls, unreadDynamicCode: stats.unreadDynamicCode, identifiers: stats.identifiers.size, hexIdentifiers: stats.hexIdentifiers.size } };
+  return { findings, layers, stats: { unresolvedCode: Boolean(stats.unresolvedCode), unreadDynamicCode: stats.unreadDynamicCode, calls: stats.calls, opaqueCalls: stats.opaqueCalls, tableCalls: stats.tableCalls, identifiers: stats.identifiers.size, hexIdentifiers: stats.hexIdentifiers.size } };
 }

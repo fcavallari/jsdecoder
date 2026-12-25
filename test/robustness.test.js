@@ -81,7 +81,8 @@ for (const name of ['obfuscator-medium', 'obfuscator-high']) {
     assert.ok(report.indicators.urls.includes('https://collect.example.net/log'));
     assert.match(report.deobfuscated.code, /fetch\(endpoint, ?\{'method':"POST",'body':document\.cookie \+ \w+\}\)/);
     assert.doesNotMatch(report.deobfuscated.code, /'[A-Za-z]{5}':function/, 'no helper table is left');
-    assert.equal(report.verdict.confidence, 'high', report.verdict.reasons.join(' | '));
+    assert.equal(report.verdict.confidence, 'medium', report.verdict.reasons.join(' | '));
+    assert.match(report.verdict.reasons.join(), /could not be resolved statically/);
     assert.ok(!found.includes('opaque-code'));
     assert.equal(report.risk, 'high');
   });

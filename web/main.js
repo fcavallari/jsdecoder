@@ -5,7 +5,7 @@ import './style.css';
 import { analyze } from '../src/analyze.js';
 import { defang } from '../src/indicators.js';
 import { RULES } from '../src/rules.js';
-import { startSandboxRun, formatUnlessChanged, referrerOption } from './runs.js';
+import { startSandboxRun, startFormatRun, editorFormatter, referrerOption, watchSandboxSettings } from './runs.js';
 import backdoor from './samples/websocket-backdoor.txt?raw';
 import skimmer from './samples/skimmer.txt?raw';
 import stringArray from './samples/string-array.txt?raw';
@@ -32,23 +32,36 @@ const readable = $('#readable');
 const editor = $('.editor');
 const reportActions = $('#report-actions');
 
-function addVariable() {
+function addVariable(focus = false) {
   const row = document.createElement('div');
   row.className = 'variable-row';
+  const nameLabel = document.createElement('label');
+  nameLabel.textContent = 'Variable name';
   const name = document.createElement('input');
-  name.placeholder = 'Variable, e.g. window.location.hostname';
-  name.setAttribute('aria-label', 'Variable name');
+  name.placeholder = 'e.g. window.location.hostname';
+  name.autocomplete = 'off';
+  name.spellcheck = false;
+  nameLabel.append(name);
+  const valueLabel = document.createElement('label');
+  valueLabel.textContent = 'Value';
   const value = document.createElement('input');
-  value.placeholder = 'Value';
-  value.setAttribute('aria-label', 'Variable value');
+  value.placeholder = 'e.g. example.com';
+  value.autocomplete = 'off';
+  value.spellcheck = false;
+  valueLabel.append(value);
   const remove = document.createElement('button');
   remove.type = 'button';
   remove.textContent = 'Remove';
-  remove.addEventListener('click', () => row.remove());
-  row.append(name, value, remove);
+  remove.addEventListener('click', () => {
+    const next = row.nextElementSibling ?? row.previousElementSibling;
+    row.remove();
+    (next?.querySelector('input') ?? $('#add-variable')).focus();
+  });
+  row.append(nameLabel, valueLabel, remove);
   $('#variable-rows').append(row);
+  if (focus) name.focus();
 }
-$('#add-variable').addEventListener('click', addVariable);
+$('#add-variable').addEventListener('click', () => addVariable(true));
 addVariable();
 
 function sandboxVariables() {
@@ -73,6 +86,7 @@ const CONFIDENCE = {
 
 let current; // the report on screen, and the exact text it was made from
 let analyzedText = '';
+const formattedMain = new WeakSet(); // reports whose main code has been replaced by its formatted text
 
 // Everything derived from pasted source is written with textContent only.
 function el(tag, className, text) {
@@ -215,7 +229,7 @@ function renderDecoded(report) {
     return block;
   });
   decoded.replaceChildren(...items);
-  if (!items.length) decoded.replaceChildren(empty('No printable Base64 literals in this source.'));
+  if (!items.length) decoded.replaceChildren(empty('No printable encoded literals in this source.'));
   $('#decoded-count').textContent = items.length ? String(items.length) : '';
 }
 
@@ -227,9 +241,11 @@ function renderReadable(report) {
     block.append(el('h4', '', `Decrypted embedded string: ${item.property}`), el('pre', '', item.text));
     blocks.push(block);
   }
-  if (changed) {
+  if (code) {
     const block = el('div', 'layer');
-    block.append(el('h4', '', report.input.kind === 'html' ? 'Scripts found in the page' : 'Source with strings and lookups resolved'));
+    block.append(el('h4', '', report.input.kind === 'html' ? 'Scripts found in the page'
+      : changed ? 'Source with strings and lookups resolved'
+        : formattedMain.has(report) ? 'Source, formatted' : 'Source'));
     block.append(el('pre', '', code));
     blocks.push(block);
   }
@@ -242,7 +258,7 @@ function renderReadable(report) {
     blocks.push(block);
   }
   readable.replaceChildren(...blocks);
-  if (!blocks.length) readable.replaceChildren(empty('Nothing was hidden: no folded strings, resolved lookups or code built at run time.'));
+  if (!blocks.length) readable.replaceChildren(empty('There is no source to show.'));
   const count = layers.length + (report.decryptedStrings?.length ?? 0);
   $('#readable-count').textContent = count ? plural(count, 'decoded layer') : '';
   $('#readable-tools').hidden = !blocks.length;
@@ -271,6 +287,8 @@ function renderRisk(report) {
 }
 
 function showEmpty() {
+  formatter.cancel();
+  cancelFormat();
   current = undefined;
   risk.textContent = 'No report yet';
   delete risk.dataset.level;
@@ -280,8 +298,8 @@ function showEmpty() {
   confidence.replaceChildren();
   findings.replaceChildren(el('li', 'empty', 'Nothing analyzed yet. Paste a script and press Analyze.'));
   indicators.replaceChildren(empty('URLs, endpoints and addresses found in the text are listed here.'));
-  decoded.replaceChildren(empty('Printable Base64 literals are decoded here.'));
-  readable.replaceChildren(empty('Folded strings, resolved lookups and code built at run time are shown here.'));
+  decoded.replaceChildren(empty('Printable Base64, hex and percent-encoded literals are decoded here.'));
+  readable.replaceChildren(empty('The source is shown here in readable form, with folded strings, resolved lookups and any code built at run time.'));
   for (const id of ['findings-count', 'indicators-count', 'decoded-count', 'readable-count']) $(`#${id}`).textContent = '';
   for (const id of ['indicator-tools', 'readable-tools']) $(`#${id}`).hidden = true;
   reportActions.hidden = true;
@@ -290,6 +308,7 @@ function showEmpty() {
 let analysisRun = 0;
 async function run() {
   const runId = ++analysisRun;
+  formatter.cancel();
   if (!source.value.trim()) {
     showEmpty();
     say('Nothing to analyze yet');
@@ -311,6 +330,7 @@ async function run() {
 }
 
 function present(report, text) {
+  cancelFormat();
   current = report;
   analyzedText = text;
   renderRisk(report);
@@ -330,6 +350,41 @@ function present(report, text) {
   editor.classList.remove('scanning');
   void editor.offsetWidth;
   editor.classList.add('scanning');
+  formatReadableLater(report);
+}
+
+// The readable panel shows the unformatted text at once. The formatter is large and can be slow on crafted
+// input, so it runs in a worker that is ended at its deadline, or as soon as another report is shown or the
+// box is cleared. Each piece replaces its unformatted text as it arrives; a failure leaves the text as it is.
+const createFormatWorker = () => new Worker(new URL('./format-worker.js', import.meta.url), { type: 'module' });
+let cancelFormat = () => {};
+function formatReadableLater(report) {
+  cancelFormat();
+  try {
+    cancelFormat = startFormatRun({
+      createWorker: createFormatWorker,
+      deobfuscated: report.deobfuscated,
+      inputKind: report.input.kind,
+      onPiece: ({ index, code, scripts }) => {
+        if (current !== report) return;
+        const { deobfuscated } = report;
+        if (index === -1) {
+          if (code === deobfuscated.code) {
+            if (scripts) report.deobfuscated = { ...deobfuscated, scripts };
+            return;
+          }
+          formattedMain.add(report);
+          report.deobfuscated = { ...deobfuscated, code, ...(scripts && { scripts }) };
+        } else if (deobfuscated.layers[index]) {
+          report.deobfuscated = { ...deobfuscated, layers: deobfuscated.layers.map((layer, at) => (at === index ? { ...layer, code } : layer)) };
+        } else return;
+        renderReadable(report);
+      },
+      onEnd: () => { cancelFormat = () => {}; },
+    });
+  } catch {
+    // No worker: the unformatted readable text stays.
+  }
 }
 
 // Emulation is opt-in. The sample runs in a WebAssembly interpreter hosted by a worker; the worker is
@@ -358,7 +413,13 @@ async function emulateSource() {
     },
   });
 }
-source.addEventListener('input', () => { analysisRun++; cancelSandbox(); });
+source.addEventListener('input', () => {
+  analysisRun++;
+  cancelSandbox();
+  formatter.cancel();
+  if (status.textContent === 'Formatting') say('Formatting stopped because the source changed');
+});
+watchSandboxSettings({ rows: $('#variable-rows'), addButton: $('#add-variable'), referrer: $('#referrer'), cancel: (message) => cancelSandbox(message) });
 
 function load(text) {
   cancelSandbox();
@@ -446,26 +507,20 @@ editor.addEventListener('drop', (event) => {
   editor.classList.remove('dropping');
   readFile(event.dataTransfer.files[0]);
 });
-$('#format-button').addEventListener('click', async () => {
+const formatError = () => say('This source could not be formatted', 'error');
+const formatter = editorFormatter({
+  createWorker: createFormatWorker,
+  currentText: () => source.value,
+  apply: load,
+  onError: formatError,
+});
+$('#format-button').addEventListener('click', () => {
   if (!source.value.trim()) return;
   say('Formatting');
   try {
-    const parser = current?.input.kind === 'html' ? 'html' : 'babel';
-    // The formatter is awaited; text typed or loaded in the meantime wins over its result.
-    const applied = await formatUnlessChanged({
-      currentText: () => source.value,
-      format: async (text) => {
-        // The formatter is large, so it is fetched only when asked for. It parses the text; it does not run it.
-        const [prettier, babel, estree, html] = await Promise.all([
-          import('prettier/standalone'), import('prettier/plugins/babel'), import('prettier/plugins/estree'), import('prettier/plugins/html'),
-        ]);
-        return prettier.format(text, { parser, plugins: [babel, estree, html], printWidth: 100 });
-      },
-      apply: load,
-    });
-    if (!applied) say('The source changed while it was being formatted, so it was left as it is');
+    formatter.start();
   } catch {
-    say('This source could not be formatted', 'error');
+    formatError();
   }
 });
 source.addEventListener('keydown', (event) => {
@@ -482,8 +537,8 @@ $('#csv-indicators').addEventListener('click', () => {
     [['type', 'value'], ...indicatorRows()].map((row) => row.map(cell).join(',')).join('\r\n'));
 });
 $('#copy-readable').addEventListener('click', () => {
-  const { code, changed, layers } = current.deobfuscated;
-  copy([changed ? code : '', ...layers.map((layer) => `// via ${layer.via}, line ${layer.line}\n${layer.code}`)].filter(Boolean).join('\n\n'),
+  const { code, layers } = current.deobfuscated;
+  copy([code, ...layers.map((layer) => `// via ${layer.via}, line ${layer.line}\n${layer.code}`)].filter(Boolean).join('\n\n'),
     'Readable source copied');
 });
 $('#download-report').addEventListener('click', () => {

@@ -382,9 +382,10 @@ export const GUEST_ENVIRONMENT = String.raw`
     for (var i = 0; i < parts.length - 1; i++) {
       if (target[parts[i]] == null) target[parts[i]] = {};
       target = target[parts[i]];
-      if (typeof target !== 'object' && typeof target !== 'function') return;
+      if (typeof target !== 'object' && typeof target !== 'function') throw new Error('Cannot set variable ' + entry.name);
     }
-    try { target[parts[parts.length - 1]] = entry.value; } catch (e) {}
+    target[parts[parts.length - 1]] = entry.value;
+    if (target[parts[parts.length - 1]] !== entry.value) throw new Error('Cannot set variable ' + entry.name);
   });
   // A bare "onload = handler" assigns to the global object itself, so these are properties that queue what they are given.
   var handlers = create(null);

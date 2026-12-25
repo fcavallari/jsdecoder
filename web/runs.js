@@ -1,8 +1,17 @@
-// The page's two pieces of work that finish later: a sandbox run in a worker, and a format. Both must
-// give way when the text they started from is no longer the text in the box. Nothing here touches the
-// DOM, so the tests drive it with a stand-in worker.
+// The page's pieces of work that finish later: a sandbox run in a worker, formatting the readable code in
+// a worker, and the Format button. Each must give way when the text or report it started from is no longer
+// the one on screen. Nothing here touches the DOM, so the tests drive it with a stand-in worker.
 
 const SANDBOX_ANSWER_MS = 12000;
+
+/** Stop an in-flight run when any of the environment inputs changes. */
+export function watchSandboxSettings({ rows, addButton, referrer, cancel }) {
+  const changed = () => cancel('Sandbox settings changed, so the sandbox run was stopped.');
+  rows.addEventListener('input', changed);
+  rows.addEventListener('click', (event) => { if (event.target.closest('button')) changed(); });
+  addButton.addEventListener('click', changed);
+  referrer.addEventListener('input', changed);
+}
 
 /**
  * Starts a sandbox run for `text` and returns the function that cancels it. `onEnd(message, state)` is
@@ -19,7 +28,7 @@ export function startSandboxRun({ createWorker, text, options = {}, currentText,
     worker.terminate();
     onEnd(message, state);
   };
-  const cancel = () => end('The source changed, so the sandbox run was stopped.');
+  const cancel = (message = 'The source changed, so the sandbox run was stopped.') => end(message);
   const timer = setTimeout(() => end('The sandbox did not answer and was stopped. Static findings are shown.', 'error'), timeoutMs);
   worker.onmessage = (event) => {
     if (done) return;
@@ -32,13 +41,56 @@ export function startSandboxRun({ createWorker, text, options = {}, currentText,
   return cancel;
 }
 
-/** Formats the current text and applies the result, unless the text changed while the formatter worked. */
-export async function formatUnlessChanged({ currentText, format, apply }) {
-  const before = currentText();
-  const formatted = await format(before);
-  if (currentText() !== before) return false;
-  apply(formatted);
-  return true;
+const FORMAT_MS = 4000;
+
+/**
+ * Formats a report's readable code in a worker and returns the function that cancels it. `onPiece({ index,
+ * code })` is called for each piece as it arrives (index -1 is the main code, 0..n-1 the layers), and
+ * `onEnd(stopped)` exactly once, with false when every piece came back, or 'timeout', 'error' or
+ * 'cancelled'. The worker is always terminated, and nothing it sends after the end is applied.
+ */
+export function startFormatRun({ createWorker, deobfuscated, inputKind, onPiece, onEnd, timeoutMs = FORMAT_MS }) {
+  const worker = createWorker();
+  let done = false;
+  const end = (stopped) => {
+    if (done) return;
+    done = true;
+    clearTimeout(timer);
+    worker.terminate();
+    onEnd(stopped);
+  };
+  const timer = setTimeout(() => end('timeout'), timeoutMs);
+  worker.onmessage = (event) => {
+    if (done) return;
+    if (event.data.piece) onPiece(event.data.piece);
+    else end(event.data.done ? false : 'error');
+  };
+  worker.onerror = () => end('error');
+  worker.postMessage({ deobfuscated, inputKind });
+  return () => end('cancelled');
+}
+
+// One editor owns at most one formatting worker. Cancellation also silences late failures.
+export function editorFormatter({ createWorker, currentText, apply, onError }) {
+  let cancel;
+  function start() {
+    cancel?.();
+    const text = currentText();
+    let result = text;
+    cancel = startFormatRun({
+      createWorker,
+      inputKind: 'source',
+      deobfuscated: { code: text, layers: [] },
+      onPiece: ({ code }) => { result = code; },
+      onEnd(stopped) {
+        cancel = undefined;
+        if (stopped === 'cancelled' || text !== currentText()) return;
+        if (stopped) onError();
+        else apply(result);
+      },
+    });
+  }
+  return { start, cancel: () => cancel?.() };
 }
 
 /** What the referrer field asks for: nothing typed keeps the default, "none" is a visit from nowhere. */

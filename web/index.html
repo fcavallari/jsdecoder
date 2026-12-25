@@ -42,7 +42,6 @@
             <div class="actions">
               <button id="analyze-button" class="primary" type="button">Analyze</button>
               <button id="emulate-button" class="quiet" type="button">Emulate</button>
-              <input id="referrer" class="quiet" type="url" inputmode="url" spellcheck="false" autocomplete="off" aria-label="Referrer the sandboxed visit claims" placeholder="Referrer: https://www.google.com/" title="The page the sandboxed visit claims to come from. Type none for no referrer." />
               <button id="file-button" class="quiet" type="button">Open a file</button>
               <input id="file-input" type="file" hidden accept=".js,.mjs,.cjs,.html,.htm,.php,.txt,text/*" />
               <select id="sample-select" class="quiet" aria-label="Load a sample">
@@ -59,10 +58,17 @@
               <small>Up to 2 MiB. Analyze only reads the text. Emulate also runs it, inside a sandboxed interpreter.</small>
             </div>
             <details class="variables">
-              <summary>Sandbox variables</summary>
-              <p>Supply browser variables used by the script. Values are text and are used when you select Emulate.</p>
-              <div id="variable-rows"></div>
-              <button id="add-variable" class="quiet" type="button">Add variable</button>
+              <summary>Sandbox settings <span class="variables-optional">Optional · used by Emulate</span></summary>
+              <div class="variables-content">
+                <div class="variable-referrer">
+                  <label for="referrer">Referrer</label>
+                  <input id="referrer" type="text" inputmode="url" spellcheck="false" autocomplete="off" placeholder="https://www.google.com/" aria-describedby="referrer-help" />
+                  <p id="referrer-help">The page the visit comes from. Leave blank for Google or enter <code>none</code> for a direct visit.</p>
+                </div>
+                <div class="variable-heading"><h3>Variables</h3><p>Set values the script expects, such as the site hostname. Values are text.</p></div>
+                <div id="variable-rows"></div>
+                <button id="add-variable" class="variable-add" type="button">+ Add variable</button>
+              </div>
             </details>
           </div>
         </section>
@@ -152,7 +158,7 @@
 
         <article class="tile m-obf rise" data-ui>
           <code class="big" aria-hidden="true">atob('aHR0cHM6Ly9jb2xs</code>
-          <div class="cap"><b>Obfuscated content <span class="num">+10</span></b><span>Base64, escape-heavy literals and character-code strings. Printable Base64 is decoded for you.</span></div>
+          <div class="cap"><b>Obfuscated content <span class="num">+10</span></b><span>Base64, escape-heavy literals and character-code strings. Printable Base64, hex and percent-encoded text is decoded for you.</span></div>
         </article>
       </section>
 
