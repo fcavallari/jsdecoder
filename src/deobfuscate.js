@@ -29,9 +29,9 @@ const isHelper = (node) => (node.type === 'NewExpression' && ['TextDecoder', 'Ui
  */
 function createEffects(evaluator) {
   const known = new Map(); // node -> whether running it does something
-  const hidden = new Set(); // nodes where some of that happens inside a function called from their text
-  // v ? 1 : send(): whether send runs is not known, so the choice has to be kept with it.
-  const undecided = (node) => (node.type === 'LogicalExpression' && evaluator.value(node.left) === UNKNOWN) ||
+  const callers = new Set(); // calls whose value is known but whose function does something: the call is kept
+  // v ? 1 : send(), v?.[send()]: whether send runs is not known, so the choice has to be kept with it.
+  const undecided = (node) => node.type === 'ChainExpression' || (node.type === 'LogicalExpression' && evaluator.value(node.left) === UNKNOWN) ||
     (node.type === 'ConditionalExpression' && evaluator.value(node.test) === UNKNOWN);
   const acts = (node) => ACTS.has(node.type) || (node.type === 'UnaryExpression' && node.operator === 'delete') ||
     ((node.type === 'CallExpression' || node.type === 'NewExpression') && evaluator.value(node) === UNKNOWN && !isHelper(node));
@@ -80,21 +80,20 @@ function createEffects(evaluator) {
         continue;
       }
       known.set(node, inner.some((item) => known.get(item)));
-      if ((body && known.get(body)) || (!undecided(node) && inner.some((item) => hidden.has(item)))) hidden.add(node);
+      if (body && known.get(body)) callers.add(node);
       stack.pop();
     }
     return known.get(root);
   };
-  /** The outermost expressions in `root` that do something, in order; undefined when one is not in its text. */
+  /** The outermost expressions in `root` that do something, in order. It can be `root` itself. */
   const list = (root) => {
-    if (!has(root)) return [];
-    if (hidden.has(root)) return undefined;
     const out = [];
     const stack = [root];
     while (stack.length) {
       const node = stack.pop();
       if (!has(node)) continue;
-      if (acts(node) || undecided(node)) out.push(node); else stack.push(...parts(node));
+      if (acts(node) || undecided(node) || callers.has(node)) out.push(node);
+      else for (const item of parts(node)) stack.push(item);
     }
     return out.sort((a, b) => a.start - b.start);
   };
@@ -160,7 +159,10 @@ export function rewrite(ast, source, evaluator) {
     return kept;
   };
 
-  const visit = (node, parent, key) => {
+  // Statements that follow one with no semicolon. A fold that starts with ( would turn the two into a call.
+  const unseparated = new Set();
+  // `used` is false for an expression kept only for what it does: its value need not be shown.
+  const visit = (node, parent, key, used = true) => {
     if (!node || typeof node.type !== 'string') return;
     if (plumbing.has(node)) {
       // A declaration can be taken out whole. An expression can only go with its statement or from a comma list.
@@ -183,14 +185,16 @@ export function rewrite(ast, source, evaluator) {
       return;
     }
     const text = candidate(node, parent, key);
-    const kept = text !== undefined ? effects.list(node) : undefined;
+    let kept = text !== undefined ? effects.list(node) : undefined;
+    if (parent?.type === 'ExpressionStatement' || (parent?.type === 'SequenceExpression' && node !== parent.expressions.at(-1))) used = false;
+    if (kept?.[0] === node && !used) kept = undefined;
     if (kept && !kept.length) { edits.push({ start: node.start, end: node.end, text }); return; }
     if (kept) {
       // atob("aGk=", send()) becomes (send(), "hi"): the text around each kept part is replaced.
       let from = node.start;
       kept.forEach((item, index) => {
         edits.push({ start: from, end: item.start, text: index ? ', ' : '(' });
-        visit(item, null, null);
+        visit(item, null, null, false);
         from = item.end;
       });
       edits.push({ start: from, end: node.end, text: `, ${text})` });
@@ -227,8 +231,14 @@ export function rewrite(ast, source, evaluator) {
       if (SKIP_KEYS.has(childKey)) continue;
       if (node.type === 'MemberExpression' && childKey === 'property' && !node.computed) continue;
       if (node.type === 'Property' && childKey === 'key' && !node.computed) continue;
-      if (Array.isArray(child)) for (const item of child) visit(item, node, childKey);
-      else if (child && typeof child.type === 'string') visit(child, node, childKey);
+      if (Array.isArray(child)) {
+        let before;
+        for (const item of child) {
+          if (item?.type === 'ExpressionStatement' && before && source.charAt(before.end - 1) !== ';') unseparated.add(item.start);
+          visit(item, node, childKey);
+          before = item;
+        }
+      } else if (child && typeof child.type === 'string') visit(child, node, childKey);
     }
   };
 
@@ -262,6 +272,7 @@ export function rewrite(ast, source, evaluator) {
   for (const edit of edits) {
     if (edit.start < cursor) continue;
     put(source.slice(cursor, edit.start));
+    if (edit.text.startsWith('(') && unseparated.delete(edit.start)) put(';');
     // return!![] must not become returntrue, nor typeof(x) typeof"y" glued to a name on either side.
     if (WORD.test(last) && WORD.test(edit.text.charAt(0))) put(' ');
     put(edit.text);

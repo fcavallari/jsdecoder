@@ -27,6 +27,7 @@ const MAX_RECORDED = 2 * 1024 * 1024;
 const MAX_INSTRUMENTED = 8 * 1024 * 1024;
 const DRAIN_ROUNDS = 30;
 const UNRECORDED = 'an action was taken that could not be recorded';
+const FUNCTIONS = new Set(['FunctionDeclaration', 'FunctionExpression', 'ArrowFunctionExpression']);
 const FIELDS = ['url', 'method', 'body', 'code', 'html'];
 const KINDS = new Set(['eval', 'Function', 'timer', 'fetch', 'xhr', 'beacon', 'websocket', 'websocket-send', 'worker',
   'image', 'script', 'frame', 'markup', 'document.write', 'redirect', 'clipboard-write']);
@@ -47,11 +48,29 @@ export function instrument(code, names = { direct: '__jsd_e', indirect: '__jsd_i
   }
   const edits = [];
   const direct = new Set();
+  // Functions with an eval of their own, as a parameter or a variable: it may be any function.
+  const shadowing = new Set();
+  const isEval = (node) => node?.type === 'Identifier' && node.name === 'eval';
+  const enclosing = (ancestors) => ancestors.slice(0, -1).findLast((node) => FUNCTIONS.has(node.type));
+  const isShadowed = (ancestors) => shadowing.size > 0 && ancestors.some((node) => shadowing.has(node));
+  const ownEval = (node) => { if (node.params.some((param) => isEval(param) || isEval(param.left) || isEval(param.argument))) shadowing.add(node); };
   try {
     ancestor(ast, {
-      CallExpression(node) {
-        if (node.callee.type !== 'Identifier' || node.callee.name !== 'eval' || !node.arguments.length) return;
+      FunctionExpression: ownEval,
+      ArrowFunctionExpression: ownEval,
+      FunctionDeclaration(node, _state, ancestors) { ownEval(node); if (isEval(node.id)) shadowing.add(enclosing(ancestors)); },
+      VariableDeclarator(node, _state, ancestors) { if (isEval(node.id)) shadowing.add(enclosing(ancestors)); },
+    });
+    shadowing.delete(undefined);
+    ancestor(ast, {
+      CallExpression(node, _state, ancestors) {
+        if (!isEval(node.callee) || !node.arguments.length) return;
         direct.add(node.callee);
+        if (node.arguments[0].type === 'SpreadElement' && isShadowed(ancestors)) {
+          // Another function may want the whole list. The recorder hands back any function but eval as it is.
+          edits.push({ at: node.callee.start, end: node.callee.end, text: `${names.direct}(eval)` });
+          return;
+        }
         // eval(...list) is still a direct call. The recorder takes the whole list and gives back its first
         // item, which is all eval looks at.
         const last = node.arguments[0].type === 'SpreadElement' ? node.arguments.at(-1) : node.arguments[0];
@@ -63,9 +82,10 @@ export function instrument(code, names = { direct: '__jsd_e', indirect: '__jsd_i
         if (parent?.type === 'CallExpression' && parent.callee === node && parent.arguments.length) return;
         if (parent?.type === 'ArrowFunctionExpression' && parent.params.includes(node)) return; // but its body may be eval
         if (['VariableDeclarator', 'FunctionDeclaration', 'FunctionExpression', 'AssignmentPattern', 'RestElement', 'ArrayPattern', 'CatchClause'].includes(parent?.type) && parent.init !== node && parent.right !== node) return;
-        if (parent?.type === 'Property' && parent.shorthand) { edits.push({ at: node.end, text: `: ${names.indirect}` }); return; }
+        const recorder = !isShadowed(ancestors) ? names.indirect : parent?.type === 'NewExpression' && parent.callee === node ? `(${names.direct}(eval))` : `${names.direct}(eval)`;
+        if (parent?.type === 'Property' && parent.shorthand) { edits.push({ at: node.end, text: `: ${recorder}` }); return; }
         if (parent?.type === 'AssignmentExpression' && parent.left === node) return;
-        edits.push({ at: node.start, end: node.end, text: names.indirect });
+        edits.push({ at: node.start, end: node.end, text: recorder });
       },
     });
   } catch {

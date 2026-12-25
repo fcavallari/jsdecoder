@@ -26,8 +26,11 @@ const OPEN_SLOTS = new Set(['ExpressionStatement:expression', 'VariableDeclarato
   'IfStatement:test', 'WhileStatement:test', 'DoWhileStatement:test', 'ForStatement:test', 'SwitchStatement:discriminant',
   'SwitchCase:test', 'TemplateLiteral:expressions', 'MemberExpression:property']);
 
+// t[(tick(), "abcde")]: the key is the last expression; the ones before it are written out ahead of the read.
+const keyNode = (node) => (node.property.type === 'SequenceExpression' ? node.property.expressions.at(-1) : node.property);
+const leading = (node) => (node.computed && node.property.type === 'SequenceExpression' ? node.property.expressions.slice(0, -1) : []);
 const staticKey = (node) => (!node.computed && node.property.type === 'Identifier' ? node.property.name
-  : node.computed && node.property.type === 'Literal' && typeof node.property.value === 'string' ? node.property.value : undefined);
+  : node.computed && keyNode(node).type === 'Literal' && typeof keyNode(node).value === 'string' ? keyNode(node).value : undefined);
 const propertyKey = (property) => (property.computed ? undefined : property.key.type === 'Identifier' ? property.key.name
   : typeof property.key.value === 'string' ? property.key.value : undefined);
 
@@ -97,6 +100,7 @@ export function unflatten(ast, source) {
 function rewriteFlattened(ast, source) {
   const parents = new Map(); // node -> [parent, key]
   const named = new Map(); // name -> every identifier node spelled that way
+  const previous = new Map(); // expression statement -> the statement before it in its list
   const candidates = [];
   const loopNodes = [];
   const barriers = []; // direct eval and with: code inside their function can reach any local by name
@@ -121,8 +125,15 @@ function rewriteFlattened(ast, source) {
     for (const childKey in node) {
       if (SKIP.has(childKey)) continue;
       const child = node[childKey];
-      if (Array.isArray(child)) { for (const item of child) if (item && typeof item.type === 'string') walk(item, node, childKey); }
-      else if (child && typeof child.type === 'string') walk(child, node, childKey);
+      if (Array.isArray(child)) {
+        let before;
+        for (const item of child) {
+          if (!item || typeof item.type !== 'string') continue;
+          if (before && item.type === 'ExpressionStatement') previous.set(item, before);
+          before = item;
+          walk(item, node, childKey);
+        }
+      } else if (child && typeof child.type === 'string') walk(child, node, childKey);
     }
   };
   walk(ast, null, null);
@@ -204,7 +215,8 @@ function rewriteFlattened(ast, source) {
   }
 
   // --- dispatch loops -------------------------------------------------------------------------
-  const textOfOrder = (node) => (node.type === 'Literal' && typeof node.value === 'string' ? node.value : uses.get(node)?.text);
+  const textOfOrder = (node) => (node.type === 'Literal' && typeof node.value === 'string' ? node.value
+    : uses.has(node) && !leading(node).length ? uses.get(node).text : undefined);
   // The cases of `var order = "1|0".split("|"), i = 0; while (true) { switch (order[i++]) { ... } break; }`,
   // in run order, with the two declarators that only serve the loop. The declarations may stand apart
   // from the loop, with the encoder's function declarations between them.
@@ -235,7 +247,7 @@ function rewriteFlattened(ast, source) {
     const index = declared(pick.property.argument);
     if (!order || !index || index.init?.type !== 'Literal' || index.init.value !== 0) return undefined;
     const split = order.init;
-    if (split?.type !== 'CallExpression' || split.callee.type !== 'MemberExpression' || staticKey(split.callee) !== 'split' ||
+    if (split?.type !== 'CallExpression' || split.callee.type !== 'MemberExpression' || leading(split.callee).length || staticKey(split.callee) !== 'split' ||
         split.arguments.length !== 1 || split.arguments[0].type !== 'Literal' || split.arguments[0].value !== '|') return undefined;
     const sequence = textOfOrder(split.callee.object);
     if (sequence === undefined) return undefined;
@@ -293,6 +305,7 @@ function rewriteFlattened(ast, source) {
   const atomic = (node) => {
     const forward = calls.get(node);
     if (!forward) return ATOMS.has(node.type);
+    if (leading(node.callee).length) return true; // written in parentheses
     if (forward.body.type === 'CallExpression') return true;
     return forward.body.type === 'Identifier' && atomic(node.arguments[0]);
   };
@@ -319,16 +332,25 @@ function rewriteFlattened(ast, source) {
   };
   /** The replacement for a node that is itself a table read or a helper call, or undefined. */
   const replaced = (node) => {
-    if (calls.has(node)) return inline(node);
     const entry = uses.get(node);
-    return entry ? JSON.stringify(entry.text) : undefined;
+    const text = calls.has(node) ? inline(node) : entry ? JSON.stringify(entry.text) : undefined;
+    const first = text === undefined ? [] : leading(calls.has(node) ? node.callee : node);
+    return first.length ? `(${[...first.map(write), text].join(', ')})` : text;
+  };
+  // Text that starts with ( would be read as a call of the line before, where that one has no semicolon.
+  const needsSemicolon = (node) => {
+    let at = node;
+    while (at && at.start === node.start && at.type !== 'ExpressionStatement') at = parentOf(at);
+    const before = at?.start === node.start ? previous.get(at) : undefined;
+    return Boolean(before) && source.charAt(before.end - 1) !== ';';
   };
   const edit = (node, edits) => {
     const text = replaced(node);
     if (text !== undefined) {
       const [parent, key] = parents.get(node);
       const open = uses.has(node) || atomic(node) || OPEN_SLOTS.has(`${parent.type}:${key}`);
-      edits.push({ start: node.start, end: node.end, text: open ? text : `(${text})` });
+      const shown = open ? text : `(${text})`;
+      edits.push({ start: node.start, end: node.end, text: shown.startsWith('(') && needsSemicolon(node) ? `;${shown}` : shown });
       changes++;
       return;
     }

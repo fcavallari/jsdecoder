@@ -4,10 +4,12 @@
 // tainted data is tainted everywhere. That over-approximates, so findings are limited to destinations that
 // are absolute URLs, or (for cookies, keystrokes and clipboard text) destinations that could not be read.
 import { full } from 'acorn-walk';
+import { bindingKeys } from './scope.js';
 
 const KEY_EVENTS = new Set(['keydown', 'keyup', 'keypress']);
 const KEY_PROPERTIES = new Set(['key', 'keyCode', 'which', 'code', 'charCode']);
 const LABELS = { cookie: 'cookies', storage: 'browser storage', form: 'form values', keys: 'keystrokes', clipboard: 'clipboard text' };
+const REACH = { relative: 0, unresolved: 1, absolute: 2 };
 const ALWAYS_SENSITIVE = new Set(['cookie', 'keys', 'clipboard']);
 
 const name = (node) => (node?.type === 'Identifier' ? node.name : undefined);
@@ -36,10 +38,23 @@ export function collectFlows(ast, evaluator, helpers) {
   const { property, browserObject, isNew, prefix } = helpers;
   const tainted = new Map(); // variable name -> Set of kinds
   const keyParams = new Set(); // first parameter of key event listeners
-  const requests = new Map(); // XHR variable name -> url node
-  const sockets = new Map(); // WebSocket variable name -> url node
-  const images = new Set(); // variables holding an Image or <img>
+  // What a variable has held: { request, url, socket, image }. Kept by binding, so that `t` in one function
+  // is not `t` in another. A name declared as a request is also kept by name, for code that hands it to a
+  // function whose parameter is spelled the same.
+  const bindingOf = bindingKeys(ast);
+  const held = new Map();
+  const heldByName = new Map();
+  const holder = (node) => (name(node) ? held.get(bindingOf(node)) ?? heldByName.get(node.name) : undefined);
+  const holderFor = (map, id) => { if (!map.has(id)) map.set(id, {}); return map.get(id); };
   const flows = [];
+
+  const destination = (node) => {
+    const text = node ? prefix(node) : undefined;
+    if (text === undefined || text === '') return { kind: 'unresolved', label: 'a destination built at run time' };
+    const trimmed = text.trim();
+    if (/^([a-z][a-z0-9+.-]*:)?\/\//i.test(trimmed)) return { kind: 'absolute', label: trimmed.replace(/[?#].*$/, '').slice(0, 80) };
+    return { kind: 'relative', label: trimmed };
+  };
 
   const isImage = (node) => isNew(node, 'Image') || (node?.type === 'CallExpression' && property(node.callee) === 'createElement' &&
     ['img', 'image'].includes(String(evaluator.string(node.arguments[0])).toLowerCase()));
@@ -95,17 +110,26 @@ export function collectFlows(ast, evaluator, helpers) {
       const listener = evaluator.functionNode(node.right);
       if (name(listener?.params[0])) keyParams.add(listener.params[0].name);
     }
-    const target = node.type === 'VariableDeclarator' ? name(node.id) : node.type === 'AssignmentExpression' ? name(node.left) : undefined;
-    if (target) for (const value of given(node.init ?? node.right)) {
-      if (isNew(value, 'XMLHttpRequest')) requests.set(target, undefined);
-      if (isNew(value, 'WebSocket')) sockets.set(target, value.arguments[0]);
-      if (isImage(value)) images.add(target);
+    const target = node.type === 'VariableDeclarator' ? node.id : node.type === 'AssignmentExpression' ? node.left : undefined;
+    if (name(target)) for (const value of given(node.init ?? node.right)) {
+      const holds = { request: isNew(value, 'XMLHttpRequest'), socket: isNew(value, 'WebSocket'), image: isImage(value) };
+      if (!holds.request && !holds.socket && !holds.image) continue;
+      const kept = [holderFor(held, bindingOf(target))];
+      if (node.type === 'VariableDeclarator') kept.push(holderFor(heldByName, target.name));
+      for (const entry of kept) {
+        if (holds.request) entry.request = true;
+        if (holds.image) entry.image = true;
+        // Of several addresses, the one that says most about where the data goes.
+        if (holds.socket) {
+          const to = destination(value.arguments[0]);
+          if (!entry.socket || REACH[to.kind] > REACH[entry.socket.kind]) entry.socket = to;
+        }
+      }
     }
   });
   full(ast, (node) => {
-    if (node.type === 'CallExpression' && property(node.callee) === 'open' && requests.has(name(node.callee.object))) {
-      requests.set(node.callee.object.name, node.arguments[1]);
-    }
+    if (node.type !== 'CallExpression' || property(node.callee) !== 'open' || !name(node.callee.object)) return;
+    for (const entry of [held.get(bindingOf(node.callee.object)), heldByName.get(node.callee.object.name)]) if (entry?.request) entry.url = node.arguments[1];
   });
 
   for (let pass = 0; pass < 12; pass++) {
@@ -130,14 +154,6 @@ export function collectFlows(ast, evaluator, helpers) {
     });
     if (!changed) break;
   }
-
-  const destination = (node) => {
-    const text = node ? prefix(node) : undefined;
-    if (text === undefined || text === '') return { kind: 'unresolved', label: 'a destination built at run time' };
-    const trimmed = text.trim();
-    if (/^([a-z][a-z0-9+.-]*:)?\/\//i.test(trimmed)) return { kind: 'absolute', label: trimmed.replace(/[?#].*$/, '').slice(0, 80) };
-    return { kind: 'relative', label: trimmed };
-  };
 
   const report = (node, kinds, dest, how) => {
     const leaving = [...kinds].filter((kind) => dest.kind === 'absolute' || (dest.kind === 'unresolved' && ALWAYS_SENSITIVE.has(kind)));
@@ -173,20 +189,18 @@ export function collectFlows(ast, evaluator, helpers) {
         const kinds = taintOf(node.arguments[0]);
         taintOf(node.arguments[1], kinds);
         report(node, kinds, destination(node.arguments[0]), 'sendBeacon');
-      } else if (method === 'send' && requests.has(name(node.callee.object))) {
-        const url = requests.get(node.callee.object.name);
+      } else if (method === 'send' && holder(node.callee.object)) {
+        const { request, url, socket } = holder(node.callee.object);
         const kinds = taintOf(node.arguments[0]);
-        if (url) taintOf(url, kinds);
-        report(node, kinds, destination(url), 'XMLHttpRequest');
-      } else if (method === 'send' && sockets.has(name(node.callee.object))) {
-        report(node, taintOf(node.arguments[0]), destination(sockets.get(node.callee.object.name)), 'WebSocket');
+        const sent = request && report(node, url ? taintOf(url, new Set(kinds)) : kinds, destination(url), 'XMLHttpRequest');
+        if (socket && !sent) report(node, kinds, socket, 'WebSocket');
       } else if ((method === 'replace' || method === 'assign') && /location$/.test(property(node.callee.object) ?? name(node.callee.object) ?? '')) {
         const kinds = taintOf(node.arguments[0]);
         if (report(node, kinds, destination(node.arguments[0]), 'redirect')) flows.push({ id: 'redirect', node });
       }
     }
     if (node.type === 'AssignmentExpression' && node.left.type === 'MemberExpression' && property(node.left) === 'src' &&
-        (isImage(node.left.object) || images.has(name(node.left.object)))) {
+        (isImage(node.left.object) || holder(node.left.object)?.image)) {
       report(node, taintOf(node.right), destination(node.right), 'image beacon');
     }
     if (node.type === 'AssignmentExpression') {
