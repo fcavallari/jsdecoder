@@ -108,9 +108,12 @@ function say(text, state) {
 
 function renderFindings(report) {
   const points = new Map(report.scoreBreakdown.map((item) => [item.id, item.points]));
-  const open = [...report.findings].sort((a, b) =>
-    SEVERITY_ORDER.indexOf(a.severity) - SEVERITY_ORDER.indexOf(b.severity))[0];
-  const rows = report.findings.map((item, index) => {
+  // The page lists the worst first; the report itself, like the CLI, stays in source order.
+  const ordered = [...report.findings].sort((a, b) =>
+    SEVERITY_ORDER.indexOf(a.severity) - SEVERITY_ORDER.indexOf(b.severity)
+    || (points.get(b.id) ?? 0) - (points.get(a.id) ?? 0));
+  const [open] = ordered;
+  const rows = ordered.map((item, index) => {
     const row = el('li', 'row');
     const button = el('button', 'row-head');
     button.type = 'button';
@@ -129,7 +132,8 @@ function renderFindings(report) {
     const detail = el('div', 'row-detail');
     detail.id = `finding-${index}`;
     const text = el('p', '', item.description);
-    text.dataset.where = `${where} · +${points.get(item.id) ?? 0} points`;
+    // A narrow screen hides the row's line number; with no places listed below, the text carries it.
+    if (where && !occurrences.length) text.dataset.where = where;
     detail.append(text);
     if (occurrences.length) {
       const list = el('ul', 'places');
@@ -149,7 +153,6 @@ function renderFindings(report) {
       detail.append(list);
     }
     row.append(button, detail);
-    row.style.setProperty('--i', index);
     return row;
   });
   findings.replaceChildren(...rows);
@@ -189,7 +192,7 @@ function renderIndicators(report) {
     const values = report.indicators[key] ?? [];
     total += values.length;
     const group = el('div', 'group');
-    const head = el('h4');
+    const head = el('h3');
     head.append(label, el('span', 'num', String(values.length)));
     group.append(head);
     if (values.length) {
@@ -205,7 +208,7 @@ function renderIndicators(report) {
   });
   if (report.input.externalScripts.length) {
     const group = el('div', 'group');
-    const head = el('h4');
+    const head = el('h3');
     head.append('Scripts loaded by the page', el('span', 'num', String(report.input.externalScripts.length)));
     const list = el('ul');
     list.append(...report.input.externalScripts.map((value) => {
@@ -237,12 +240,12 @@ function renderReadable(report) {
   const blocks = [];
   for (const item of report.decryptedStrings ?? []) {
     const block = el('div', 'layer');
-    block.append(el('h4', '', `Decrypted embedded string: ${item.property}`), el('pre', '', item.text));
+    block.append(el('h3', '', `Decrypted embedded string: ${item.property}`), el('pre', '', item.text));
     blocks.push(block);
   }
   if (code) {
     const block = el('div', 'layer');
-    block.append(el('h4', '', report.input.kind === 'html' ? 'Scripts found in the page'
+    block.append(el('h3', '', report.input.kind === 'html' ? 'Scripts found in the page'
       : changed ? 'Source with strings and lookups resolved'
         : formattedMain.has(report) ? 'Source, formatted' : 'Source'));
     block.append(el('pre', '', code));
@@ -250,7 +253,7 @@ function renderReadable(report) {
   }
   for (const layer of layers) {
     const block = el('div', 'layer');
-    block.append(el('h4', '', layer.via.startsWith('emulated ')
+    block.append(el('h3', '', layer.via.startsWith('emulated ')
       ? `Seen in the sandbox: ${layer.via.slice(9)}`
       : `Code passed to ${layer.via} on line ${layer.line}`));
     block.append(el('pre', '', layer.code));
@@ -302,6 +305,21 @@ function showEmpty() {
   for (const id of ['findings-count', 'indicators-count', 'decoded-count', 'readable-count']) $(`#${id}`).textContent = '';
   for (const id of ['indicator-tools', 'readable-tools']) $(`#${id}`).hidden = true;
   reportActions.hidden = true;
+  markStale();
+}
+
+// A report describes the text it was made from. Once the box holds other text, the page says so and the
+// report loses its colour, so an old verdict is never read as the verdict on the new code.
+let stale = false;
+let reportStatus = ['Ready'];
+function markStale() {
+  const next = Boolean(current) && source.value !== analyzedText;
+  if (next === stale) return;
+  stale = next;
+  $('#top').classList.toggle('stale', stale);
+  $('#stale-note').hidden = !stale;
+  if (stale) say('Code changed since this report');
+  else if (current) say(...reportStatus);
 }
 
 let analysisRun = 0;
@@ -344,8 +362,10 @@ function present(report, text) {
   const parsed = `${unwrapped}${report.metadata.parsed ? kind : report.metadata.diagnostics.at(-1) ?? 'Not parsed'}`;
   const sandbox = report.emulation
     ? ` · sandbox ${report.emulation.stopped === 'completed' ? 'run finished' : `stopped: ${report.emulation.stopped}`}, ${plural(report.emulation.events.length, 'action')}` : '';
-  say(`${parsed} · ${formatBytes(report.metadata.sourceBytes)} · ${plural(report.findings.length, 'finding')}${sandbox}`,
-    report.metadata.parsed ? 'ok' : 'error');
+  markStale();
+  reportStatus = [`${parsed} · ${formatBytes(report.metadata.sourceBytes)} · ${plural(report.findings.length, 'finding')}${sandbox}`,
+    report.metadata.parsed ? 'ok' : 'error'];
+  say(...reportStatus);
   editor.classList.remove('scanning');
   void editor.offsetWidth;
   editor.classList.add('scanning');
@@ -414,9 +434,12 @@ async function emulateSource() {
 }
 source.addEventListener('input', () => {
   analysisRun++;
+  const formatting = status.textContent === 'Formatting';
+  // First, so that the reason a run was stopped is the message that stays.
+  markStale();
   cancelSandbox();
   formatter.cancel();
-  if (status.textContent === 'Formatting') say('Formatting stopped because the source changed');
+  if (formatting) say('Formatting stopped because the source changed');
 });
 watchSandboxSettings({ rows: $('#variable-rows'), addButton: $('#add-variable'), referrer: $('#referrer'), cancel: (message) => cancelSandbox(message) });
 
@@ -483,6 +506,11 @@ async function unpack(packed) {
 }
 
 $('#analyze-button').addEventListener('click', run);
+$('#reanalyze-button').addEventListener('click', () => {
+  // The button disappears with the notice, so focus goes to the control that does the same job.
+  $('#analyze-button').focus({ preventScroll: true });
+  run();
+});
 $('#emulate-button').addEventListener('click', emulateSource);
 $('#sample-select').addEventListener('change', (event) => {
   if (SAMPLES[event.target.value]) load(SAMPLES[event.target.value]);
@@ -548,7 +576,8 @@ $('#share-report').addEventListener('click', async () => {
   const packed = await pack(analyzedText);
   if (packed.length > MAX_SHARE) { say('This source is too large for a link. Download the report instead.', 'error'); return; }
   history.replaceState(null, '', `#src=${packed}`);
-  copy(location.href, 'Link copied. The source travels inside the link and is never uploaded.');
+  copy(location.href, stale ? 'Link copied. It carries the previous version of the code, the one in this report.'
+    : 'Link copied. The source travels inside the link and is never uploaded.');
 });
 
 // Rules are listed from the analyzer's own table, so the page cannot drift from the code.
@@ -572,6 +601,20 @@ ruleList.replaceChildren(...[...new Set(ids.map((id) => RULES[id].category))].ma
   group.append(list);
   return group;
 }));
+
+// The header links point inside the closed manual. Not every browser opens a disclosure for a fragment.
+function openFor(hash) {
+  const target = /^#[a-z]+$/.test(hash) && $(hash);
+  const manual = target && target.closest('details');
+  if (!manual || manual.open) return false;
+  manual.open = true;
+  return target;
+}
+document.addEventListener('click', (event) => {
+  const link = event.target.closest('a[href^="#"]');
+  if (link) openFor(link.getAttribute('href'));
+});
+openFor(location.hash)?.scrollIntoView?.();
 
 // The board opens on a real report: a shared one if the link carries it, otherwise the bundled sample.
 const shared = /^#src=([\w-]+)$/.exec(location.hash);
