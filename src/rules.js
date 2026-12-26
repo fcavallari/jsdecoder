@@ -205,7 +205,7 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
   const domScripts = new Map();
   const scriptIdentity = (node) => definitionMatching(node, (source) => scriptCreation(source));
   const scriptRecord = (script) => {
-    if (!domScripts.has(script)) domScripts.set(script, { insertions: [], sources: [], types: [] });
+    if (!domScripts.has(script)) domScripts.set(script, { insertions: [], sources: [], types: [], handoffs: [] });
     return domScripts.get(script);
   };
   const statementBlock = (ancestors) => {
@@ -213,13 +213,23 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
     if (ancestors.at(-2)?.type === 'ExpressionStatement' && ['Program', 'BlockStatement'].includes(block?.type)) return block;
     return undefined;
   };
+  const recordScriptCreation = (node, ancestors) => {
+    const declaration = ancestors.at(-2);
+    const block = ancestors.at(-4);
+    if (declaration?.type === 'VariableDeclarator' && declaration.init === node &&
+        ['Program', 'BlockStatement'].includes(block?.type) && scriptCreation(node)) {
+      scriptRecord(node).creationBlock = block;
+    }
+  };
   const recordScriptProperty = (receiver, key, value, node, ancestors) => {
     if (key !== 'src' && key !== 'type') return;
     const script = scriptIdentity(receiver);
     if (!script) return;
     const record = scriptRecord(script);
-    if (key === 'src') record.sources.push(value);
-    else record.types.push({ value, start: node.start, block: statementBlock(ancestors) });
+    // A null AST value represents removal rather than an unreadable source expression.
+    const change = { value, start: node.start, block: statementBlock(ancestors) };
+    if (key === 'src') record.sources.push(change);
+    else record.types.push(change);
   };
   const documentLookup = (node, methods) => node?.type === 'CallExpression' &&
     methods.includes(property(node.callee)) && documentObject(node.callee.object);
@@ -234,12 +244,17 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
     documentLookup(target, ['querySelector', 'getElementById']) || collectionElement(target));
   const insertionTarget = (node) => definitionMatching(node, (target) => documentObject(target) ||
     (['parentNode', 'parentElement'].includes(property(target)) && documentElement(target.object))) || documentElement(node);
-  const recordScriptInsertion = (node, method, ancestors) => {
-    if (!['appendChild', 'append', 'prepend', 'insertBefore'].includes(method) || !insertionTarget(node.callee.object)) return;
-    const children = method === 'appendChild' || method === 'insertBefore' ? node.arguments.slice(0, 1) : node.arguments;
-    for (const child of children) {
-      const script = scriptIdentity(child);
-      if (script) scriptRecord(script).insertions.push({ start: node.start, block: statementBlock(ancestors) });
+  const recordScriptArguments = (node, method, ancestors) => {
+    const insertion = ['appendChild', 'append', 'prepend', 'insertBefore'].includes(method) && insertionTarget(node.callee.object);
+    const singleChild = insertion && (method === 'appendChild' || method === 'insertBefore');
+    const args = singleChild ? node.arguments.slice(0, 1) : node.arguments;
+    for (const argument of args) {
+      if (!insertion && argument.type !== 'Identifier') continue;
+      const script = scriptIdentity(argument);
+      if (script) {
+        const record = scriptRecord(script);
+        (insertion ? record.insertions : record.handoffs).push({ start: node.start, block: statementBlock(ancestors) });
+      }
     }
   };
   const nativeCallee = (node) => name(node) ?? undefined;
@@ -471,10 +486,11 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
       if (/^_0x[0-9a-f]{2,}$/i.test(node.name)) stats.hexIdentifiers.add(node.name);
       if (MINER.test(node.name)) add('crypto-mining', node);
     },
-    NewExpression(node) {
+    NewExpression(node, _state, ancestors) {
       if (isNewBrowser(node, 'WebSocket')) add('websocket', node);
       if (isNew(node, 'RTCPeerConnection')) add('webrtc', node);
       recordSink(node);
+      recordScriptArguments(node, undefined, ancestors);
       if (node.arguments.length && evaluator.isWorkerConstructor(node.callee)) {
         const target = recordExternalScript(scriptSpecifier(node.arguments[0]));
         if (target === undefined) unresolvedWorkerScripts = true;
@@ -583,13 +599,17 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
       if (method === 'register' && node.arguments.length && evaluator.isServiceWorkerContainer(callee.object)) {
         if (recordExternalScript(scriptSpecifier(node.arguments[0])) === undefined) unresolvedWorkerScripts = true;
       }
+      if (method === 'createElement') recordScriptCreation(node, ancestors);
       if (method === 'setAttribute' && node.arguments.length >= 2) {
         recordScriptProperty(callee.object, evaluator.string(node.arguments[0])?.toLowerCase(), node.arguments[1], node, ancestors);
       }
-      if (['removeAttribute', 'toggleAttribute'].includes(method) && evaluator.string(node.arguments[0])?.toLowerCase() === 'type') {
-        recordScriptProperty(callee.object, 'type', undefined, node, ancestors);
+      if (method === 'removeAttribute' || method === 'toggleAttribute') {
+        const key = evaluator.string(node.arguments[0])?.toLowerCase();
+        if (key === 'type' || (key === 'src' && method === 'removeAttribute')) {
+          recordScriptProperty(callee.object, key, key === 'src' ? null : undefined, node, ancestors);
+        }
       }
-      recordScriptInsertion(node, method, ancestors);
+      recordScriptArguments(node, method, ancestors);
       if (evaluator.isImportScripts(callee)) {
         for (const argument of node.arguments) {
           if (recordExternalScript(argument) === undefined) unresolvedImportScripts = true;
@@ -654,7 +674,7 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
     },
   });
 
-  for (const { insertions, sources, types } of domScripts.values()) {
+  for (const { insertions, sources, types, handoffs, creationBlock } of domScripts.values()) {
     if (!insertions.length || !sources.length) continue;
     // Only rule out an inert type when it is set in the same straight-line block before every insertion.
     const type = types.length === 1 ? types[0] : undefined;
@@ -662,8 +682,20 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
       const value = evaluator.string(type.value);
       if (value !== undefined && !isJavaScriptType(value)) continue;
     }
-    for (const source of sources) {
-      const target = evaluator.string(scriptSpecifier(source));
+    // A fresh element can only load the last src set before its first insertion in this block.
+    let lastBeforeInsertion = -1;
+    if (creationBlock && insertions.every(({ block }) => block === creationBlock)) {
+      const firstInsertion = insertions.reduce((first, { start }) => Math.min(first, start), Infinity);
+      // Another call receiving the element may have inserted it earlier.
+      if (handoffs.every(({ block, start }) => block === creationBlock && start > firstInsertion)) {
+        for (const { block, start } of sources) {
+          if (block === creationBlock && start < firstInsertion) lastBeforeInsertion = Math.max(lastBeforeInsertion, start);
+        }
+      }
+    }
+    for (const { value, start, block } of sources) {
+      if (value === null || (block === creationBlock && start < lastBeforeInsertion)) continue;
+      const target = evaluator.string(scriptSpecifier(value));
       if (target === undefined) unresolvedDOMScripts = true;
       else if (target) externalScriptTargets.add(target);
     }
