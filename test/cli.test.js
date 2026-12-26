@@ -203,6 +203,22 @@ for (const [kind, code] of [
   });
 }
 
+test('CLI combines DOM script and Service Worker destinations in coverage', () => {
+  const source = `navigator.serviceWorker.register('./setup.js'); navigator.serviceWorker.register(workerPath);
+    const script = document.createElement('script'); script.src = './setup.js'; document.head.appendChild(script);
+    const other = document.createElement('script'); other.src = scriptPath; document.head.append(other);`;
+  const result = invoke(['analyze', '-', '--json'], source);
+  assert.equal(result.status, 0, result.stderr);
+  const report = JSON.parse(result.stdout);
+  assert.equal(report.metadata.parsed, true);
+  assert.equal(report.verdict.confidence, 'medium');
+  assert.equal(report.coverage.state, 'partial');
+  assert.deepEqual(report.input.externalScripts, ['./setup.js']);
+  assert.ok(report.coverage.reasons.includes('external_scripts_not_analyzed'));
+  assert.ok(report.coverage.reasons.includes('unresolved_worker_script'));
+  assert.ok(report.coverage.reasons.includes('unresolved_dom_script'));
+});
+
 test('CLI reports unresolved worker scripts with or without known destinations', () => {
   for (const known of [[], ['./setup.js']]) {
     const source = `${known.length ? `new Worker(${JSON.stringify(known[0])});` : ''} new SharedWorker(workerPath);`;
