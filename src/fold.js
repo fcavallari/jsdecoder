@@ -512,18 +512,18 @@ export function createEvaluator(ast, source, { runsAgain = false } = {}) {
     return definition && (!read || !readEarly(read, definition)) ? definition : undefined;
   }
 
-  // Resolve the receiver for beacon detection without treating Navigator as a foldable value.
-  function isNavigator(node, depth = 0) {
+  // Resolve browser receivers for the rules without treating them as foldable values.
+  function isBrowserObject(node, matches, depth = 0) {
     if (!node || depth >= 16) return false;
-    if (node.type === 'ChainExpression') return isNavigator(node.expression, depth + 1);
+    if (node.type === 'ChainExpression') return isBrowserObject(node.expression, matches, depth + 1);
     if (node.type === 'MemberExpression') {
       const key = node.computed ? evaluate(node.property) : name(node.property);
-      return key === 'navigator' && evaluate(node.object)?.t === 'global';
+      return matches(key) && evaluate(node.object)?.t === 'global';
     }
     if (node.type !== 'Identifier') return false;
     const id = name(node);
-    if (!definitions.has(id)) return node.name === 'navigator' && !bindingOf.isBound(node);
-    return isNavigator(definitionAt(node), depth + 1);
+    if (!definitions.has(id)) return matches(node.name) && !bindingOf.isBound(node);
+    return isBrowserObject(definitionAt(node), matches, depth + 1);
   }
 
   /** What a name stands for, where `at` (when given) reads it. */
@@ -1233,7 +1233,8 @@ export function createEvaluator(ast, source, { runsAgain = false } = {}) {
   const value = (node) => evaluate(node);
   return {
     value,
-    isNavigator,
+    isNavigator(node) { return isBrowserObject(node, (key) => key === 'navigator'); },
+    isBrowserStorage(node) { return isBrowserObject(node, (key) => key === 'localStorage' || key === 'sessionStorage'); },
     /** Source expressions that still need inspecting after recognizing the intrinsic wrapper. */
     conversionInputs(node) { return node.type === 'CallExpression' && value(node) !== UNKNOWN ? conversionInputs.get(node) : undefined; },
     /** The string a node folds to, or undefined. */

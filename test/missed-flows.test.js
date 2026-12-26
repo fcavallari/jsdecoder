@@ -111,6 +111,35 @@ test('sendBeacon findings require the browser navigator rather than a same-named
   }
 });
 
+test('storage findings distinguish lexical bindings from browser storage', () => {
+  const send = (value) => `fetch("https://metrics.example.test/", { body: ${value} });`;
+  for (const source of [
+    `const localStorage = { status: 'ready' }; ${send('localStorage.status')}`,
+    `function report(localStorage) { ${send('localStorage')} }`,
+    `function report(sessionStorage) { ${send('sessionStorage.getItem("status")')} }`,
+    `function report(window) { ${send('window.sessionStorage.status')} }`,
+    `const report = function localStorage() { ${send('localStorage.status')}; };`,
+    `const localStorage = { status: 'ready' }; const store = localStorage; ${send('store.status')}`,
+  ]) {
+    const findings = ids(source);
+    assert.ok(findings.includes('network-request'), source);
+    assert.ok(!findings.includes('data-exfiltration'), source);
+    assert.ok(!findings.includes('sensitive-browser-data'), source);
+  }
+
+  for (const source of [
+    `${send('localStorage.getItem("status")')} function report(localStorage) { ${send('localStorage.status')} }`,
+    `${send('window["session" + "Storage"].getItem("status")')}`,
+    `const host = globalThis; const store = host.sessionStorage; const alias = store; ${send('alias.getItem("status")')}`,
+    `const localStorage = globalThis.localStorage; ${send('localStorage.getItem("status")')}`,
+  ]) {
+    const { findings } = analyze(source);
+    assert.ok(findings.some(({ id }) => id === 'sensitive-browser-data'), source);
+    const flow = findings.find(({ id }) => id === 'data-exfiltration');
+    assert.deepEqual(flow?.evidence.occurrences.map(({ detail }) => detail), ['browser storage → https://metrics.example.test/ (fetch)'], source);
+  }
+});
+
 test('reading value from a plain record does not imply form capture', () => {
   const send = (value) => `fetch("https://metrics.example.test/", { body: ${value} });`;
   for (const source of [
