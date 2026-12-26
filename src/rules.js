@@ -514,7 +514,7 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
     MemberExpression(node) {
       const key = property(node);
       if ((documentObject(node.object) && key === 'cookie') ||
-          ['localStorage', 'sessionStorage'].some((target) => browserObject(node, target) || browserObject(node.object, target))) {
+          evaluator.isBrowserStorage(node) || evaluator.isBrowserStorage(node.object)) {
         add('sensitive-browser-data', node);
       }
       if (browserObject(node.object, 'navigator') && FINGERPRINT_NAVIGATOR.has(key)) fingerprint(`navigator.${key}`, node);

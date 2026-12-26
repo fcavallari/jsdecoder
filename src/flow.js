@@ -36,7 +36,7 @@ function given(node, depth = 0) {
 }
 
 export function collectFlows(ast, evaluator, helpers, bindingOf) {
-  const { property, browserObject, documentObject, isSendBeacon, isNew, prefix } = helpers;
+  const { property, documentObject, isSendBeacon, isNew, prefix } = helpers;
   const keyOf = (node) => node?.type === 'Identifier' ? bindingOf(node) : undefined;
   const tainted = new Map(); // binding -> Set of kinds
   const keyParams = new Set(); // first parameter of key event listeners
@@ -116,11 +116,10 @@ export function collectFlows(ast, evaluator, helpers, bindingOf) {
     ['img', 'image'].includes(String(evaluator.string(node.arguments[0])).toLowerCase()));
 
   const sourceKind = (node) => {
-    if (node.type === 'Identifier' && (node.name === 'localStorage' || node.name === 'sessionStorage')) return 'storage';
+    if ((node.type === 'Identifier' || node.type === 'MemberExpression') && evaluator.isBrowserStorage(node)) return 'storage';
     if (node.type === 'MemberExpression') {
       const key = property(node);
       if (key === 'cookie' && documentObject(node.object)) return 'cookie';
-      if (browserObject(node, 'localStorage') || browserObject(node, 'sessionStorage')) return 'storage';
       if (key === 'value') {
         const record = recordOrigin(node.object);
         if (!record || uncertainRecords.has(record)) return 'form';
