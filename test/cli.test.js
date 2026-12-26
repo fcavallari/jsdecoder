@@ -219,17 +219,23 @@ test('CLI reports unresolved worker scripts with or without known destinations',
   }
 });
 
-test('CLI marks resolved importScripts destinations as unanalyzed', () => {
-  const source = `self.importScripts('./setup.js', path, './' + 'helpers.js');`;
-  const result = invoke(['analyze', '-', '--json'], source);
-  assert.equal(result.status, 0, result.stderr);
-  const report = JSON.parse(result.stdout);
-  assert.equal(report.metadata.parsed, true);
-  assert.equal(report.coverage.state, 'partial');
-  assert.ok(report.coverage.reasons.includes('external_scripts_not_analyzed'));
-  assert.equal(report.verdict.confidence, 'medium');
-  assert.deepEqual(report.input.externalScripts, ['./setup.js', './helpers.js']);
-  assert.match(report.verdict.reasons.join(), /external script contents were not analyzed/i);
+test('CLI reports unresolved importScripts destinations with or without known ones', () => {
+  for (const [source, known] of [
+    [`self.importScripts('./setup.js', path, './' + 'helpers.js');`, ['./setup.js', './helpers.js']],
+    [`importScripts(path);`, []],
+  ]) {
+    const result = invoke(['analyze', '-', '--json'], source);
+    assert.equal(result.status, 0, result.stderr);
+    const report = JSON.parse(result.stdout);
+    assert.equal(report.metadata.parsed, true);
+    assert.equal(report.coverage.state, 'partial');
+    assert.ok(report.coverage.reasons.includes('unresolved_import_scripts'));
+    assert.equal(report.coverage.reasons.includes('external_scripts_not_analyzed'), known.length > 0);
+    assert.equal(report.verdict.confidence, 'medium');
+    assert.deepEqual(report.input.externalScripts, known);
+    assert.equal(report.input.unresolvedImportScripts, true);
+    assert.match(report.verdict.reasons.join(), /importScripts\(\) destination could not be resolved/i);
+  }
 });
 
 test('CLI reports unresolved import destinations alongside known external scripts', () => {

@@ -143,6 +143,7 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
   const layers = [];
   const externalScriptTargets = new Set();
   let unresolvedDynamicImports = false;
+  let unresolvedImportScripts = false;
   let unresolvedWorkerScripts = false;
   const recordExternalScript = (expression) => {
     const target = evaluator.string(expression);
@@ -534,7 +535,9 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
       }
       if (method === 'open' && globalObject(callee.object) && node.arguments.length) targeted(node, ancestors);
       if (evaluator.isImportScripts(callee)) {
-        for (const argument of node.arguments) recordExternalScript(argument);
+        for (const argument of node.arguments) {
+          if (recordExternalScript(argument) === undefined) unresolvedImportScripts = true;
+        }
         if (node.arguments.some((argument) => blobUrl(argument))) add('blob-code-execution', node);
       }
       if (isClipboardRead(callee)) add('clipboard-access', node);
@@ -616,5 +619,5 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
     add('checkout-review', paymentNumber, 'Payment field labels and sensitive browser data in one script.');
   }
   const findings = [...found.values()];
-  return { findings, layers, externalScriptTargets, unresolvedDynamicImports, unresolvedWorkerScripts, stats: { unresolvedCode: Boolean(stats.unresolvedCode), unreadDynamicCode: stats.unreadDynamicCode, calls: stats.calls, opaqueCalls: stats.opaqueCalls, tableCalls: stats.tableCalls, identifiers: stats.identifiers.size, hexIdentifiers: stats.hexIdentifiers.size } };
+  return { findings, layers, externalScriptTargets, unresolvedDynamicImports, unresolvedImportScripts, unresolvedWorkerScripts, stats: { unresolvedCode: Boolean(stats.unresolvedCode), unreadDynamicCode: stats.unreadDynamicCode, calls: stats.calls, opaqueCalls: stats.opaqueCalls, tableCalls: stats.tableCalls, identifiers: stats.identifiers.size, hexIdentifiers: stats.hexIdentifiers.size } };
 }
