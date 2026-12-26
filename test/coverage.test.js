@@ -275,6 +275,69 @@ test('DOM script coverage requires a browser script element and a recognized ins
   assert.equal(report.verdict.confidence, 'high');
 });
 
+test('DOM script coverage keeps the last straight-line src write before insertion', () => {
+  const report = analyze(`
+    const script = document.createElement('script');
+    const alias = script;
+    script.src = './obsolete.js';
+    alias.setAttribute('src', runtimePath);
+    alias.src = './current.js';
+    document.head.append(script);
+  `);
+  assert.deepEqual(report.input.externalScripts, ['./current.js']);
+  assert.equal(report.input.unresolvedDOMScripts, undefined);
+  assert.equal(report.verdict.confidence, 'medium');
+});
+
+test('DOM script coverage ignores a src removed before insertion', () => {
+  const report = analyze(`
+    const script = document.createElement('script');
+    script.setAttribute('src', './unused.js');
+    script.removeAttribute('s' + 'rc');
+    document.head.appendChild(script);
+  `);
+  assert.deepEqual(report.input.externalScripts, []);
+  assert.equal(report.input.unresolvedDOMScripts, undefined);
+  assert.equal(report.verdict.confidence, 'high');
+});
+
+test('DOM script coverage retains possible loads around conditional and repeated insertion', () => {
+  const report = analyze(`
+    const conditional = document.createElement('script');
+    conditional.src = './maybe.js';
+    if (ready) document.head.append(conditional);
+    conditional.removeAttribute('src');
+    document.head.append(conditional);
+
+    const repeated = document.createElement('script');
+    for (let i = 0; i < count; i++) {
+      repeated.src = './possibly-connected.js';
+      repeated.removeAttribute('src');
+      document.head.append(repeated);
+    }
+
+    const late = document.createElement('script');
+    late.src = './unused.js';
+    late.removeAttribute('src');
+    document.body.append(late);
+    late.src = './late.js';
+    late.removeAttribute('src');
+  `);
+  assert.deepEqual(report.input.externalScripts, ['./maybe.js', './possibly-connected.js', './late.js']);
+});
+
+test('DOM script coverage retains a destination when the element may have been inserted by another call', () => {
+  const report = analyze(`
+    function attach(node) { document.head.appendChild(node); }
+    const script = document.createElement('script');
+    script.src = './first.js';
+    attach(script);
+    script.src = './second.js';
+    document.head.append(script);
+  `);
+  assert.deepEqual(report.input.externalScripts, ['./first.js', './second.js']);
+});
+
 test('DOM script coverage follows document lookups and observes a cleared type', () => {
   const report = analyze(`
     const one = document.createElement('SCRIPT');

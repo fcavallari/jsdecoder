@@ -239,6 +239,20 @@ test('CLI combines DOM script and Service Worker destinations in coverage', () =
   assert.ok(report.coverage.reasons.includes('unresolved_dom_script'));
 });
 
+test('CLI omits superseded DOM script destinations and their unresolved reason', () => {
+  const source = `const script = document.createElement('script');
+    script.src = runtimePath;
+    script.setAttribute('src', './current.js');
+    document.head.appendChild(script);`;
+  const result = invoke(['analyze', '-', '--json'], source);
+  assert.equal(result.status, 0, result.stderr);
+  const report = JSON.parse(result.stdout);
+  assert.deepEqual(report.input.externalScripts, ['./current.js']);
+  assert.equal(report.coverage.state, 'partial');
+  assert.ok(report.coverage.reasons.includes('external_scripts_not_analyzed'));
+  assert.ok(!report.coverage.reasons.includes('unresolved_dom_script'));
+});
+
 test('CLI reports unresolved worker scripts with or without known destinations', () => {
   for (const known of [[], ['./setup.js']]) {
     const source = `${known.length ? `new Worker(${JSON.stringify(known[0])});` : ''} new SharedWorker(workerPath);`;
