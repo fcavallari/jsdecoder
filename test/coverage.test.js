@@ -537,6 +537,98 @@ test('DOM script coverage follows document lookups and observes a cleared type',
   assert.equal(report.verdict.confidence, 'medium');
 });
 
+test('DOM script coverage uses the last ordered type before insertion', () => {
+  const report = analyze(`
+    const data = document.createElement('script');
+    data.type = 'module';
+    data.src = unknownDataPath;
+    data.setAttribute('TYPE', 'application/json');
+    document.head.append(data);
+
+    const active = document.createElement('script');
+    active.setAttribute('type', 'application/json');
+    active.src = './active.js';
+    const alias = active;
+    alias.type = 'module';
+    document.head.append(alias);
+
+    const primitive = document.createElement('script');
+    primitive.type = 'module';
+    primitive.setAttribute('type', null);
+    primitive.src = './inert.js';
+    document.head.append(primitive);
+  `);
+  assert.deepEqual(report.input.externalScripts, ['./active.js']);
+  assert.equal(report.input.unresolvedDOMScripts, undefined);
+  assert.equal(report.verdict.confidence, 'medium');
+});
+
+test('uncertain DOM type changes preserve possible script destinations', () => {
+  const report = analyze(`
+    const compound = document.createElement('script');
+    compound.type = 'application/';
+    compound.type += 'javascript';
+    compound.src = './compound.js';
+    document.head.append(compound);
+
+    const removed = document.createElement('script');
+    removed.type = 'application/json';
+    removed.removeAttribute(attributeName);
+    removed.src = './removed.js';
+    document.head.append(removed);
+
+    const condition = document.createElement('script');
+    condition.type = 'application/json';
+    if (enabled) condition.type = 'module';
+    condition.src = './conditional.js';
+    document.head.append(condition);
+
+    const passed = document.createElement('script');
+    passed.type = 'application/json';
+    passed.src = './handoff.js';
+    function attach(node) {
+      node.type = 'module';
+      document.head.append(node);
+    }
+    attach(passed);
+    document.head.append(passed);
+
+    const namespaced = document.createElement('script');
+    namespaced.type = 'module';
+    namespaced.type = 'application/json';
+    namespaced.setAttributeNS(null, 'type', 'module');
+    namespaced.src = './namespace-set.js';
+    document.head.append(namespaced);
+
+    const removedNS = document.createElement('script');
+    removedNS.type = 'application/json';
+    removedNS.removeAttributeNS([], 'type');
+    removedNS.src = './namespace-removed.js';
+    document.head.append(removedNS);
+  `);
+  assert.deepEqual(report.input.externalScripts, [
+    './compound.js', './removed.js', './conditional.js', './handoff.js', './namespace-set.js', './namespace-removed.js',
+  ]);
+});
+
+test('DOM type changes do not hide possible loads at later insertions or src writes', () => {
+  const report = analyze(`
+    const script = document.createElement('script');
+    script.type = 'application/json';
+    script.src = './reinserted.js';
+    document.head.append(script);
+    script.type = 'module';
+    document.body.append(script);
+
+    const late = document.createElement('script');
+    late.type = 'application/json';
+    document.head.append(late);
+    late.type = 'module';
+    late.src = './late.js';
+  `);
+  assert.deepEqual(report.input.externalScripts, ['./reinserted.js', './late.js']);
+});
+
 test('browser script load coverage includes decoded layers', () => {
   const layer = `
     navigator.serviceWorker.register('./worker.js');
