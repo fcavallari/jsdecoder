@@ -157,6 +157,8 @@ The web page is served with a Content Security Policy that allows only its own f
 
 The report budgets 1 Mi UTF-16 code units for distinct specifiers resolved statically from `import()`, `Worker`, and `SharedWorker`. If a specifier exceeds the remaining budget, `input.externalScriptsTruncated` is `true` and coverage still reports `external_scripts_not_analyzed`.
 
+If analysis cannot resolve an `import()` destination to a string, `input.unresolvedDynamicImports` is `true`, the verdict caps confidence at `medium`, and CLI JSON coverage reports `unresolved_dynamic_import`.
+
 With `analyze - --json --coverage` a size refusal also emits JSON with only a coverage object, state `unread` and reason `source_limit`. Exit code 2 still means a size refusal. The number of bytes observed through the first overflowing chunk is a lower bound. Without this option, stdout stays empty on refusal. Check the exit status before consuming a report.
 
 ### Script review signals
