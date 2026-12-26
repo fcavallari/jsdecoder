@@ -1233,6 +1233,7 @@ export function createEvaluator(ast, source, { runsAgain = false } = {}) {
   const value = (node) => evaluate(node);
   return {
     value,
+    isGlobalObject(node) { return value(node)?.t === 'global'; },
     isNavigator(node) { return isBrowserObject(node, (key) => key === 'navigator'); },
     isBrowserStorage(node) { return isBrowserObject(node, (key) => key === 'localStorage' || key === 'sessionStorage'); },
     isWorkerConstructor(node) { return isBrowserObject(node, (key) => key === 'Worker' || key === 'SharedWorker'); },
