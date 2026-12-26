@@ -178,6 +178,22 @@ test('CLI reports external script exclusions as partial coverage even with emula
   assert.match(human.stdout, /External script contents were not analyzed/);
 });
 
+test('CLI marks static module dependencies as unanalyzed in the verdict and JSON coverage', () => {
+  const source = '<script type="module">import "./setup.js"; export * from "./helpers.js";</script>';
+  const result = invoke(['analyze', '-', '--json'], source);
+  assert.equal(result.status, 0, result.stderr);
+  const report = JSON.parse(result.stdout);
+  assert.equal(report.metadata.parsed, true);
+  assert.equal(report.coverage.state, 'partial');
+  assert.ok(report.coverage.reasons.includes('external_scripts_not_analyzed'));
+  assert.ok(!report.coverage.reasons.includes('parse_incomplete'));
+  assert.equal(report.verdict.confidence, 'medium');
+  assert.deepEqual(report.input.externalScripts, ['./setup.js', './helpers.js']);
+  const human = invoke(['analyze', '-'], source);
+  assert.equal(human.status, 0, human.stderr);
+  assert.match(human.stdout, /External script contents were not analyzed/);
+});
+
 test('deobfuscate formats minified source with nothing to decode', () => {
   const result = invoke(['deobfuscate', '-'], 'function f(a,b){if(a){return b}return a+b}');
   assert.equal(result.status, 0, result.stderr);

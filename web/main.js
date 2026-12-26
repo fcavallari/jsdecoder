@@ -210,13 +210,13 @@ function renderIndicators(report) {
   if (report.input.externalScripts.length) {
     const group = el('div', 'group');
     const head = el('h3');
-    head.append('Scripts loaded by the page', el('span', 'num', String(report.input.externalScripts.length)));
+    head.append('Scripts outside the analysis', el('span', 'num', String(report.input.externalScripts.length)));
     const list = el('ul');
-    list.append(...report.input.externalScripts.map((value) => {
+    for (const value of report.input.externalScripts) {
       const item = el('li');
       item.append(el('code', '', shown(value)));
-      return item;
-    }));
+      list.append(item);
+    }
     group.append(head, list);
     groups.push(group);
   }
@@ -500,7 +500,7 @@ async function copy(text, done) {
 function indicatorRows() {
   const rows = [];
   for (const [key, label] of INDICATOR_GROUPS) for (const value of current.indicators[key]) rows.push([label, shown(value)]);
-  for (const value of current.input.externalScripts) rows.push(['Scripts loaded by the page', shown(value)]);
+  for (const value of current.input.externalScripts) rows.push(['Scripts outside the analysis', shown(value)]);
   return rows;
 }
 
