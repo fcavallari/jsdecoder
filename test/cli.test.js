@@ -179,10 +179,11 @@ test('CLI reports external script exclusions as partial coverage even with emula
 });
 
 for (const [kind, code] of [
-  ['static', 'import "./setup.js"; export * from "./helpers.js";'],
-  ['resolved dynamic', 'import("./setup.js"); import("./" + "helpers.js");'],
+  ['static module dependencies', 'import "./setup.js"; export * from "./helpers.js";'],
+  ['resolved dynamic module dependencies', 'import("./setup.js"); import("./" + "helpers.js");'],
+  ['resolved worker scripts', 'new Worker("./setup.js"); new SharedWorker("./" + "helpers.js");'],
 ]) {
-  test(`CLI marks ${kind} module dependencies as unanalyzed in the verdict and JSON coverage`, () => {
+  test(`CLI marks ${kind} as unanalyzed in the verdict and JSON coverage`, () => {
     const source = `<script type="module">${code}</script>`;
     const result = invoke(['analyze', '-', '--json'], source);
     assert.equal(result.status, 0, result.stderr);

@@ -79,14 +79,51 @@ test('dynamic imports resolved in a rewritten layer contribute to external cover
   assert.match(report.verdict.reasons.join(), /external script contents were not analyzed/i);
 });
 
-test('resolved dynamic import specifiers share a deduplicated report-wide text budget', () => {
-  const scripts = ['one', 'one', 'two', 'three'].map((name) =>
-    `<script>import("./" + "x".repeat(400000) + "/${name}.js");</script>`);
+test('resolved worker targets and dynamic imports share a deduplicated report-wide text budget', () => {
+  const target = (name) => `"./" + "x".repeat(400000) + "/${name}.js"`;
+  const scripts = [
+    `<script>new Worker(${target('one')});</script>`,
+    `<script>import(${target('one')});</script>`,
+    `<script>import(${target('two')});</script>`,
+    `<script>new SharedWorker(${target('three')});</script>`,
+  ];
   const report = analyze(`${scripts.join('')}<script>import("./end.js");</script>`);
   assert.deepEqual(report.input.externalScripts.map((target) => target.slice(target.lastIndexOf('/') + 1)), ['one.js', 'two.js', 'end.js']);
   assert.equal(report.input.externalScriptsTruncated, true);
   assert.equal(report.verdict.confidence, 'medium');
-  assert.match(report.verdict.reasons.join(), /resolved import specifier limit/i);
+  assert.match(report.verdict.reasons.join(), /resolved script specifier limit/i);
+});
+
+test('browser workers with resolved targets contribute to external script coverage', () => {
+  const report = analyze(`
+    import('./setup.js');
+    new Worker('./setup.js');
+    new SharedWorker('https://cdn.example.test/shared.js');
+    const Start = window['Wor' + 'ker'];
+    const folder = './features/';
+    new Start(folder + 'menu.js');
+  `);
+  assert.equal(report.metadata.parsed, true);
+  assert.equal(report.verdict.confidence, 'medium');
+  assert.deepEqual(report.input.externalScripts, ['./setup.js', 'https://cdn.example.test/shared.js', './features/menu.js']);
+  assert.match(report.verdict.reasons.join(), /external script contents were not analyzed/i);
+});
+
+test('shadowed worker constructors and unresolved targets leave external coverage alone', () => {
+  const report = analyze(`
+    class Worker {} new Worker('./local.js');
+    function launch(SharedWorker) { new SharedWorker('./parameter.js'); }
+    function configure(window) { new window.Worker('./fake.js'); }
+    new globalThis.SharedWorker(modulePath);
+  `);
+  assert.deepEqual(report.input.externalScripts, []);
+  assert.equal(report.verdict.confidence, 'high');
+});
+
+test('worker detection preserves the blob finding when the URL is unresolved', () => {
+  const report = analyze(`new Worker(URL.createObjectURL(new Blob(['console.info(1)'])));`);
+  assert.deepEqual(report.input.externalScripts, []);
+  assert.ok(report.findings.some(({ id }) => id === 'blob-code-execution'));
 });
 
 test('unresolved imports, local exports and quoted examples leave external coverage alone', () => {

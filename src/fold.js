@@ -512,7 +512,7 @@ export function createEvaluator(ast, source, { runsAgain = false } = {}) {
     return definition && (!read || !readEarly(read, definition)) ? definition : undefined;
   }
 
-  // Resolve browser receivers for the rules without treating them as foldable values.
+  // Resolve browser globals and aliases for the rules without adding new foldable values.
   function isBrowserObject(node, matches, depth = 0) {
     if (!node || depth >= 16) return false;
     if (node.type === 'ChainExpression') return isBrowserObject(node.expression, matches, depth + 1);
@@ -1235,6 +1235,7 @@ export function createEvaluator(ast, source, { runsAgain = false } = {}) {
     value,
     isNavigator(node) { return isBrowserObject(node, (key) => key === 'navigator'); },
     isBrowserStorage(node) { return isBrowserObject(node, (key) => key === 'localStorage' || key === 'sessionStorage'); },
+    isWorkerConstructor(node) { return isBrowserObject(node, (key) => key === 'Worker' || key === 'SharedWorker'); },
     /** Source expressions that still need inspecting after recognizing the intrinsic wrapper. */
     conversionInputs(node) { return node.type === 'CallExpression' && value(node) !== UNKNOWN ? conversionInputs.get(node) : undefined; },
     /** The string a node folds to, or undefined. */
