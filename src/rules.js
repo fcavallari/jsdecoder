@@ -78,6 +78,7 @@ export function createHelpers(evaluator, bindingKey) {
   const browserObject = (node, target) => name(node) === target || (property(node) === target && globalObject(node.object));
   const documentObject = (node) => documentAliases.has(node) || (name(node) === 'document' && !bindingKey.isBound(node)) ||
     (property(node) === 'document' && globalObject(node.object) && !bindingKey.isBound(node.object));
+  const isSendBeacon = (callee) => property(callee) === 'sendBeacon' && evaluator.isNavigator(callee.object);
   const isCall = (node, target) => node?.type === 'CallExpression' && name(node.callee) === target;
   const isNew = (node, target) => node?.type === 'NewExpression' &&
     (name(node.callee) === target || (property(node.callee) === target && globalObject(node.callee.object)));
@@ -109,7 +110,7 @@ export function createHelpers(evaluator, bindingKey) {
     if (node?.type === 'TemplateLiteral') return node.quasis[0].value.cooked ?? undefined;
     return undefined;
   };
-  return { property, globalObject, browserObject, documentObject, isCall, isNew, stringPieces, prefix, documentAliases };
+  return { property, globalObject, browserObject, documentObject, isSendBeacon, isCall, isNew, stringPieces, prefix, documentAliases };
 }
 
 /**
@@ -119,7 +120,7 @@ export function createHelpers(evaluator, bindingKey) {
 export function collectFindings(ast, source, evaluator, locate, options = {}) {
   const bindingKey = bindingKeys(ast);
   const helpers = createHelpers(evaluator, bindingKey);
-  const { property, globalObject, browserObject, documentObject, isCall, isNew, stringPieces, documentAliases } = helpers;
+  const { property, globalObject, browserObject, documentObject, isSendBeacon, isCall, isNew, stringPieces, documentAliases } = helpers;
   const found = new Map();
   const layers = [];
   const stats = { calls: 0, opaqueCalls: 0, tableCalls: 0, unreadDynamicCode: false, identifiers: new Set(), hexIdentifiers: new Set() };
@@ -477,7 +478,7 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
           !(callee.property.type === 'Literal' && typeof callee.property.value === 'number')) stats.opaqueCalls++;
       recordSink(node);
       if (isCall(node, 'fetch') || (method === 'fetch' && globalObject(callee.object)) || evaluator.nativeName(callee) === 'fetch' ||
-          (method === 'sendBeacon' && browserObject(callee.object, 'navigator'))) {
+          isSendBeacon(callee)) {
         add('network-request', node);
       }
       if (isCall(node, 'atob') || (method === 'fromCharCode' && browserObject(callee.object, 'String') &&
