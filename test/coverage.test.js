@@ -200,22 +200,52 @@ test('importScripts lists known arguments and shares the external script collect
   assert.deepEqual(report.input.externalScripts, [
     './setup.js', './literal.js', './after.js', 'https://cdn.example.test/helpers.js', './qualified.js',
   ]);
+  assert.equal(report.input.unresolvedImportScripts, true);
   assert.match(report.verdict.reasons.join(), /external script contents were not analyzed/i);
 });
 
 test('importScripts checks the lexical callee for coverage and blob findings', () => {
   const local = analyze(`
-    function start(importScripts) { importScripts('./local.js', 'blob:https://example.test/id'); }
-    function run(self) { self.importScripts('./fake.js'); }
-    importScripts(unknownPath);
+    function start(importScripts) { importScripts(unknownPath, 'blob:https://example.test/id'); }
+    function run(self) { self.importScripts(unknownPath); }
+    importScripts();
   `);
   assert.deepEqual(local.input.externalScripts, []);
+  assert.equal(local.input.unresolvedImportScripts, undefined);
   assert.equal(local.verdict.confidence, 'high');
   assert.ok(!local.findings.some(({ id }) => id === 'blob-code-execution'));
 
   const blob = analyze(`self.importScripts(URL.createObjectURL(new Blob(['console.info(1)'])));`);
   assert.deepEqual(blob.input.externalScripts, []);
+  assert.equal(blob.input.unresolvedImportScripts, true);
   assert.ok(blob.findings.some(({ id }) => id === 'blob-code-execution'));
+});
+
+test('unresolved importScripts destinations cap confidence without adding script references', () => {
+  const source = `importScripts(path); self.importScripts('./' + feature);`;
+  const report = analyze(source);
+  assert.deepEqual(report.input.externalScripts, []);
+  assert.equal(report.input.unresolvedImportScripts, true);
+  assert.equal(report.metadata.parsed, true);
+  assert.equal(report.verdict.confidence, 'medium');
+  assert.equal(report.verdict.reasons.filter((reason) => /importScripts\(\) destination could not be resolved/i.test(reason)).length, 1);
+
+  const broken = analyze(`<script>${source}</script><script>let = (</script>`);
+  assert.equal(broken.input.unresolvedImportScripts, true);
+  assert.equal(broken.verdict.confidence, 'low');
+});
+
+test('importScripts coverage uses the last successful analysis of each decoded layer', () => {
+  const layer = `const table = { abcde: function(a, b) { return a + b; } };
+    importScripts(table.abcde('./', 'setup.js'));`;
+  const source = `eval(${JSON.stringify(layer)});`;
+  const resolved = analyze(source);
+  assert.deepEqual(resolved.input.externalScripts, ['./setup.js']);
+  assert.equal(resolved.input.unresolvedImportScripts, undefined);
+
+  const mixed = analyze(`${source} eval('self.importScripts(unknownPath)');`);
+  assert.deepEqual(mixed.input.externalScripts, ['./setup.js']);
+  assert.equal(mixed.input.unresolvedImportScripts, true);
 });
 
 test('unresolved import destinations limit coverage without inventing script references', () => {

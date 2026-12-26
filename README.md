@@ -159,6 +159,7 @@ The report budgets 1 Mi UTF-16 code units for distinct specifiers resolved stati
 When a worker receives `new URL(specifier, import.meta.url)` directly, the report records the statically resolved specifier, including relative paths.
 
 If analysis cannot resolve an `import()` destination to a string, `input.unresolvedDynamicImports` is `true`, the verdict caps confidence at `medium`, and CLI JSON coverage reports `unresolved_dynamic_import`.
+If an `importScripts()` destination remains unresolved after analysis, `input.unresolvedImportScripts` is `true` and CLI JSON coverage reports `unresolved_import_scripts`. Known arguments still appear in `input.externalScripts` and the verdict caps confidence at `medium`.
 If analysis cannot resolve the script argument to a browser `Worker` or `SharedWorker` constructor, `input.unresolvedWorkerScripts` is `true`, the verdict caps confidence at `medium`, and CLI JSON coverage reports `unresolved_worker_script`.
 
 With `analyze - --json --coverage` a size refusal also emits JSON with only a coverage object, state `unread` and reason `source_limit`. Exit code 2 still means a size refusal. The number of bytes observed through the first overflowing chunk is a lower bound. Without this option, stdout stays empty on refusal. Check the exit status before consuming a report.

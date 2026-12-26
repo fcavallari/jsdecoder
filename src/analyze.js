@@ -384,6 +384,7 @@ export function analyzeSync(given, options = {}, captureDecryptionContext = fals
       let { result, output, outputTree } = first;
       let tableCalls = result.stats.tableCalls;
       let unresolvedDynamicImports = result.unresolvedDynamicImports;
+      let unresolvedImportScripts = result.unresolvedImportScripts;
       let unresolvedWorkerScripts = result.unresolvedWorkerScripts;
       // Control-flow flattening is undone in the folded text, which is then read again: the calls it
       // hid are plain calls there. The first reading keeps the exact positions of what it found.
@@ -419,6 +420,7 @@ export function analyzeSync(given, options = {}, captureDecryptionContext = fals
           outputTree = again.outputTree;
           tableCalls = again.result.stats.tableCalls;
           unresolvedDynamicImports = again.result.unresolvedDynamicImports;
+          unresolvedImportScripts = again.result.unresolvedImportScripts;
           unresolvedWorkerScripts = again.result.unresolvedWorkerScripts;
           // A sink only the later reading sees may be given code that could not be read.
           const stats = { ...result.stats, unreadDynamicCode: result.stats.unreadDynamicCode || again.result.stats.unreadDynamicCode };
@@ -431,6 +433,7 @@ export function analyzeSync(given, options = {}, captureDecryptionContext = fals
       totals.tableCalls += tableCalls;
       // A later successful reading can resolve a destination that was unknown on the first pass.
       totals.unresolvedDynamicImports ||= unresolvedDynamicImports;
+      totals.unresolvedImportScripts ||= unresolvedImportScripts;
       totals.unresolvedWorkerScripts ||= unresolvedWorkerScripts;
       // A hostname-keyed XOR decoder cannot be read without the original site's hostname.
       if (result.stats.unreadDynamicCode && /\bcharCodeAt\s*\(/.test(chunk.code) && /\^/.test(chunk.code) && /\bhostname\b/.test(chunk.code)) totals.unreadDynamicCode = true;
@@ -482,6 +485,7 @@ export function analyzeSync(given, options = {}, captureDecryptionContext = fals
   report.input = { kind: input.kind, scripts: input.chunks.length, externalScripts: [...externalScripts] };
   if (totals.externalScriptsTruncated) report.input.externalScriptsTruncated = true;
   if (totals.unresolvedDynamicImports) report.input.unresolvedDynamicImports = true;
+  if (totals.unresolvedImportScripts) report.input.unresolvedImportScripts = true;
   if (totals.unresolvedWorkerScripts) report.input.unresolvedWorkerScripts = true;
   if (stored) report.input.unwrapped = { rounds: stored.rounds, serialized: stored.serialized, cutAtStart: Boolean(input.cutAtStart), cutAtEnd: Boolean(input.cutAtEnd) };
   report.deobfuscated = { code: deobfuscatedCode, changed: totals.changes > 0 || input.kind !== 'javascript' || Boolean(stored), layers };
@@ -492,6 +496,7 @@ export function analyzeSync(given, options = {}, captureDecryptionContext = fals
   const omittedExternalScripts = externalScripts.size > 0 || totals.externalScriptsTruncated;
   if (omittedExternalScripts) reasons.push('External script contents were not analyzed.');
   if (totals.unresolvedDynamicImports) reasons.push('At least one import() destination could not be resolved statically.');
+  if (totals.unresolvedImportScripts) reasons.push('At least one importScripts() destination could not be resolved statically.');
   if (totals.unresolvedWorkerScripts) reasons.push('At least one Worker or SharedWorker destination could not be resolved statically.');
   if (totals.externalScriptsTruncated) reasons.push('The resolved script specifier limit was reached. Some references could not be added to the external script list.');
   const encoder = encoderSignature(source);
@@ -541,8 +546,9 @@ export function analyzeSync(given, options = {}, captureDecryptionContext = fals
     if (input.cutAtStart) reasons.push('The text starts inside a script, so the start of that script is missing.');
     if (input.cutAtEnd) reasons.push('The text ends inside a script, so the end of that script may be missing.');
   }
-  const partial = totals.exhausted || totals.invalidLayer || totals.unresolvedCode || totals.unresolvedDynamicImports || totals.skippedLayers ||
-    totals.unresolvedWorkerScripts || totals.skippedLayerOrigins || totals.skippedFoldedLayers || omittedExternalScripts || php || cut || ambiguous;
+  const partial = totals.exhausted || totals.invalidLayer || totals.unresolvedCode || totals.unresolvedDynamicImports ||
+    totals.unresolvedImportScripts || totals.unresolvedWorkerScripts || totals.skippedLayers || totals.skippedLayerOrigins ||
+    totals.skippedFoldedLayers || omittedExternalScripts || php || cut || ambiguous;
   report.verdict = { confidence: opaque || !parsed || (ambiguous && !merged.size) ? 'low' : partial ? 'medium' : 'high', reasons };
   if (opaque) {
     const { severity, title, description } = RULES['opaque-code'];
