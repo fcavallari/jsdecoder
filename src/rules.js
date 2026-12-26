@@ -143,6 +143,7 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
   const layers = [];
   const externalScriptTargets = new Set();
   let unresolvedDynamicImports = false;
+  let unresolvedWorkerScripts = false;
   const recordExternalScript = (expression) => {
     const target = evaluator.string(expression);
     if (target !== undefined) externalScriptTargets.add(target);
@@ -423,7 +424,10 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
       if (isNew(node, 'RTCPeerConnection')) add('webrtc', node);
       if (isNew(node, 'XMLHttpRequest')) add('network-request', node);
       recordSink(node);
-      if (evaluator.isWorkerConstructor(node.callee)) recordExternalScript(workerSpecifier(node.arguments[0]));
+      if (node.arguments.length && evaluator.isWorkerConstructor(node.callee)) {
+        const target = recordExternalScript(workerSpecifier(node.arguments[0]));
+        if (target === undefined) unresolvedWorkerScripts = true;
+      }
       if ((isNew(node, 'Worker') || isNew(node, 'SharedWorker')) && blobUrl(node.arguments[0])) add('blob-code-execution', node);
       if (isNew(node, 'AudioContext') || isNew(node, 'OfflineAudioContext')) fingerprint('audio', node);
     },
@@ -612,5 +616,5 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
     add('checkout-review', paymentNumber, 'Payment field labels and sensitive browser data in one script.');
   }
   const findings = [...found.values()];
-  return { findings, layers, externalScriptTargets, unresolvedDynamicImports, stats: { unresolvedCode: Boolean(stats.unresolvedCode), unreadDynamicCode: stats.unreadDynamicCode, calls: stats.calls, opaqueCalls: stats.opaqueCalls, tableCalls: stats.tableCalls, identifiers: stats.identifiers.size, hexIdentifiers: stats.hexIdentifiers.size } };
+  return { findings, layers, externalScriptTargets, unresolvedDynamicImports, unresolvedWorkerScripts, stats: { unresolvedCode: Boolean(stats.unresolvedCode), unreadDynamicCode: stats.unreadDynamicCode, calls: stats.calls, opaqueCalls: stats.opaqueCalls, tableCalls: stats.tableCalls, identifiers: stats.identifiers.size, hexIdentifiers: stats.hexIdentifiers.size } };
 }
