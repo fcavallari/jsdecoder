@@ -100,6 +100,7 @@ export function createHelpers(evaluator, bindingKey) {
   const isCall = (node, target) => node?.type === 'CallExpression' && name(node.callee) === target;
   const isNew = (node, target) => node?.type === 'NewExpression' &&
     (name(node.callee) === target || (property(node.callee) === target && globalObject(node.callee.object)));
+  const isNewBrowser = (node, target) => node?.type === 'NewExpression' && evaluator.isBrowserGlobal(node.callee, target);
   // String pieces that are visible in an expression: literals, template text and anything that folds.
   const stringPieces = (node, out = [], state = { follows: 0 }) => {
     if (!node || typeof node.type !== 'string' || isFunction(node)) return out;
@@ -128,7 +129,7 @@ export function createHelpers(evaluator, bindingKey) {
     if (node?.type === 'TemplateLiteral') return node.quasis[0].value.cooked ?? undefined;
     return undefined;
   };
-  return { property, globalObject, browserObject, documentObject, isLocationCall, isLocationWrite, isSendBeacon, clipboardObject, isClipboardRead, isCall, isNew, stringPieces, prefix, documentAliases };
+  return { property, globalObject, browserObject, documentObject, isLocationCall, isLocationWrite, isSendBeacon, clipboardObject, isClipboardRead, isCall, isNew, isNewBrowser, stringPieces, prefix, documentAliases };
 }
 
 /**
@@ -138,7 +139,7 @@ export function createHelpers(evaluator, bindingKey) {
 export function collectFindings(ast, source, evaluator, locate, options = {}) {
   const bindingKey = bindingKeys(ast);
   const helpers = createHelpers(evaluator, bindingKey);
-  const { property, globalObject, browserObject, documentObject, isLocationCall, isLocationWrite, isSendBeacon, clipboardObject, isClipboardRead, isCall, isNew, stringPieces, documentAliases } = helpers;
+  const { property, globalObject, browserObject, documentObject, isLocationCall, isLocationWrite, clipboardObject, isClipboardRead, isCall, isNew, isNewBrowser, stringPieces, documentAliases } = helpers;
   const found = new Map();
   const layers = [];
   const externalScriptTargets = new Set();
@@ -272,7 +273,7 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
     if (!identifier) return false;
     const resolved = resolveBinding(identifier, ancestors);
     if (!resolved?.binding.value?.[kind]) return false;
-    if (kind === 'document' && bindingKey(node) !== bindingKey(resolved.binding.identifier)) return false;
+    if ((kind === 'document' || kind === 'websocket') && bindingKey(node) !== bindingKey(resolved.binding.identifier)) return false;
     const changes = firstReassignment.get(resolved.scope)?.get(identifier);
     return !ancestors.filter(isExecutionScope).some((scope) => (changes?.get(scope) ?? Infinity) < node.start);
   };
@@ -320,7 +321,7 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
     while (low < high) { const middle = (low + high) >> 1; if (list[middle].start < node.start) low = middle + 1; else high = middle; }
     return low > 0 && scriptCreation(list[low - 1].right, list[low - 1].ancestors);
   };
-  const websocketReceiver = (node, ancestors) => isNew(node, 'WebSocket') || boundSocket(node, ancestors);
+  const websocketReceiver = (node, ancestors) => isNewBrowser(node, 'WebSocket') || boundSocket(node, ancestors);
   const scriptReceiver = (node, ancestors) => scriptCreation(node, ancestors) || boundScript(node, ancestors) || assignedScript(node, ancestors);
 
   const blobUrl = (node, depth = 0) => {
@@ -369,7 +370,7 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
       const isDocument = Boolean(node.init) && documentObject(node.init);
       if (isDocument) aliasesDocument = true;
       bind(scopeOf(ancestors.slice(0, -2), declaration.kind !== 'var'), node.id,
-        { websocket: isNew(node.init, 'WebSocket'), document: isDocument, get script() { return scriptCreation(node.init, chain); } });
+        { websocket: isNewBrowser(node.init, 'WebSocket'), document: isDocument, get script() { return scriptCreation(node.init, chain); } });
     },
     AssignmentExpression(node, _state, ancestors) {
       if (!name(node.left)) return;
@@ -421,9 +422,8 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
       if (MINER.test(node.name)) add('crypto-mining', node);
     },
     NewExpression(node) {
-      if (isNew(node, 'WebSocket')) add('websocket', node);
+      if (isNewBrowser(node, 'WebSocket')) add('websocket', node);
       if (isNew(node, 'RTCPeerConnection')) add('webrtc', node);
-      if (isNew(node, 'XMLHttpRequest')) add('network-request', node);
       recordSink(node);
       if (node.arguments.length && evaluator.isWorkerConstructor(node.callee)) {
         const target = recordExternalScript(workerSpecifier(node.arguments[0]));
@@ -513,10 +513,6 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
       if (callee.type === 'MemberExpression' && callee.computed && method === undefined &&
           !(callee.property.type === 'Literal' && typeof callee.property.value === 'number')) stats.opaqueCalls++;
       recordSink(node);
-      if (isCall(node, 'fetch') || (method === 'fetch' && globalObject(callee.object)) || evaluator.nativeName(callee) === 'fetch' ||
-          isSendBeacon(callee)) {
-        add('network-request', node);
-      }
       if (isCall(node, 'atob') || (method === 'fromCharCode' && browserObject(callee.object, 'String') &&
           node.arguments.length >= 3 && node.arguments.every((arg) => arg.type === 'Literal' && Number.isInteger(arg.value)))) {
         add('obfuscation', node);
