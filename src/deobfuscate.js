@@ -1,6 +1,6 @@
 // Rewrites source text so that everything the evaluator could fold is shown as the value it folds to.
 // Works by splicing literals into the original text, so untouched code keeps its exact shape.
-import { UNKNOWN } from './fold.js';
+import { isPrimitive, UNKNOWN } from './fold.js';
 import { directiveBoundary } from './parse.js';
 
 const MAX_INLINE = 4096;
@@ -15,15 +15,15 @@ const SKIP_KEYS = new Set(['type', 'start', 'end', 'loc', 'range']);
 function literalText(value) {
   if (typeof value === 'string') return value.length <= MAX_INLINE ? JSON.stringify(value) : undefined;
   if (typeof value === 'boolean') return String(value);
+  if (Object.is(value, -0)) return '(-0)';
   if (typeof value === 'number' && Number.isFinite(value)) return value < 0 ? `(${value})` : String(value);
   return undefined;
 }
 
 const ACTS = new Set(['AssignmentExpression', 'UpdateExpression', 'AwaitExpression', 'YieldExpression', 'TaggedTemplateExpression', 'ImportExpression', 'ClassExpression']);
-// Decoding helpers the evaluator reads as part of the call around them; making one does nothing by itself.
-const isHelper = (node) => (node.type === 'NewExpression' && ['TextDecoder', 'Uint8Array'].includes(node.callee.name)) ||
-  (node.type === 'CallExpression' && node.callee.type === 'MemberExpression' && node.callee.object.name === 'Buffer');
-
+const UNCERTAIN_RECEIVERS = new Set(['fn', 'code', 'unknown-constructor']);
+const isCall = (node) => node.type === 'CallExpression' || node.type === 'NewExpression';
+const spreadCall = (node) => isCall(node) && node.arguments.some((arg) => arg.type === 'SpreadElement');
 /**
  * Finds what an expression does besides having a value: atob("aGk=", send()) is "hi", but it also calls
  * send. The evaluator reads the value and ignores the rest, so a fold has to keep it.
@@ -31,22 +31,55 @@ const isHelper = (node) => (node.type === 'NewExpression' && ['TextDecoder', 'Ui
 function createEffects(evaluator) {
   const known = new Map(); // node -> whether running it does something
   const callers = new Set(); // calls whose value is known but whose function does something: the call is kept
+  const control = (node) => node.type === 'LogicalExpression' ? node.left
+    : node.type === 'ConditionalExpression' ? node.test : undefined;
+  // An observable read may affect the choice. void always supplies undefined after evaluating its operand.
+  const decision = (test) => test.type === 'UnaryExpression' && test.operator === 'void' ? undefined
+    : known.get(test) ? UNKNOWN : evaluator.value(test);
   // v ? 1 : send(), v?.[send()]: whether send runs is not known, so the choice has to be kept with it.
-  const undecided = (node) => node.type === 'ChainExpression' || (node.type === 'LogicalExpression' && evaluator.value(node.left) === UNKNOWN) ||
-    (node.type === 'ConditionalExpression' && evaluator.value(node.test) === UNKNOWN);
-  const acts = (node) => ACTS.has(node.type) || (node.type === 'UnaryExpression' && node.operator === 'delete') ||
-    ((node.type === 'CallExpression' || node.type === 'NewExpression') && evaluator.value(node) === UNKNOWN && !isHelper(node));
+  const undecided = (node) => {
+    const test = control(node);
+    return node.type === 'ChainExpression' || (test && decision(test) === UNKNOWN);
+  };
+  const effectfulRead = (node) => {
+    if (node.type === 'ThisExpression') return true;
+    if (node.type === 'Identifier') return evaluator.value(node) === UNKNOWN;
+    if (node.type === 'MemberExpression') {
+      const object = evaluator.value(node.object);
+      const value = evaluator.value(node);
+      // The model recognizes .constructor on functions, but a local function can override it.
+      return object === UNKNOWN || object == null || UNCERTAIN_RECEIVERS.has(object.t) || value === UNKNOWN || value === undefined;
+    }
+    // An unbound name is harmless under typeof, but a name in its temporal dead zone still throws.
+    return node.type === 'UnaryExpression' && node.operator === 'typeof' &&
+      node.argument.type === 'Identifier' && evaluator.value(node.argument) === UNKNOWN;
+  };
+  const acts = (node) => {
+    if (ACTS.has(node.type) || (node.type === 'UnaryExpression' && node.operator === 'delete') || effectfulRead(node)) return true;
+    if (isCall(node)) return spreadCall(node) || evaluator.value(node) === UNKNOWN;
+    // Extracting only the operands would lose the reads of copied properties or an iterator.
+    if (node.type === 'ArrayExpression') return node.elements.some((element) => element?.type === 'SpreadElement');
+    if (node.type === 'ObjectExpression') {
+      return node.properties.some((property) => property.type === 'SpreadElement' ||
+        (property.computed && !isPrimitive(evaluator.value(property.key))));
+    }
+    return false;
+  };
   // The parts of an expression that run whenever it does.
   const parts = (node) => {
     if (/Function/.test(node.type) || node.type === 'Literal' || node.type === 'Identifier') return [];
+    const inputs = evaluator.conversionInputs(node);
+    if (inputs) return inputs;
+    if (node.type === 'MemberExpression') return node.computed ? [node.object, node.property] : [node.object];
+    if (node.type === 'Property') return node.computed ? [node.key, node.value] : [node.value];
     if (node.type === 'LogicalExpression') {
-      const left = evaluator.value(node.left);
+      const left = decision(node.left);
       const decided = left === UNKNOWN ? false : node.operator === '??' ? left !== undefined && left !== null
         : Boolean(left) === (node.operator === '||');
       return decided ? [node.left] : [node.left, node.right];
     }
     if (node.type === 'ConditionalExpression') {
-      const test = evaluator.value(node.test);
+      const test = decision(node.test);
       return test === UNKNOWN ? [node.test, node.consequent, node.alternate] : [node.test, test ? node.consequent : node.alternate];
     }
     const out = [];
@@ -71,6 +104,8 @@ function createEffects(evaluator) {
     while (stack.length) {
       const node = stack.at(-1);
       if (known.has(node)) { stack.pop(); continue; }
+      const test = control(node);
+      if (test && !known.has(test) && !opened.has(test)) { stack.push(test); continue; }
       const inner = parts(node);
       const body = returned(node);
       if (body) inner.push(body);
@@ -93,12 +128,18 @@ function createEffects(evaluator) {
     while (stack.length) {
       const node = stack.pop();
       if (!has(node)) continue;
-      if (acts(node) || undecided(node) || callers.has(node)) out.push(node);
+      // Keep a read or invocation whole when its receiver or callee could have effects.
+      if (acts(node) || undecided(node) || callers.has(node) || node.type === 'MemberExpression' ||
+          (isCall(node) && !evaluator.conversionInputs(node) && has(node.callee))) out.push(node);
       else for (const item of parts(node)) stack.push(item);
     }
     return out.sort((a, b) => a.start - b.start);
   };
-  return { has, list };
+  const originalControl = (node) => {
+    const test = control(node) ?? node.test ?? (node.type === 'SwitchStatement' ? node.discriminant : undefined);
+    return test && has(test) && decision(test) === UNKNOWN ? test : undefined;
+  };
+  return { has, list, undecided, originalControl };
 }
 
 export function rewrite(ast, source, evaluator) {
@@ -166,8 +207,14 @@ export function rewrite(ast, source, evaluator) {
   // Statements that follow one with no semicolon. A fold that starts with ( would turn the two into a call.
   const unseparated = new Set();
   // `used` is false for an expression kept only for what it does: its value need not be shown.
-  const visit = (node, parent, key, used = true) => {
+  const visit = (node, parent, key, used = true, preserveValue = false) => {
     if (!node || typeof node.type !== 'string') return;
+    // An object environment can change what any name in the body reads.
+    if (node.type === 'WithStatement') {
+      incomplete = true;
+      visit(node.object, node, 'object', true, preserveValue);
+      return;
+    }
     const boundary = directiveBoundary(node, source);
     if (boundary) boundaries.set(boundary.statement, boundary.separator);
     if (plumbing.has(node)) {
@@ -182,7 +229,9 @@ export function rewrite(ast, source, evaluator) {
     // (rotate(array, 0x1234), payload()): the rotation call goes, the payload beside it stays and is read.
     if (node.type === 'SequenceExpression' && node.expressions.some(isPlumbing)) {
       if (node.expressions.every(isPlumbing)) { incomplete = true; return; }
-      for (const item of dropFromList(node.expressions, isPlumbing, boundaries.has(parent) && node.start === parent.start)) visit(item, node, 'expressions');
+      for (const item of dropFromList(node.expressions, isPlumbing, boundaries.has(parent) && node.start === parent.start)) {
+        visit(item, node, 'expressions', true, preserveValue);
+      }
       return;
     }
     if (node.type === 'VariableDeclaration' && parent?.type !== 'ForStatement' && node.declarations.some(isAccessorAlias)) {
@@ -190,10 +239,11 @@ export function rewrite(ast, source, evaluator) {
       for (const item of dropFromList(node.declarations, isAccessorAlias)) visit(item, node, 'declarations');
       return;
     }
-    const text = candidate(node, parent, key);
+    const folded = candidate(node, parent, key);
+    const text = preserveValue && folded !== undefined && effects.has(node) ? undefined : folded;
     let kept = text !== undefined ? effects.list(node) : undefined;
     if (parent?.type === 'ExpressionStatement' || (parent?.type === 'SequenceExpression' && node !== parent.expressions.at(-1))) used = false;
-    if (kept?.[0] === node && !used) kept = undefined;
+    if ((kept?.[0] === node && (!used || effects.undecided(node))) || kept?.some(spreadCall)) kept = undefined;
     if (kept && !kept.length) {
       // A bare string at the end of a directive prologue would extend it.
       const replacement = boundaries.has(parent) && text.startsWith('"') ? `(${text})` : text;
@@ -211,10 +261,10 @@ export function rewrite(ast, source, evaluator) {
       edits.push({ start: from, end: node.end, text: `, ${text})` });
       return;
     }
-    // A resolved lookup can still be too large to inline. Its accessor must remain available.
+    // A lookup that stayed in the source still needs its accessor.
     if (node.type === 'CallExpression' && evaluator.hasStringArray) {
       const value = evaluator.string(node);
-      if (value !== undefined && value.length > MAX_INLINE) incomplete = true;
+      if (value !== undefined && (value.length > MAX_INLINE || evaluator.isAccessor(node.callee))) incomplete = true;
     }
     if (node.type === 'Literal' && typeof node.value === 'string' && /\\[xu]/.test(node.raw) && node.value.length <= MAX_INLINE &&
         !(parent?.type === 'ExpressionStatement' && parent.directive)) {
@@ -234,10 +284,11 @@ export function rewrite(ast, source, evaluator) {
         edits.push(optional >= 0
           ? { start: node.object.end + optional, end: node.end, text: `?.${property}` }
           : { start: bracket, end: node.end, text: `.${property}` });
-        visit(node.object, node, 'object');
+        visit(node.object, node, 'object', true, preserveValue);
         return;
       }
     }
+    const originalControl = effects.originalControl(node);
     for (const [childKey, child] of Object.entries(node)) {
       if (SKIP_KEYS.has(childKey)) continue;
       if (node.type === 'MemberExpression' && childKey === 'property' && !node.computed) continue;
@@ -246,10 +297,10 @@ export function rewrite(ast, source, evaluator) {
         let before;
         for (const item of child) {
           if (item?.type === 'ExpressionStatement' && before && source.charAt(before.end - 1) !== ';') unseparated.add(item.start);
-          visit(item, node, childKey);
+          visit(item, node, childKey, true, preserveValue);
           before = item;
         }
-      } else if (child && typeof child.type === 'string') visit(child, node, childKey);
+      } else if (child && typeof child.type === 'string') visit(child, node, childKey, true, preserveValue || child === originalControl);
     }
   };
 
