@@ -36,6 +36,7 @@ function coverageFor(report, input) {
   if (report.input.unresolvedDynamicImports) reasons.push('unresolved_dynamic_import');
   if (report.input.unresolvedImportScripts) reasons.push('unresolved_import_scripts');
   if (report.input.unresolvedWorkerScripts) reasons.push('unresolved_worker_script');
+  if (report.input.unresolvedDOMScripts) reasons.push('unresolved_dom_script');
   if (report.verdict.confidence !== 'high') reasons.push('limited_confidence');
   return { state: reasons.length ? 'partial' : 'parsed', reasons, observedBytes: input.bytes };
 }

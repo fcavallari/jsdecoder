@@ -6,6 +6,7 @@ import { cardDataToWrapper } from './card-wrapper.js';
 import { checkoutReplacement } from './checkout-replacement.js';
 import { collectRtcExecution } from './rtc-flow.js';
 import { hostedPaymentReplacement } from './payment-skimmer.js';
+import { isJavaScriptType } from './html.js';
 
 // Every rule the analyzer can report. `points` feed the score; the page's rule list is generated from this.
 export const RULES = {
@@ -146,18 +147,26 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
   let unresolvedDynamicImports = false;
   let unresolvedImportScripts = false;
   let unresolvedWorkerScripts = false;
+  let unresolvedDOMScripts = false;
   const recordExternalScript = (expression) => {
     const target = evaluator.string(expression);
     if (target !== undefined) externalScriptTargets.add(target);
     return target;
   };
-  const workerSpecifier = (target) => {
+  const scriptSpecifier = (target) => {
     if (target?.type !== 'NewExpression' || !evaluator.isURLConstructor(target.callee)) return target;
     const [specifier, base] = target.arguments;
     // Keep relative specifiers because the analyzed module may have no known URL.
     if (property(base) === 'url' && base.object.type === 'MetaProperty' &&
         name(base.object.meta) === 'import' && name(base.object.property) === 'meta') return specifier;
     return target;
+  };
+  const definitionMatching = (node, matches) => {
+    for (let depth = 0; node && depth < 16; depth++) {
+      if (matches(node)) return node;
+      node = node.type === 'ChainExpression' ? node.expression : evaluator.definitionAt(node);
+    }
+    return undefined;
   };
   const stats = { calls: 0, opaqueCalls: 0, tableCalls: 0, unreadDynamicCode: false, identifiers: new Set(), hexIdentifiers: new Set() };
   const bindings = new WeakMap();
@@ -186,12 +195,53 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
 
   // With the chain of enclosing nodes, a second name for the document counts too: var d = document, or
   // the parameter of a function called on the spot with it, which is how packed loaders receive it.
-  const scriptCreation = (node, ancestors) => node?.type === 'CallExpression' &&
-    property(node.callee) === 'createElement' &&
-    (documentObject(node.callee.object) || Boolean(ancestors && boundDocument(node.callee.object, ancestors))) &&
-    (literal(node.arguments[0], 'script') || evaluator.string(node.arguments[0]) === 'script' ||
-      // (function (w, d, tag, url) { d.createElement(tag) })(window, document, 'script', '...')
-      Boolean(ancestors && boundText(node.arguments[0], ancestors) === 'script'));
+  const scriptCreation = (node, ancestors) => {
+    if (node?.type !== 'CallExpression' || property(node.callee) !== 'createElement' ||
+        !(documentObject(node.callee.object) || (ancestors && boundDocument(node.callee.object, ancestors)))) return false;
+    // Immediately invoked functions can receive the tag name as a parameter.
+    const tag = evaluator.string(node.arguments[0]) ?? (ancestors && boundText(node.arguments[0], ancestors));
+    return tag?.toLowerCase() === 'script';
+  };
+  const domScripts = new Map();
+  const scriptIdentity = (node) => definitionMatching(node, (source) => scriptCreation(source));
+  const scriptRecord = (script) => {
+    if (!domScripts.has(script)) domScripts.set(script, { insertions: [], sources: [], types: [] });
+    return domScripts.get(script);
+  };
+  const statementBlock = (ancestors) => {
+    const block = ancestors.at(-3);
+    if (ancestors.at(-2)?.type === 'ExpressionStatement' && ['Program', 'BlockStatement'].includes(block?.type)) return block;
+    return undefined;
+  };
+  const recordScriptProperty = (receiver, key, value, node, ancestors) => {
+    if (key !== 'src' && key !== 'type') return;
+    const script = scriptIdentity(receiver);
+    if (!script) return;
+    const record = scriptRecord(script);
+    if (key === 'src') record.sources.push(value);
+    else record.types.push({ value, start: node.start, block: statementBlock(ancestors) });
+  };
+  const documentLookup = (node, methods) => node?.type === 'CallExpression' &&
+    methods.includes(property(node.callee)) && documentObject(node.callee.object);
+  const collectionElement = (node) => {
+    if (node?.type !== 'MemberExpression' || !node.computed ||
+        !documentLookup(node.object, ['getElementsByTagName', 'getElementsByClassName', 'querySelectorAll'])) return false;
+    const key = evaluator.value(node.property);
+    return (typeof key === 'number' || typeof key === 'string') && /^(?:0|[1-9]\d*)$/.test(key);
+  };
+  const documentElement = (node) => definitionMatching(node, (target) =>
+    (['head', 'body', 'documentElement', 'currentScript'].includes(property(target)) && documentObject(target.object)) ||
+    documentLookup(target, ['querySelector', 'getElementById']) || collectionElement(target));
+  const insertionTarget = (node) => definitionMatching(node, (target) => documentObject(target) ||
+    (['parentNode', 'parentElement'].includes(property(target)) && documentElement(target.object))) || documentElement(node);
+  const recordScriptInsertion = (node, method, ancestors) => {
+    if (!['appendChild', 'append', 'prepend', 'insertBefore'].includes(method) || !insertionTarget(node.callee.object)) return;
+    const children = method === 'appendChild' || method === 'insertBefore' ? node.arguments.slice(0, 1) : node.arguments;
+    for (const child of children) {
+      const script = scriptIdentity(child);
+      if (script) scriptRecord(script).insertions.push({ start: node.start, block: statementBlock(ancestors) });
+    }
+  };
   const nativeCallee = (node) => name(node) ?? undefined;
   const sinkName = (callee) => {
     const direct = nativeCallee(callee);
@@ -426,7 +476,7 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
       if (isNew(node, 'RTCPeerConnection')) add('webrtc', node);
       recordSink(node);
       if (node.arguments.length && evaluator.isWorkerConstructor(node.callee)) {
-        const target = recordExternalScript(workerSpecifier(node.arguments[0]));
+        const target = recordExternalScript(scriptSpecifier(node.arguments[0]));
         if (target === undefined) unresolvedWorkerScripts = true;
       }
       if ((isNew(node, 'Worker') || isNew(node, 'SharedWorker')) && blobUrl(node.arguments[0])) add('blob-code-execution', node);
@@ -530,6 +580,17 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
         if (hiddenAddress(node.arguments[0])) add('hidden-redirect', node);
       }
       if (method === 'open' && globalObject(callee.object) && node.arguments.length) targeted(node, ancestors);
+      if (method === 'register' && node.arguments.length && definitionMatching(callee.object,
+        (target) => property(target) === 'serviceWorker' && evaluator.isNavigator(target.object))) {
+        if (recordExternalScript(scriptSpecifier(node.arguments[0])) === undefined) unresolvedWorkerScripts = true;
+      }
+      if (method === 'setAttribute' && node.arguments.length >= 2) {
+        recordScriptProperty(callee.object, evaluator.string(node.arguments[0])?.toLowerCase(), node.arguments[1], node, ancestors);
+      }
+      if (['removeAttribute', 'toggleAttribute'].includes(method) && evaluator.string(node.arguments[0])?.toLowerCase() === 'type') {
+        recordScriptProperty(callee.object, 'type', undefined, node, ancestors);
+      }
+      recordScriptInsertion(node, method, ancestors);
       if (evaluator.isImportScripts(callee)) {
         for (const argument of node.arguments) {
           if (recordExternalScript(argument) === undefined) unresolvedImportScripts = true;
@@ -575,6 +636,7 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
     },
     AssignmentExpression(node, _state, ancestors) {
       const key = property(node.left);
+      if (node.operator === '=') recordScriptProperty(node.left.object, key, node.right, node, ancestors);
       if (key === 'nonce' && property(node.right) === 'nonce' && scriptReceiver(node.left.object, ancestors)) add('script-nonce-reuse', node);
       if (key === 'onmessage' && websocketReceiver(node.left.object, ancestors)) {
         socketMessage ??= node;
@@ -592,6 +654,21 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
       }
     },
   });
+
+  for (const { insertions, sources, types } of domScripts.values()) {
+    if (!insertions.length || !sources.length) continue;
+    // Only rule out an inert type when it is set in the same straight-line block before every insertion.
+    const type = types.length === 1 ? types[0] : undefined;
+    if (type?.block && insertions.every((insertion) => insertion.block === type.block && insertion.start > type.start)) {
+      const value = evaluator.string(type.value);
+      if (value !== undefined && !isJavaScriptType(value)) continue;
+    }
+    for (const source of sources) {
+      const target = evaluator.string(scriptSpecifier(source));
+      if (target === undefined) unresolvedDOMScripts = true;
+      else if (target) externalScriptTargets.add(target);
+    }
+  }
 
   if (evaluator.hasStringArray) add('obfuscation', evaluator.plumbing[0] ?? ast);
   if (clipboardWrite && addressPattern) add('clipboard-hijack', clipboardWrite);
@@ -615,5 +692,5 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
     add('checkout-review', paymentNumber, 'Payment field labels and sensitive browser data in one script.');
   }
   const findings = [...found.values()];
-  return { findings, layers, externalScriptTargets, unresolvedDynamicImports, unresolvedImportScripts, unresolvedWorkerScripts, stats: { unresolvedCode: Boolean(stats.unresolvedCode), unreadDynamicCode: stats.unreadDynamicCode, calls: stats.calls, opaqueCalls: stats.opaqueCalls, tableCalls: stats.tableCalls, identifiers: stats.identifiers.size, hexIdentifiers: stats.hexIdentifiers.size } };
+  return { findings, layers, externalScriptTargets, unresolvedDynamicImports, unresolvedImportScripts, unresolvedWorkerScripts, unresolvedDOMScripts, stats: { unresolvedCode: Boolean(stats.unresolvedCode), unreadDynamicCode: stats.unreadDynamicCode, calls: stats.calls, opaqueCalls: stats.opaqueCalls, tableCalls: stats.tableCalls, identifiers: stats.identifiers.size, hexIdentifiers: stats.hexIdentifiers.size } };
 }

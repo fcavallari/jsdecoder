@@ -421,7 +421,9 @@ test('encoder output: lookups behind wrapper functions with offsets written as a
   // The flattening is undone: the dispatch loop is back in run order and no helper table is left.
   assert.match(report.deobfuscated.code, /var (\w+)=document;\s*var (\w+)=\1\.createElement\("script"\);\s*\2\.src="https:\/\/cdn\.collect-tasks\.example\.net\/ld";/);
   assert.doesNotMatch(report.deobfuscated.code, /switch\s*\(|'[A-Za-z]{5}':function/);
-  assert.equal(report.verdict.confidence, 'high', report.verdict.reasons.join(' | '));
+  assert.deepEqual(report.input.externalScripts, ['https://cdn.collect-tasks.example.net/ld']);
+  assert.equal(report.input.unresolvedDOMScripts, undefined);
+  assert.equal(report.verdict.confidence, 'medium', report.verdict.reasons.join(' | '));
   // The address is fixed, as in any loader, but it was not written in the source, and that is reported.
   assert.ok(ids(report).includes('hidden-script-source'), ids(report).join());
   assert.equal(report.risk, 'high');

@@ -151,6 +151,97 @@ test('shadowed worker constructors leave external coverage alone', () => {
   assert.equal(report.verdict.confidence, 'high');
 });
 
+test('browser Service Worker registration contributes known and unknown destinations', () => {
+  const report = analyze(`
+    navigator.serviceWorker.register('./setup.js');
+    const service = window.navigator['service' + 'Worker'];
+    service.register(new URL('./' + 'jobs.js', import.meta.url));
+    service.register(workerPath);
+    function local(navigator) { navigator.serviceWorker.register('./local.js'); }
+    const mock = { serviceWorker: { register() {} } };
+    mock.serviceWorker.register('./mock.js');
+  `);
+  assert.equal(report.metadata.parsed, true);
+  assert.deepEqual(report.input.externalScripts, ['./setup.js', './jobs.js']);
+  assert.equal(report.input.unresolvedWorkerScripts, true);
+  assert.equal(report.verdict.confidence, 'medium');
+  assert.ok(report.verdict.reasons.some((reason) => /Service Worker destination could not be resolved/i.test(reason)));
+});
+
+test('scripts with DOM insertion evidence contribute destinations from src properties and attributes', () => {
+  const report = analyze(`
+    const one = document.createElement('script');
+    one.src = './setup.js';
+    document.head.appendChild(one);
+    const two = document.createElement('script');
+    const alias = two;
+    alias.setAttribute('s' + 'rc', './' + 'helpers.js');
+    const parent = document.body;
+    parent.append(two);
+    const late = document.createElement('script');
+    document.head.appendChild(late);
+    late.src = runtimePath;
+  `);
+  assert.deepEqual(report.input.externalScripts, ['./setup.js', './helpers.js']);
+  assert.equal(report.input.unresolvedDOMScripts, true);
+  assert.equal(report.verdict.confidence, 'medium');
+  assert.match(report.verdict.reasons.join(), /DOM script destination could not be resolved/i);
+});
+
+test('DOM script coverage requires a browser script element and a recognized insertion', () => {
+  const report = analyze(`
+    const detached = document.createElement('script');
+    detached.src = unknownPath;
+    const fakeParent = { appendChild() {} };
+    fakeParent.appendChild(detached);
+    function attach(document) {
+      const fakeScript = document.createElement('script');
+      fakeScript.src = './fake.js';
+      globalThis.document.head.appendChild(fakeScript);
+    }
+    const data = document.createElement('script');
+    data.type = 'application/json';
+    data.src = './settings.json';
+    document.head.appendChild(data);
+    const empty = document.createElement('script');
+    empty.src = '';
+    document.head.appendChild(empty);
+  `);
+  assert.deepEqual(report.input.externalScripts, []);
+  assert.equal(report.input.unresolvedDOMScripts, undefined);
+  assert.equal(report.verdict.confidence, 'high');
+});
+
+test('DOM script coverage follows document lookups and observes a cleared type', () => {
+  const report = analyze(`
+    const one = document.createElement('SCRIPT');
+    one.type = 'application/json';
+    one.removeAttribute('type');
+    one.src = new URL('./widget.js', import.meta.url);
+    document.querySelector('head').appendChild(one);
+    const two = document.createElement('script');
+    two.src = './helpers.js';
+    const first = document.getElementsByTagName('script')[0];
+    first.parentNode.insertBefore(two, first);
+  `);
+  assert.deepEqual(report.input.externalScripts, ['./widget.js', './helpers.js']);
+  assert.equal(report.input.unresolvedDOMScripts, undefined);
+  assert.equal(report.verdict.confidence, 'medium');
+});
+
+test('browser script load coverage includes decoded layers', () => {
+  const layer = `
+    navigator.serviceWorker.register('./worker.js');
+    const script = document.createElement('script');
+    script.src = runtimePath;
+    document.currentScript.parentNode.insertBefore(script, document.currentScript);
+  `;
+  const report = analyze(`eval(${JSON.stringify(layer)});`);
+  assert.deepEqual(report.input.externalScripts, ['./worker.js']);
+  assert.equal(report.input.unresolvedDOMScripts, true);
+  assert.equal(report.verdict.confidence, 'medium');
+});
+
 test('unresolved worker destinations limit coverage without inventing script references', () => {
   const source = `new Worker(workerPath); const Start = self.SharedWorker; new Start('./' + entry);`;
   const report = analyze(source);

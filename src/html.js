@@ -18,6 +18,10 @@ const MAX_ELEMENTS = 200;
 const MAX_FRAMES = 3; // how many frames deep srcdoc pages are read
 const HTML_START =/^\s*(<!doctype|<!--|<[a-z][a-z0-9-]*[\s>/])/i;
 
+export function isJavaScriptType(type) {
+  return SCRIPT_TYPES.test(type.trim());
+}
+
 /** True for text that opens the way a document does, which JavaScript can only do with an HTML comment. */
 export function startsLikeHtml(text) {
   return HTML_START.test(text);
@@ -308,7 +312,7 @@ function scan(text, depth, clip) {
       }
     }
     if (tagName !== 'script') continue;
-    const isJavaScript = SCRIPT_TYPES.test((value('type') ?? '').trim());
+    const isJavaScript = isJavaScriptType(value('type') ?? '');
     const svgSource = foreign.at(-1) === 'svg' ? value('href') ?? value('xlink:href') : undefined;
     const src = svgSource ?? value('src');
     if (src?.trim() && isJavaScript) externalScripts.push(src);
