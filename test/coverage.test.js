@@ -333,6 +333,48 @@ test('DOM script coverage requires a browser script element and a recognized ins
   assert.equal(report.verdict.confidence, 'high');
 });
 
+test('document writes report external scripts from strings resolved within one call', () => {
+  const report = analyze(`
+    document.write('<script src="./widget.js"></script>');
+    const doc = window.document;
+    const name = './helpers.js';
+    doc.writeln('<scr', 'ipt type="module" src="', name, '"></script>');
+    doc['wr' + 'ite']('<script src="./widget.js"></script>', '<script src="./a&amp;b.js"></script>');
+    doc.write('<title><script src="./title.js"></script><!--</title><script src="./after-title.js"></script>');
+  `);
+  assert.deepEqual(report.input.externalScripts, ['./widget.js', './helpers.js', './a&b.js', './after-title.js']);
+  assert.equal(report.verdict.confidence, 'medium');
+  assert.match(report.verdict.reasons.join(), /External script contents were not analyzed/);
+});
+
+test('document write coverage excludes shadowed receivers and arguments outside one resolved call', () => {
+  const report = analyze(`
+    function fake(document) { document.write('<script src="./local.js"></script>'); }
+    document.write('<!-- <script src="./comment.js"></script> -->');
+    document.writeln('<script type="application/json" src="./settings.json"></script>');
+    document.write('<script src="./incomplete.js');
+    document.write('<noscript><script src="./noscript.js"></script></noscript>');
+    document.write('<script src="', runtimePath, '"></script>');
+    document.write('<scr');
+    document.write('ipt src="./split.js"></script>');
+    document.body.innerHTML = '<script src="./inner.js"></script>';
+  `);
+  assert.deepEqual(report.input.externalScripts, []);
+  assert.equal(report.input.unresolvedDOMScripts, undefined);
+  assert.equal(report.verdict.confidence, 'high');
+});
+
+test('document write coverage bounds the total markup scanned', () => {
+  const report = analyze(`
+    const padding = ' '.repeat(400000);
+    document.write(padding, '<script src="./first.js"></script>');
+    document.write(padding, '<script src="./second.js"></script>');
+    document.write(padding, '<script src="./too-late.js"></script>');
+  `);
+  assert.deepEqual(report.input.externalScripts, ['./first.js', './second.js']);
+  assert.match(report.verdict.reasons.join(), /analysis budget ran out/i);
+});
+
 for (const insertion of [
   "document.head.replaceChildren(' ', script)",
   "document.head.replaceChild(script, document.querySelector('meta'))",
