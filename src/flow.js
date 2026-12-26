@@ -8,6 +8,7 @@ import { UNKNOWN } from './fold.js';
 import { patternIdentifiers } from './scope.js';
 
 const KEY_EVENTS = new Set(['keydown', 'keyup', 'keypress']);
+const CLIPBOARD_EVENTS = new Set(['paste', 'copy', 'cut']);
 const KEY_PROPERTIES = new Set(['key', 'keyCode', 'which', 'code', 'charCode']);
 const LABELS = { cookie: 'cookies', storage: 'browser storage', form: 'form values', keys: 'keystrokes', clipboard: 'clipboard text' };
 const REACH = { relative: 0, unresolved: 1, absolute: 2 };
@@ -40,6 +41,9 @@ export function collectFlows(ast, evaluator, helpers, bindingOf) {
   const keyOf = (node) => node?.type === 'Identifier' ? bindingOf(node) : undefined;
   const tainted = new Map(); // binding -> Set of kinds
   const keyParams = new Set(); // first parameter of key event listeners
+  const clipboardParams = new Set();
+  const globalClipboardHandlers = [];
+  const functionBindings = new Set();
   // Which receiver each binding can refer to. Aliases of one receiver share its XHR URL.
   const held = new Map();
   const holder = (node) => held.get(keyOf(node));
@@ -115,6 +119,29 @@ export function collectFlows(ast, evaluator, helpers, bindingOf) {
   const isImage = (node) => isNew(node, 'Image') || (node?.type === 'CallExpression' && property(node.callee) === 'createElement' &&
     ['img', 'image'].includes(String(evaluator.string(node.arguments[0])).toLowerCase()));
 
+  const resolvesTo = (node, matches) => {
+    for (let depth = 0; node && depth < 16; depth++) {
+      if (matches(node)) return true;
+      node = node.type === 'ChainExpression' ? node.expression : evaluator.definitionAt(node);
+    }
+    return false;
+  };
+  const isClipboardEventTarget = (node) => resolvesTo(node, (target) =>
+    documentObject(target) || evaluator.isGlobalObject(target) ||
+    (['body', 'documentElement'].includes(property(target)) && documentObject(target.object)) ||
+    (target.type === 'CallExpression' && ['querySelector', 'getElementById'].includes(property(target.callee)) &&
+      documentObject(target.callee.object)));
+  const noteClipboardParam = (handler) => {
+    const params = evaluator.functionNode(handler)?.params;
+    const key = keyOf(params?.[0]);
+    if (key && !params.slice(1).some((param) => keyOf(param) === key)) clipboardParams.add(key);
+  };
+  const isClipboardEventRead = (callee) => property(callee) === 'getData' && resolvesTo(callee.object, (data) =>
+    property(data) === 'clipboardData' && resolvesTo(data.object, (event) => {
+      const key = keyOf(event);
+      return clipboardParams.has(key) && !writes.has(key) && !functionBindings.has(key);
+    }));
+
   const sourceKind = (node) => {
     if ((node.type === 'Identifier' || node.type === 'MemberExpression') && evaluator.isBrowserStorage(node)) return 'storage';
     if (node.type === 'MemberExpression') {
@@ -127,9 +154,7 @@ export function collectFlows(ast, evaluator, helpers, bindingOf) {
       if (KEY_PROPERTIES.has(key) && keyParams.has(keyOf(node.object))) return 'keys';
     }
     if (node.type === 'CallExpression') {
-      const method = property(node.callee);
-      if (isClipboardRead(node.callee)) return 'clipboard';
-      if (method === 'getData' && property(node.callee.object) === 'clipboardData') return 'clipboard';
+      if (isClipboardRead(node.callee) || isClipboardEventRead(node.callee)) return 'clipboard';
     }
     return undefined;
   };
@@ -178,17 +203,29 @@ export function collectFlows(ast, evaluator, helpers, bindingOf) {
     if (node.type === 'ExportNamedDeclaration' && !node.source) {
       for (const specifier of node.specifiers) markUncertain(specifier.local);
     }
-    if (node.type === 'CallExpression' && property(node.callee) === 'addEventListener' &&
-        KEY_EVENTS.has(evaluator.string(node.arguments[0]))) {
-      const listener = evaluator.functionNode(node.arguments[1]);
-      const key = keyOf(listener?.params[0]);
-      if (key) keyParams.add(key);
+    if (node.type === 'CallExpression') {
+      const { callee, arguments: args } = node;
+      const globalListener = name(callee) === 'addEventListener' && !bindingOf.isBound(callee);
+      if (property(callee) === 'addEventListener' || globalListener) {
+        const event = evaluator.string(args[0]);
+        if (!globalListener && KEY_EVENTS.has(event)) {
+          const listener = evaluator.functionNode(args[1]);
+          const key = keyOf(listener?.params[0]);
+          if (key) keyParams.add(key);
+        }
+        if (CLIPBOARD_EVENTS.has(event)) {
+          if (globalListener) globalClipboardHandlers.push(args[1]);
+          else if (isClipboardEventTarget(callee.object)) noteClipboardParam(args[1]);
+        }
+      }
     }
     if (node.type === 'AssignmentExpression' && /^onkey(down|up|press)$/.test(property(node.left) ?? '')) {
       const listener = evaluator.functionNode(node.right);
       const key = keyOf(listener?.params[0]);
       if (key) keyParams.add(key);
     }
+    if (node.type === 'AssignmentExpression' && node.operator === '=' && /^on(paste|copy|cut)$/.test(property(node.left) ?? '') &&
+        isClipboardEventTarget(node.left.object)) noteClipboardParam(node.right);
     if (node.type === 'CallExpression') {
       const target = evaluator.functionNode(node.callee);
       if (target) {
@@ -215,7 +252,10 @@ export function collectFlows(ast, evaluator, helpers, bindingOf) {
     }
     const target = node.type === 'VariableDeclarator' ? node.id : node.type === 'AssignmentExpression' ? node.left : undefined;
     if (node.type === 'AssignmentExpression' || (node.type === 'VariableDeclarator' && node.init)) noteWrites(target);
-    if (node.type === 'FunctionDeclaration' && node.id?.name === 'fetch') noteWrites(node.id);
+    if (node.type === 'FunctionDeclaration' && node.id) {
+      functionBindings.add(keyOf(node.id));
+      if (node.id.name === 'fetch') noteWrites(node.id);
+    }
     if (node.type === 'UpdateExpression') noteWrites(node.argument);
     if (node.type === 'ForInStatement' || node.type === 'ForOfStatement') {
       if (node.left.type === 'VariableDeclaration') for (const declaration of node.left.declarations) noteWrites(declaration.id);
@@ -236,6 +276,9 @@ export function collectFlows(ast, evaluator, helpers, bindingOf) {
       }
     }
   });
+  if (!writes.has('addEventListener')) {
+    for (const handler of globalClipboardHandlers) noteClipboardParam(handler);
+  }
   // Missing arguments and unknown spread positions invalidate a link, without walking
   // the full parameter list at every call.
   for (const [target, arity] of minimumArity) {
@@ -305,6 +348,7 @@ export function collectFlows(ast, evaluator, helpers, bindingOf) {
 
   full(ast, (node) => {
     if (node.type === 'CallExpression') {
+      if (isClipboardEventRead(node.callee)) flows.push({ id: 'clipboard-access', node });
       const method = property(node.callee);
       const calleeBinding = keyOf(node.callee);
       const fetchCall = (name(node.callee) === 'fetch' && !bindingOf.isBound(node.callee)) ||

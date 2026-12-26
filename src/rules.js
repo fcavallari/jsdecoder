@@ -534,7 +534,6 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
         if (node.arguments.some((argument) => blobUrl(argument))) add('blob-code-execution', node);
       }
       if (isClipboardRead(callee)) add('clipboard-access', node);
-      if (method === 'getData' && property(callee.object) === 'clipboardData') add('clipboard-access', node);
       if ((method === 'writeText' && property(callee.object) === 'clipboard') || (method === 'setData' && property(callee.object) === 'clipboardData')) {
         clipboardWrite ??= node;
         if (WALLET_ADDRESS.test(stringPieces(node.arguments.at(-1)).join(' '))) add('clipboard-hijack', node);
