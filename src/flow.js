@@ -37,7 +37,7 @@ function given(node, depth = 0) {
 }
 
 export function collectFlows(ast, evaluator, helpers, bindingOf) {
-  const { property, documentObject, isLocationCall, isLocationWrite, isSendBeacon, isClipboardRead, isNew, prefix } = helpers;
+  const { property, documentObject, isLocationCall, isLocationWrite, isSendBeacon, isClipboardRead, isNewBrowser, prefix } = helpers;
   const keyOf = (node) => node?.type === 'Identifier' ? bindingOf(node) : undefined;
   const tainted = new Map(); // binding -> Set of kinds
   const keyParams = new Set(); // first parameter of key event listeners
@@ -116,7 +116,8 @@ export function collectFlows(ast, evaluator, helpers, bindingOf) {
     return { kind: 'relative', label: trimmed };
   };
 
-  const isImage = (node) => isNew(node, 'Image') || (node?.type === 'CallExpression' && property(node.callee) === 'createElement' &&
+  const isImage = (node) => isNewBrowser(node, 'Image') || (node?.type === 'CallExpression' && property(node.callee) === 'createElement' &&
+    documentObject(node.callee.object) &&
     ['img', 'image'].includes(String(evaluator.string(node.arguments[0])).toLowerCase()));
 
   const resolvesTo = (node, matches) => {
@@ -263,7 +264,7 @@ export function collectFlows(ast, evaluator, helpers, bindingOf) {
     }
     const key = keyOf(target);
     if (key) for (const value of given(node.init ?? node.right)) {
-      const holds = { request: isNew(value, 'XMLHttpRequest'), socket: isNew(value, 'WebSocket'), image: isImage(value) };
+      const holds = { request: isNewBrowser(value, 'XMLHttpRequest'), socket: isNewBrowser(value, 'WebSocket'), image: isImage(value) };
       if (!holds.request && !holds.socket && !holds.image) continue;
       if (!held.has(key)) held.set(key, {});
       const entry = held.get(key);
@@ -347,6 +348,7 @@ export function collectFlows(ast, evaluator, helpers, bindingOf) {
   };
 
   full(ast, (node) => {
+    if (isNewBrowser(node, 'XMLHttpRequest')) flows.push({ id: 'network-request', node });
     if (node.type === 'CallExpression') {
       if (isClipboardEventRead(node.callee)) flows.push({ id: 'clipboard-access', node });
       const method = property(node.callee);
@@ -355,10 +357,12 @@ export function collectFlows(ast, evaluator, helpers, bindingOf) {
         (fetchParameters.has(calleeBinding) && !writes.has(calleeBinding)) ||
         evaluator.nativeName(node.callee) === 'fetch';
       if (fetchCall) {
+        flows.push({ id: 'network-request', node });
         const kinds = taintOf(node.arguments[0]);
         for (const kind of bodyTaint(node.arguments[1])) kinds.add(kind);
         report(node, kinds, destination(node.arguments[0]), 'fetch');
       } else if (isSendBeacon(node.callee)) {
+        flows.push({ id: 'network-request', node });
         const kinds = taintOf(node.arguments[0]);
         taintOf(node.arguments[1], kinds);
         report(node, kinds, destination(node.arguments[0]), 'sendBeacon');
