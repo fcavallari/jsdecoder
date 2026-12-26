@@ -275,6 +275,88 @@ test('DOM script coverage requires a browser script element and a recognized ins
   assert.equal(report.verdict.confidence, 'high');
 });
 
+for (const insertion of [
+  "document.head.replaceChildren(' ', script)",
+  "document.head.replaceChild(script, document.querySelector('meta'))",
+  'document.currentScript.before(script)',
+  "document.currentScript.after(' ', script)",
+  'document.currentScript.replaceWith(script)',
+  "document.currentScript.insertAdjacentElement('BEFORE' + 'BEGIN', script)",
+  "document.head.insertAdjacentElement('afterbegin', script)",
+  "document.head.insertAdjacentElement('beforeend', script)",
+  "document.currentScript.insertAdjacentElement('afterend', script)",
+  "document.currentScript.parentElement.insertAdjacentElement('beforeend', script)",
+]) {
+  test(`DOM script coverage recognizes ${insertion}`, () => {
+    const report = analyze(`
+      const script = document.createElement('script');
+      script.src = './widget.js';
+      ${insertion};
+    `);
+    assert.deepEqual(report.input.externalScripts, ['./widget.js']);
+    assert.equal(report.verdict.confidence, 'medium');
+  });
+}
+
+test('DOM insertion coverage checks receivers, adjacent positions, and argument roles', () => {
+  const report = analyze(`
+    const script = document.createElement('script');
+    script.src = './unused.js';
+    const detached = document.createElement('div');
+    detached.replaceChildren(script);
+    detached.after(script);
+    detached.insertAdjacentElement('beforeend', script);
+    function mount(document) { document.head.replaceChildren(script); }
+    document.after(script);
+    document.insertAdjacentElement('beforeend', script);
+    document.head.insertAdjacentElement('inside', script);
+    document.head.insertAdjacentElement(' beforeend', script);
+    document.head.insertAdjacentElement(position, script);
+    const root = document.documentElement;
+    root.before(script);
+    root.after(script);
+    root.insertAdjacentElement('beforebegin', script);
+    root.insertAdjacentElement('afterend', script);
+    document.head.replaceChild(script);
+    document.head.replaceChild(script, null);
+    document.head.replaceChild(script, 'not a node');
+    document.head.replaceChild(document.createElement('meta'), script);
+    document.head.insertAdjacentElement('beforeend', document.createElement('meta'), script);
+  `);
+  assert.deepEqual(report.input.externalScripts, []);
+  assert.equal(report.input.unresolvedDOMScripts, undefined);
+  assert.equal(report.verdict.confidence, 'high');
+});
+
+test('DOM replacement preserves the src in effect at the first insertion', () => {
+  const report = analyze(`
+    const script = document.createElement('script');
+    script.src = './superseded.js';
+    script.src = './first.js';
+    document.currentScript.replaceWith(script);
+    script.src = './later.js';
+    document.head.append(script);
+  `);
+  assert.deepEqual(report.input.externalScripts, ['./first.js', './later.js']);
+});
+
+test('DOM script ordering distinguishes invalid and unknown adjacent positions', () => {
+  const report = analyze(`
+    const invalid = document.createElement('script');
+    invalid.src = './superseded.js';
+    try { document.head.insertAdjacentElement('inside', invalid); } catch {}
+    invalid.src = './current.js';
+    document.head.append(invalid);
+
+    const unknown = document.createElement('script');
+    unknown.src = './possible.js';
+    try { document.head.insertAdjacentElement(position, unknown); } catch {}
+    unknown.src = './later.js';
+    document.head.append(unknown);
+  `);
+  assert.deepEqual(report.input.externalScripts, ['./current.js', './possible.js', './later.js']);
+});
+
 test('DOM script coverage keeps the last straight-line src write before insertion', () => {
   const report = analyze(`
     const script = document.createElement('script');

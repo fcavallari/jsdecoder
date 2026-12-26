@@ -1,4 +1,4 @@
-import { UNKNOWN } from './fold.js';
+import { isPrimitive, UNKNOWN } from './fold.js';
 import { ancestor } from 'acorn-walk';
 import { bindingKeys } from './scope.js';
 import { collectFlows } from './flow.js';
@@ -244,16 +244,46 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
     documentLookup(target, ['querySelector', 'getElementById']) || collectionElement(target));
   const insertionTarget = (node) => definitionMatching(node, (target) => documentObject(target) ||
     (['parentNode', 'parentElement'].includes(property(target)) && documentElement(target.object))) || documentElement(node);
+  const insertionElement = (node) => documentElement(node) || definitionMatching(node, (target) => {
+    if (property(target) !== 'parentElement') return false;
+    const child = documentElement(target.object);
+    return child && property(child) !== 'documentElement';
+  });
+  const scriptInsertionArguments = (node, method) => {
+    const receiver = node.callee.object;
+    if (method === 'insertAdjacentElement') {
+      const element = insertionElement(receiver);
+      if (!element) return undefined;
+      const position = evaluator.string(node.arguments[0])?.toLowerCase();
+      if (position === undefined) return undefined;
+      if (position === 'afterbegin' || position === 'beforeend') return node.arguments.slice(1, 2);
+      if ((position === 'beforebegin' || position === 'afterend') && property(element) !== 'documentElement') {
+        return node.arguments.slice(1, 2);
+      }
+      return [];
+    }
+    if (['before', 'after', 'replaceWith'].includes(method)) {
+      const element = insertionElement(receiver);
+      if (!element) return undefined;
+      if (property(element) === 'documentElement' && method !== 'replaceWith') return [];
+      return node.arguments;
+    }
+    if (['append', 'prepend', 'replaceChildren'].includes(method) && insertionTarget(receiver)) return node.arguments;
+    if (['appendChild', 'insertBefore', 'replaceChild'].includes(method) && insertionTarget(receiver)) {
+      if (method === 'replaceChild' && (node.arguments.length < 2 || isPrimitive(evaluator.value(node.arguments[1])))) return [];
+      return node.arguments.slice(0, 1);
+    }
+    return undefined;
+  };
   const recordScriptArguments = (node, method, ancestors) => {
-    const insertion = ['appendChild', 'append', 'prepend', 'insertBefore'].includes(method) && insertionTarget(node.callee.object);
-    const singleChild = insertion && (method === 'appendChild' || method === 'insertBefore');
-    const args = singleChild ? node.arguments.slice(0, 1) : node.arguments;
-    for (const argument of args) {
-      if (!insertion && argument.type !== 'Identifier') continue;
+    // An empty list is a known call that cannot insert a script. Unknown calls may hand it off.
+    const inserted = scriptInsertionArguments(node, method);
+    for (const argument of inserted ?? node.arguments) {
+      if (!inserted && argument.type !== 'Identifier') continue;
       const script = scriptIdentity(argument);
       if (script) {
         const record = scriptRecord(script);
-        (insertion ? record.insertions : record.handoffs).push({ start: node.start, block: statementBlock(ancestors) });
+        (inserted ? record.insertions : record.handoffs).push({ start: node.start, block: statementBlock(ancestors) });
       }
     }
   };
