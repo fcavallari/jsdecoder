@@ -123,6 +123,7 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
   const { property, globalObject, browserObject, documentObject, isSendBeacon, isCall, isNew, stringPieces, documentAliases } = helpers;
   const found = new Map();
   const layers = [];
+  const dynamicImports = new Set();
   const stats = { calls: 0, opaqueCalls: 0, tableCalls: 0, unreadDynamicCode: false, identifiers: new Set(), hexIdentifiers: new Set() };
   const bindings = new WeakMap();
   const assignments = [];
@@ -399,6 +400,7 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
     },
     ImportExpression(node) {
       const target = evaluator.string(node.source);
+      if (target !== undefined) dynamicImports.add(target);
       if (blobUrl(node.source)) add('blob-code-execution', node);
       else if (target !== undefined && /^(https?:)?\/\//i.test(target.trim())) add('remote-import', node);
     },
@@ -579,5 +581,5 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
     add('checkout-review', paymentNumber, 'Payment field labels and sensitive browser data in one script.');
   }
   const findings = [...found.values()];
-  return { findings, layers, stats: { unresolvedCode: Boolean(stats.unresolvedCode), unreadDynamicCode: stats.unreadDynamicCode, calls: stats.calls, opaqueCalls: stats.opaqueCalls, tableCalls: stats.tableCalls, identifiers: stats.identifiers.size, hexIdentifiers: stats.hexIdentifiers.size } };
+  return { findings, layers, dynamicImports, stats: { unresolvedCode: Boolean(stats.unresolvedCode), unreadDynamicCode: stats.unreadDynamicCode, calls: stats.calls, opaqueCalls: stats.opaqueCalls, tableCalls: stats.tableCalls, identifiers: stats.identifiers.size, hexIdentifiers: stats.hexIdentifiers.size } };
 }

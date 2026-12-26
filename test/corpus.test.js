@@ -113,7 +113,7 @@ const BENIGN = [
   ['templating', 'list.innerHTML = items.map((item) => `<li>${escapeHtml(item.name)}</li>`).join("");'],
   ['form validation', 'form.addEventListener("submit", (e) => { if (!email.value.includes("@")) { e.preventDefault(); error.textContent = "Invalid"; } });'],
   ['keyboard shortcut', 'document.addEventListener("keydown", (e) => { if (e.key === "Escape") closeModal(); });'],
-  ['local import', 'const mod = await import("./chunk-settings.js");'],
+  ['local import', 'const mod = await import("./chunk-settings.js");', 'medium'],
   ['class with constructor', 'class A { constructor() { this.constructor.name; } }'],
   ['image swap', 'img.src = remote; thumb.src = "/static/a.png";'],
   ['copy button', 'button.addEventListener("click", () => navigator.clipboard.writeText(link.href));'],
@@ -122,13 +122,13 @@ const BENIGN = [
   ['static redirect', 'location.href = "/login";'],
 ];
 
-for (const [name, source] of BENIGN) {
+for (const [name, source, confidence = 'high'] of BENIGN) {
   test(`benign: ${name}`, () => {
     const report = analyze(source);
     const loud = report.findings.filter((finding) => ['high', 'critical'].includes(finding.severity));
     assert.deepEqual(loud.map((finding) => finding.id), []);
     assert.ok(!ids(report).includes('data-exfiltration'));
-    assert.equal(report.verdict.confidence, 'high');
+    assert.equal(report.verdict.confidence, confidence);
   });
 }
 
