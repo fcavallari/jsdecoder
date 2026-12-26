@@ -78,6 +78,17 @@ export function createHelpers(evaluator, bindingKey) {
   const browserObject = (node, target) => name(node) === target || (property(node) === target && globalObject(node.object));
   const documentObject = (node) => documentAliases.has(node) || (name(node) === 'document' && !bindingKey.isBound(node)) ||
     (property(node) === 'document' && globalObject(node.object) && !bindingKey.isBound(node.object));
+  const locationProperty = (node) => (name(node) === 'location' && !bindingKey.isBound(node)) ||
+    (property(node) === 'location' && (evaluator.isGlobalObject(node.object) || documentObject(node.object)));
+  const locationObject = (node, depth = 0) => {
+    if (!node || depth >= 16) return false;
+    if (locationProperty(node)) return true;
+    const source = node.type === 'ChainExpression' ? node.expression : evaluator.definitionAt(node);
+    return locationObject(source, depth + 1);
+  };
+  const isLocationCall = (callee) => ['replace', 'assign'].includes(property(callee)) && locationObject(callee.object);
+  // Rebinding an alias does not write to the browser's location property.
+  const isLocationWrite = (left) => locationProperty(left) || (property(left) === 'href' && locationObject(left.object));
   const isSendBeacon = (callee) => property(callee) === 'sendBeacon' && evaluator.isNavigator(callee.object);
   const isCall = (node, target) => node?.type === 'CallExpression' && name(node.callee) === target;
   const isNew = (node, target) => node?.type === 'NewExpression' &&
@@ -110,7 +121,7 @@ export function createHelpers(evaluator, bindingKey) {
     if (node?.type === 'TemplateLiteral') return node.quasis[0].value.cooked ?? undefined;
     return undefined;
   };
-  return { property, globalObject, browserObject, documentObject, isSendBeacon, isCall, isNew, stringPieces, prefix, documentAliases };
+  return { property, globalObject, browserObject, documentObject, isLocationCall, isLocationWrite, isSendBeacon, isCall, isNew, stringPieces, prefix, documentAliases };
 }
 
 /**
@@ -120,7 +131,7 @@ export function createHelpers(evaluator, bindingKey) {
 export function collectFindings(ast, source, evaluator, locate, options = {}) {
   const bindingKey = bindingKeys(ast);
   const helpers = createHelpers(evaluator, bindingKey);
-  const { property, globalObject, browserObject, documentObject, isSendBeacon, isCall, isNew, stringPieces, documentAliases } = helpers;
+  const { property, globalObject, browserObject, documentObject, isLocationCall, isLocationWrite, isSendBeacon, isCall, isNew, stringPieces, documentAliases } = helpers;
   const found = new Map();
   const layers = [];
   const externalScriptTargets = new Set();
@@ -331,10 +342,6 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
   // A fixed remote address that is not written in the source as given: it took decoding to see it.
   const hiddenAddress = (node) => node?.type === 'Literal' && typeof node.value === 'string' &&
     /^(?:https?:)?\/\/[^/\s]/i.test(node.value) && Boolean(options.concealed?.(node.value));
-  const locationTarget = (left) => {
-    const key = property(left);
-    return (name(left) ?? (key === 'href' ? property(left.object) ?? name(left.object) : key)) === 'location';
-  };
   const fingerprint = (key, node) => { if (!fingerprints.has(key)) fingerprints.set(key, node); };
 
   ancestor(ast, {
@@ -502,7 +509,7 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
       }
       if ((method === 'write' || method === 'writeln') && documentObject(callee.object) && node.arguments.some(markup)) { add('dom-injection', node); targeted(node, ancestors); }
       if (method === 'insertAdjacentHTML' && markup(node.arguments[1])) { add('dom-injection', node); targeted(node, ancestors); }
-      if ((method === 'replace' || method === 'assign') && /location$/.test(property(callee.object) ?? name(callee.object) ?? '')) {
+      if (isLocationCall(callee)) {
         targeted(node, ancestors);
         if (hiddenAddress(node.arguments[0])) add('hidden-redirect', node);
       }
@@ -559,7 +566,7 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
         else if (hiddenAddress(node.right)) add('hidden-script-source', node);
       }
       if ((key === 'innerHTML' || key === 'outerHTML' || key === 'srcdoc') && markup(node.right)) { add('dom-injection', node); targeted(node, ancestors); }
-      if (locationTarget(node.left)) {
+      if (isLocationWrite(node.left)) {
         targeted(node, ancestors);
         if (hiddenAddress(node.right)) add('hidden-redirect', node);
       }

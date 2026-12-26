@@ -36,7 +36,7 @@ function given(node, depth = 0) {
 }
 
 export function collectFlows(ast, evaluator, helpers, bindingOf) {
-  const { property, documentObject, isSendBeacon, isNew, prefix } = helpers;
+  const { property, documentObject, isLocationCall, isLocationWrite, isSendBeacon, isNew, prefix } = helpers;
   const keyOf = (node) => node?.type === 'Identifier' ? bindingOf(node) : undefined;
   const tainted = new Map(); // binding -> Set of kinds
   const keyParams = new Set(); // first parameter of key event listeners
@@ -323,7 +323,7 @@ export function collectFlows(ast, evaluator, helpers, bindingOf) {
         const kinds = taintOf(node.arguments[0]);
         const sent = request && report(node, url ? taintOf(url, new Set(kinds)) : kinds, destination(url), 'XMLHttpRequest');
         if (socket && !sent) report(node, kinds, socket, 'WebSocket');
-      } else if ((method === 'replace' || method === 'assign') && /location$/.test(property(node.callee.object) ?? name(node.callee.object) ?? '')) {
+      } else if (isLocationCall(node.callee)) {
         const kinds = taintOf(node.arguments[0]);
         if (report(node, kinds, destination(node.arguments[0]), 'redirect')) flows.push({ id: 'redirect', node });
       }
@@ -332,10 +332,7 @@ export function collectFlows(ast, evaluator, helpers, bindingOf) {
         (isImage(node.left.object) || holder(node.left.object)?.image)) {
       report(node, taintOf(node.right), destination(node.right), 'image beacon');
     }
-    if (node.type === 'AssignmentExpression') {
-      const key = property(node.left);
-      const target = name(node.left) ?? (key === 'href' ? property(node.left.object) ?? name(node.left.object) : key);
-      if (target !== 'location') return;
+    if (node.type === 'AssignmentExpression' && isLocationWrite(node.left)) {
       const kinds = taintOf(node.right);
       const dest = destination(node.right);
       const constructed = dest.kind === 'absolute' && node.right.type !== 'Literal';
