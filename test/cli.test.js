@@ -203,6 +203,26 @@ for (const [kind, code] of [
   });
 }
 
+test('CLI reports script load coverage from destructured aliases', () => {
+  const source = `const { Worker: Start } = globalThis;
+    new Start('./worker.js');
+    const { SharedWorker: Share, importScripts: load } = self;
+    new Share('./shared.js');
+    load('./shared.js', helperPath);
+    const { serviceWorker } = navigator;
+    serviceWorker.register('./sw.js');
+    serviceWorker.register(workerPath);`;
+  const result = invoke(['analyze', '-', '--json'], source);
+  assert.equal(result.status, 0, result.stderr);
+  const report = JSON.parse(result.stdout);
+  assert.equal(report.verdict.confidence, 'medium');
+  assert.equal(report.coverage.state, 'partial');
+  assert.deepEqual(report.input.externalScripts, ['./worker.js', './shared.js', './sw.js']);
+  for (const reason of ['external_scripts_not_analyzed', 'unresolved_worker_script', 'unresolved_import_scripts']) {
+    assert.ok(report.coverage.reasons.includes(reason), report.coverage.reasons.join());
+  }
+});
+
 test('CLI combines DOM script and Service Worker destinations in coverage', () => {
   const source = `navigator.serviceWorker.register('./setup.js'); navigator.serviceWorker.register(workerPath);
     const script = document.createElement('script'); script.src = './setup.js'; document.head.appendChild(script);
