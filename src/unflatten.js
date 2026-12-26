@@ -338,7 +338,7 @@ function rewriteFlattened(ast, source) {
     const entry = uses.get(node);
     const text = calls.has(node) ? inline(node) : entry ? JSON.stringify(entry.text) : undefined;
     const first = text === undefined ? [] : leading(calls.has(node) ? node.callee : node);
-    return first.length ? `(${[...first.map(write), text].join(', ')})` : text;
+    return first.length ? `(${[...first.map((node) => write(node)), text].join(', ')})` : text;
   };
   // Text that starts with ( would be read as a call of the line before, where that one has no semicolon.
   const needsSemicolon = (node) => {
@@ -366,7 +366,7 @@ function rewriteFlattened(ast, source) {
         return;
       }
       const last = node.declarations[node.declarations.length - 1];
-      edits.push({ start: node.start, end: node.end, text: source.slice(node.start, node.declarations[0].start) + kept.map(write).join(',') + source.slice(last.end, node.end) });
+      edits.push({ start: node.start, end: node.end, text: source.slice(node.start, node.declarations[0].start) + kept.map((declarator) => write(declarator)).join(',') + source.slice(last.end, node.end) });
       return;
     }
     const statements = straightened.get(node);
@@ -384,7 +384,7 @@ function rewriteFlattened(ast, source) {
     }
   };
   /** The text of a node with everything inside it rewritten. */
-  function write(node) {
+  function write(node, replacements) {
     const own = replaced(node);
     if (own !== undefined) { changes++; return own; }
     const edits = [];
@@ -394,18 +394,22 @@ function rewriteFlattened(ast, source) {
     // Pieces are joined once: reading the end of a string that is being appended to flattens it each time.
     const pieces = [];
     let last = '';
+    let length = node.start;
     const put = (text) => {
       if (!text) return;
       pieces.push(text);
+      length += text.length;
       last = text.charAt(text.length - 1);
     };
     let cursor = node.start;
     for (const item of edits) {
       put(source.slice(cursor, item.start));
+      const start = length;
       // A replacement must not run into a word beside it: `return` and `fetch(x)` are not `returnfetch(x)`.
       if (WORD.test(last) && WORD.test(item.text.charAt(0))) put(' ');
       put(item.text);
       if (WORD.test(item.text.charAt(item.text.length - 1)) && WORD.test(source.charAt(item.end))) put(' ');
+      replacements?.push({ start, end: length, sourceStart: item.start, sourceEnd: item.end });
       cursor = item.end;
     }
     put(source.slice(cursor, node.end));
@@ -413,6 +417,7 @@ function rewriteFlattened(ast, source) {
   }
 
   if (!uses.size && !calls.size && !dropped.size) return { code: source, changes: 0 };
-  const code = source.slice(0, ast.start) + write(ast) + source.slice(ast.end);
-  return changes ? { code, changes } : { code: source, changes: 0 };
+  const replacements = [];
+  const code = source.slice(0, ast.start) + write(ast, replacements) + source.slice(ast.end);
+  return changes ? { code, changes, replacements } : { code: source, changes: 0 };
 }

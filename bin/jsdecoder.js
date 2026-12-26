@@ -99,7 +99,8 @@ function humanReport(report) {
     lines.push(`- [${finding.id}] ${finding.severity}: ${finding.title}: ${finding.description}`);
     const occurrences = finding.evidence?.occurrences ?? [];
     for (const occurrence of occurrences.slice(0, 5)) {
-      lines.push(`    line ${occurrence.line}: ${occurrence.snippet.slice(0, 100)}${occurrence.detail ? `  (${occurrence.detail})` : ''}`);
+      const location = occurrence.approximate ? `near line ${occurrence.line}, deobfuscated` : `line ${occurrence.line}`;
+      lines.push(`    ${location}: ${occurrence.snippet.slice(0, 100)}${occurrence.detail ? `  (${occurrence.detail})` : ''}`);
     }
     if (occurrences.length > 5) lines.push(`    and ${occurrences.length - 5} more`);
   }

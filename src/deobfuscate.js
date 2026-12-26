@@ -323,10 +323,13 @@ export function rewrite(ast, source, evaluator) {
   // The output is gathered as pieces and joined once. Reading the last character of a string that is
   // being appended to makes the engine flatten it every time, which is quadratic over many edits.
   const pieces = [];
+  const replacements = [];
+  let length = 0;
   let last = '';
   const put = (text) => {
     if (!text) return;
     pieces.push(text);
+    length += text.length;
     last = text.charAt(text.length - 1);
   };
   let cursor = 0;
@@ -334,14 +337,19 @@ export function rewrite(ast, source, evaluator) {
   for (const edit of edits) {
     if (edit.start < cursor) continue;
     put(source.slice(cursor, edit.start));
+    const start = length;
     if (edit.text.startsWith('(') && unseparated.delete(edit.start)) put(';');
     // return!![] must not become returntrue, nor typeof(x) typeof"y" glued to a name on either side.
     if (WORD.test(last) && WORD.test(edit.text.charAt(0))) put(' ');
     put(edit.text);
     if (WORD.test(edit.text.charAt(edit.text.length - 1)) && WORD.test(source.charAt(edit.end))) put(' ');
+    replacements.push({ start, end: length, sourceStart: edit.start, sourceEnd: edit.end });
     cursor = edit.end;
     changes++;
   }
   put(source.slice(cursor));
-  return { code: changes ? pieces.join('').trimStart() : source, changes };
+  if (!changes) return { code: source, changes };
+  const untrimmed = pieces.join('');
+  const code = untrimmed.trimStart();
+  return { code, changes, replacements, trimStart: untrimmed.length - code.length };
 }
