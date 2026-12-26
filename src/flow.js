@@ -35,7 +35,7 @@ function given(node, depth = 0) {
 }
 
 export function collectFlows(ast, evaluator, helpers, bindingOf) {
-  const { property, browserObject, documentObject, isNew, prefix } = helpers;
+  const { property, browserObject, documentObject, isSendBeacon, isNew, prefix } = helpers;
   const keyOf = (node) => node?.type === 'Identifier' ? bindingOf(node) : undefined;
   const tainted = new Map(); // binding -> Set of kinds
   const keyParams = new Set(); // first parameter of key event listeners
@@ -245,7 +245,7 @@ export function collectFlows(ast, evaluator, helpers, bindingOf) {
         const kinds = taintOf(node.arguments[0]);
         for (const kind of bodyTaint(node.arguments[1])) kinds.add(kind);
         report(node, kinds, destination(node.arguments[0]), 'fetch');
-      } else if (method === 'sendBeacon') {
+      } else if (isSendBeacon(node.callee)) {
         const kinds = taintOf(node.arguments[0]);
         taintOf(node.arguments[1], kinds);
         report(node, kinds, destination(node.arguments[0]), 'sendBeacon');

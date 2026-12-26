@@ -505,6 +505,22 @@ export function createEvaluator(ast, source, { runsAgain = false } = {}) {
 
   const readEarly = createOrder(ast, name, (id) => !reassigned.has(id) && Boolean(soleDefinition(id)), runsAgain);
 
+  // Resolve the receiver for beacon detection without treating Navigator as a foldable value.
+  function isNavigator(node, depth = 0) {
+    if (!node || depth >= 16) return false;
+    if (node.type === 'ChainExpression') return isNavigator(node.expression, depth + 1);
+    if (node.type === 'MemberExpression') {
+      const key = node.computed ? evaluate(node.property) : name(node.property);
+      return key === 'navigator' && evaluate(node.object)?.t === 'global';
+    }
+    if (node.type !== 'Identifier') return false;
+    const id = name(node);
+    if (!definitions.has(id)) return node.name === 'navigator' && !bindingOf.isBound(node);
+    if (reassigned.has(id)) return false;
+    const definition = soleDefinition(id);
+    return Boolean(definition && !readEarly(node, definition) && isNavigator(definition, depth + 1));
+  }
+
   /** What a name stands for, where `at` (when given) reads it. */
   function identifier(id, depth, at) {
     if (reassigned.has(id)) return UNKNOWN;
@@ -1212,6 +1228,7 @@ export function createEvaluator(ast, source, { runsAgain = false } = {}) {
   const value = (node) => evaluate(node);
   return {
     value,
+    isNavigator,
     /** Source expressions that still need inspecting after recognizing the intrinsic wrapper. */
     conversionInputs(node) { return node.type === 'CallExpression' && value(node) !== UNKNOWN ? conversionInputs.get(node) : undefined; },
     /** The string a node folds to, or undefined. */
