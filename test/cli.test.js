@@ -203,6 +203,21 @@ for (const [kind, code] of [
   });
 }
 
+test('CLI reports module-relative URL aliases and remaining unresolved imports', () => {
+  const source = `const path = new URL('./module.js', import.meta.url);
+    import(path);
+    importScripts(new URL('../helper.js', import.meta.url), new URL(runtimePath, import.meta.url));`;
+  const result = invoke(['analyze', '-', '--json'], source);
+  assert.equal(result.status, 0, result.stderr);
+  const report = JSON.parse(result.stdout);
+  assert.deepEqual(report.input.externalScripts, ['./module.js', '../helper.js']);
+  assert.equal(report.verdict.confidence, 'medium');
+  assert.equal(report.coverage.state, 'partial');
+  assert.ok(report.coverage.reasons.includes('external_scripts_not_analyzed'));
+  assert.ok(report.coverage.reasons.includes('unresolved_import_scripts'));
+  assert.ok(!report.coverage.reasons.includes('unresolved_dynamic_import'));
+});
+
 test('CLI reports script load coverage from destructured aliases', () => {
   const source = `const { Worker: Start } = globalThis;
     new Start('./worker.js');

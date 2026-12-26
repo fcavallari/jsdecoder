@@ -139,6 +139,64 @@ test('worker URL coverage requires real constructors, a known specifier and the 
   assert.equal(report.verdict.confidence, 'medium');
 });
 
+test('script coverage resolves stable module-relative URL aliases across loaders', () => {
+  const report = analyze(`
+    const folder = './features/';
+    const worker = new URL(folder + 'worker.js', import.meta.url);
+    const alias = worker;
+    new Worker(alias);
+    new SharedWorker(alias);
+    navigator.serviceWorker.register(alias);
+    const script = document.createElement('script');
+    script.src = alias;
+    document.head.append(script);
+    const feature = new globalThis.URL('../feature.js', import.meta['url']);
+    import(feature);
+    import(new URL('./inline.js', import.meta.url));
+    importScripts(alias, new URL('./helper.js', import.meta.url));
+  `);
+  assert.deepEqual(report.input.externalScripts, ['./features/worker.js', '../feature.js', './inline.js', './helper.js']);
+  assert.equal(report.input.unresolvedWorkerScripts, undefined);
+  assert.equal(report.input.unresolvedDynamicImports, undefined);
+  assert.equal(report.input.unresolvedImportScripts, undefined);
+  assert.equal(report.input.unresolvedDOMScripts, undefined);
+  assert.equal(report.verdict.confidence, 'medium');
+});
+
+test('module-relative URL script coverage keeps unstable or unknown destinations unresolved', () => {
+  const report = analyze(`
+    import(early);
+    const early = new URL('./early.js', import.meta.url);
+    let changed = new URL('./old.js', import.meta.url);
+    changed = new URL('./new.js', import.meta.url);
+    import(changed);
+    const mutated = new URL('./outdated.js', import.meta.url);
+    const other = mutated;
+    other.pathname = '/runtime.js';
+    importScripts(mutated);
+    const query = new URL('./query.js', import.meta.url);
+    query.searchParams.set('mode', 'preview');
+    importScripts(query);
+    const aliasedQuery = new URL('./aliased-query.js', import.meta.url);
+    const params = aliasedQuery.searchParams;
+    params.append('mode', 'preview');
+    importScripts(aliasedQuery);
+    function load(URL) {
+      const local = new URL('./local.js', import.meta.url);
+      import(local);
+    }
+    const differentBase = new URL('./other.js', document.baseURI);
+    importScripts(differentBase);
+    const unknown = new URL(runtimePath, import.meta.url);
+    new Worker(unknown);
+  `);
+  assert.deepEqual(report.input.externalScripts, []);
+  assert.equal(report.input.unresolvedWorkerScripts, true);
+  assert.equal(report.input.unresolvedDynamicImports, true);
+  assert.equal(report.input.unresolvedImportScripts, true);
+  assert.equal(report.verdict.confidence, 'medium');
+});
+
 test('shadowed worker constructors leave external coverage alone', () => {
   const report = analyze(`
     class Worker {} new Worker('./local.js');
