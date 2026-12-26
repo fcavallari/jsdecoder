@@ -196,11 +196,28 @@ for (const [kind, code] of [
     assert.equal(report.verdict.confidence, 'medium');
     assert.deepEqual(report.input.externalScripts, ['./setup.js', './helpers.js']);
     assert.ok(!report.coverage.reasons.includes('unresolved_dynamic_import'));
+    assert.ok(!report.coverage.reasons.includes('unresolved_worker_script'));
     const human = invoke(['analyze', '-'], source);
     assert.equal(human.status, 0, human.stderr);
     assert.match(human.stdout, /External script contents were not analyzed/);
   });
 }
+
+test('CLI reports unresolved worker scripts with or without known destinations', () => {
+  for (const known of [[], ['./setup.js']]) {
+    const source = `${known.length ? `new Worker(${JSON.stringify(known[0])});` : ''} new SharedWorker(workerPath);`;
+    const result = invoke(['analyze', '-', '--json'], source);
+    assert.equal(result.status, 0, result.stderr);
+    const report = JSON.parse(result.stdout);
+    assert.equal(report.metadata.parsed, true);
+    assert.equal(report.coverage.state, 'partial');
+    assert.ok(report.coverage.reasons.includes('unresolved_worker_script'));
+    assert.equal(report.coverage.reasons.includes('external_scripts_not_analyzed'), known.length > 0);
+    assert.equal(report.verdict.confidence, 'medium');
+    assert.deepEqual(report.input.externalScripts, known);
+    assert.equal(report.input.unresolvedWorkerScripts, true);
+  }
+});
 
 test('CLI marks resolved importScripts destinations as unanalyzed', () => {
   const source = `self.importScripts('./setup.js', path, './' + 'helpers.js');`;

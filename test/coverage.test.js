@@ -135,23 +135,54 @@ test('worker URL coverage requires real constructors, a known specifier and the 
     new SharedWorker(new URL(modulePath, import.meta.url));
   `);
   assert.deepEqual(report.input.externalScripts, []);
+  assert.equal(report.input.unresolvedWorkerScripts, true);
+  assert.equal(report.verdict.confidence, 'medium');
+});
+
+test('shadowed worker constructors leave external coverage alone', () => {
+  const report = analyze(`
+    class Worker {} new Worker('./local.js');
+    function launch(SharedWorker) { new SharedWorker(modulePath); }
+    function configure(window) { new window.Worker(modulePath); }
+    new globalThis.SharedWorker();
+  `);
+  assert.deepEqual(report.input.externalScripts, []);
+  assert.equal(report.input.unresolvedWorkerScripts, undefined);
   assert.equal(report.verdict.confidence, 'high');
 });
 
-test('shadowed worker constructors and unresolved targets leave external coverage alone', () => {
-  const report = analyze(`
-    class Worker {} new Worker('./local.js');
-    function launch(SharedWorker) { new SharedWorker('./parameter.js'); }
-    function configure(window) { new window.Worker('./fake.js'); }
-    new globalThis.SharedWorker(modulePath);
-  `);
+test('unresolved worker destinations limit coverage without inventing script references', () => {
+  const source = `new Worker(workerPath); const Start = self.SharedWorker; new Start('./' + entry);`;
+  const report = analyze(source);
   assert.deepEqual(report.input.externalScripts, []);
-  assert.equal(report.verdict.confidence, 'high');
+  assert.equal(report.input.unresolvedWorkerScripts, true);
+  assert.equal(report.metadata.parsed, true);
+  assert.equal(report.risk, 'none');
+  assert.equal(report.verdict.confidence, 'medium');
+  assert.equal(report.verdict.reasons.filter((reason) => /worker destination could not be resolved/i.test(reason)).length, 1);
+
+  const broken = analyze(`<script>${source}</script><script>let = (</script>`);
+  assert.equal(broken.input.unresolvedWorkerScripts, true);
+  assert.equal(broken.verdict.confidence, 'low');
+});
+
+test('worker coverage uses the last successful analysis of each decoded layer', () => {
+  const layer = `const table = { abcde: function(a, b) { return a + b; } };
+    new Worker(table.abcde('./', 'setup.js'));`;
+  const source = `eval(${JSON.stringify(layer)});`;
+  const resolved = analyze(source);
+  assert.deepEqual(resolved.input.externalScripts, ['./setup.js']);
+  assert.equal(resolved.input.unresolvedWorkerScripts, undefined);
+
+  const mixed = analyze(`${source} eval('new SharedWorker(workerPath)');`);
+  assert.deepEqual(mixed.input.externalScripts, ['./setup.js']);
+  assert.equal(mixed.input.unresolvedWorkerScripts, true);
 });
 
 test('worker detection preserves the blob finding when the URL is unresolved', () => {
   const report = analyze(`new Worker(URL.createObjectURL(new Blob(['console.info(1)'])));`);
   assert.deepEqual(report.input.externalScripts, []);
+  assert.equal(report.input.unresolvedWorkerScripts, true);
   assert.ok(report.findings.some(({ id }) => id === 'blob-code-execution'));
 });
 
