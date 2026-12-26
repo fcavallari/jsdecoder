@@ -194,11 +194,29 @@ for (const [kind, code] of [
     assert.ok(!report.coverage.reasons.includes('parse_incomplete'));
     assert.equal(report.verdict.confidence, 'medium');
     assert.deepEqual(report.input.externalScripts, ['./setup.js', './helpers.js']);
+    assert.ok(!report.coverage.reasons.includes('unresolved_dynamic_import'));
     const human = invoke(['analyze', '-'], source);
     assert.equal(human.status, 0, human.stderr);
     assert.match(human.stdout, /External script contents were not analyzed/);
   });
 }
+
+test('CLI reports unresolved import destinations alongside known external scripts', () => {
+  const source = `import('./setup.js'); import(modulePath);`;
+  const result = invoke(['analyze', '-', '--json'], source);
+  assert.equal(result.status, 0, result.stderr);
+  const report = JSON.parse(result.stdout);
+  assert.equal(report.metadata.parsed, true);
+  assert.equal(report.coverage.state, 'partial');
+  assert.ok(report.coverage.reasons.includes('unresolved_dynamic_import'));
+  assert.ok(report.coverage.reasons.includes('external_scripts_not_analyzed'));
+  assert.equal(report.verdict.confidence, 'medium');
+  assert.deepEqual(report.input.externalScripts, ['./setup.js']);
+  assert.equal(report.input.unresolvedDynamicImports, true);
+  const human = invoke(['analyze', '-'], source);
+  assert.equal(human.status, 0, human.stderr);
+  assert.match(human.stdout, /import\(\) destination could not be resolved/i);
+});
 
 test('CLI signals external coverage when an import specifier exceeds the report budget', () => {
   const source = `import("./${'x'.repeat(1024 * 1024)}.js");`;

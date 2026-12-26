@@ -124,6 +124,7 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
   const found = new Map();
   const layers = [];
   const externalScriptTargets = new Set();
+  let unresolvedDynamicImports = false;
   const recordExternalScript = (expression) => {
     const target = evaluator.string(expression);
     if (target !== undefined) externalScriptTargets.add(target);
@@ -406,6 +407,7 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
     },
     ImportExpression(node) {
       const target = recordExternalScript(node.source);
+      if (target === undefined) unresolvedDynamicImports = true;
       if (blobUrl(node.source)) add('blob-code-execution', node);
       else if (target !== undefined && /^(https?:)?\/\//i.test(target.trim())) add('remote-import', node);
     },
@@ -586,5 +588,5 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
     add('checkout-review', paymentNumber, 'Payment field labels and sensitive browser data in one script.');
   }
   const findings = [...found.values()];
-  return { findings, layers, externalScriptTargets, stats: { unresolvedCode: Boolean(stats.unresolvedCode), unreadDynamicCode: stats.unreadDynamicCode, calls: stats.calls, opaqueCalls: stats.opaqueCalls, tableCalls: stats.tableCalls, identifiers: stats.identifiers.size, hexIdentifiers: stats.hexIdentifiers.size } };
+  return { findings, layers, externalScriptTargets, unresolvedDynamicImports, stats: { unresolvedCode: Boolean(stats.unresolvedCode), unreadDynamicCode: stats.unreadDynamicCode, calls: stats.calls, opaqueCalls: stats.opaqueCalls, tableCalls: stats.tableCalls, identifiers: stats.identifiers.size, hexIdentifiers: stats.hexIdentifiers.size } };
 }

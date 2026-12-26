@@ -77,6 +77,8 @@ test('dynamic imports resolved in a rewritten layer contribute to external cover
   const report = analyze(`eval(${JSON.stringify(layer)})`);
   assert.deepEqual(report.input.externalScripts, ['./setup.js']);
   assert.match(report.verdict.reasons.join(), /external script contents were not analyzed/i);
+  assert.equal(report.input.unresolvedDynamicImports, undefined);
+  assert.doesNotMatch(report.verdict.reasons.join(), /import\(\) destination could not be resolved/i);
 });
 
 test('resolved worker targets and dynamic imports share a deduplicated report-wide text budget', () => {
@@ -126,9 +128,32 @@ test('worker detection preserves the blob finding when the URL is unresolved', (
   assert.ok(report.findings.some(({ id }) => id === 'blob-code-execution'));
 });
 
-test('unresolved imports, local exports and quoted examples leave external coverage alone', () => {
-  const report = analyze(`export const text = 'import "./example.js"'; import(modulePath);`);
+test('unresolved import destinations limit coverage without inventing script references', () => {
+  const source = `import(modulePath); import('./' + featureName);`;
+  const report = analyze(source);
   assert.deepEqual(report.input.externalScripts, []);
+  assert.equal(report.input.unresolvedDynamicImports, true);
+  assert.equal(report.metadata.parsed, true);
+  assert.equal(report.risk, 'none');
+  assert.equal(report.verdict.confidence, 'medium');
+  assert.equal(report.verdict.reasons.filter((reason) => /import\(\) destination could not be resolved/i.test(reason)).length, 1);
+
+  const broken = analyze(`<script>${source}</script><script>let = (</script>`);
+  assert.equal(broken.input.unresolvedDynamicImports, true);
+  assert.equal(broken.verdict.confidence, 'low');
+});
+
+test('unresolved imports inside a decoded layer contribute to coverage', () => {
+  const report = analyze(`eval('import(modulePath)');`);
+  assert.equal(report.input.unresolvedDynamicImports, true);
+  assert.deepEqual(report.input.externalScripts, []);
+  assert.equal(report.verdict.confidence, 'medium');
+});
+
+test('local exports and quoted import examples leave external coverage alone', () => {
+  const report = analyze(`export const text = 'import(modulePath)';`);
+  assert.deepEqual(report.input.externalScripts, []);
+  assert.equal(report.input.unresolvedDynamicImports, undefined);
   assert.equal(report.verdict.confidence, 'high');
 });
 
