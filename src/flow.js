@@ -36,7 +36,7 @@ function given(node, depth = 0) {
 }
 
 export function collectFlows(ast, evaluator, helpers, bindingOf) {
-  const { property, documentObject, isLocationCall, isLocationWrite, isSendBeacon, isNew, prefix } = helpers;
+  const { property, documentObject, isLocationCall, isLocationWrite, isSendBeacon, isClipboardRead, isNew, prefix } = helpers;
   const keyOf = (node) => node?.type === 'Identifier' ? bindingOf(node) : undefined;
   const tainted = new Map(); // binding -> Set of kinds
   const keyParams = new Set(); // first parameter of key event listeners
@@ -128,7 +128,7 @@ export function collectFlows(ast, evaluator, helpers, bindingOf) {
     }
     if (node.type === 'CallExpression') {
       const method = property(node.callee);
-      if ((method === 'readText' || method === 'read') && property(node.callee.object) === 'clipboard') return 'clipboard';
+      if (isClipboardRead(node.callee)) return 'clipboard';
       if (method === 'getData' && property(node.callee.object) === 'clipboardData') return 'clipboard';
     }
     return undefined;

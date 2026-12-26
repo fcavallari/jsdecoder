@@ -90,6 +90,13 @@ export function createHelpers(evaluator, bindingKey) {
   // Rebinding an alias does not write to the browser's location property.
   const isLocationWrite = (left) => locationProperty(left) || (property(left) === 'href' && locationObject(left.object));
   const isSendBeacon = (callee) => property(callee) === 'sendBeacon' && evaluator.isNavigator(callee.object);
+  const clipboardObject = (node, depth = 0) => {
+    if (!node || depth >= 16) return false;
+    if (property(node) === 'clipboard') return evaluator.isNavigator(node.object);
+    const source = node.type === 'ChainExpression' ? node.expression : evaluator.definitionAt(node);
+    return clipboardObject(source, depth + 1);
+  };
+  const isClipboardRead = (callee) => ['readText', 'read'].includes(property(callee)) && clipboardObject(callee.object);
   const isCall = (node, target) => node?.type === 'CallExpression' && name(node.callee) === target;
   const isNew = (node, target) => node?.type === 'NewExpression' &&
     (name(node.callee) === target || (property(node.callee) === target && globalObject(node.callee.object)));
@@ -121,7 +128,7 @@ export function createHelpers(evaluator, bindingKey) {
     if (node?.type === 'TemplateLiteral') return node.quasis[0].value.cooked ?? undefined;
     return undefined;
   };
-  return { property, globalObject, browserObject, documentObject, isLocationCall, isLocationWrite, isSendBeacon, isCall, isNew, stringPieces, prefix, documentAliases };
+  return { property, globalObject, browserObject, documentObject, isLocationCall, isLocationWrite, isSendBeacon, isClipboardRead, isCall, isNew, stringPieces, prefix, documentAliases };
 }
 
 /**
@@ -131,7 +138,7 @@ export function createHelpers(evaluator, bindingKey) {
 export function collectFindings(ast, source, evaluator, locate, options = {}) {
   const bindingKey = bindingKeys(ast);
   const helpers = createHelpers(evaluator, bindingKey);
-  const { property, globalObject, browserObject, documentObject, isLocationCall, isLocationWrite, isSendBeacon, isCall, isNew, stringPieces, documentAliases } = helpers;
+  const { property, globalObject, browserObject, documentObject, isLocationCall, isLocationWrite, isSendBeacon, isClipboardRead, isCall, isNew, stringPieces, documentAliases } = helpers;
   const found = new Map();
   const layers = [];
   const externalScriptTargets = new Set();
@@ -523,7 +530,7 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
       }
       if (method === 'open' && globalObject(callee.object) && node.arguments.length) targeted(node, ancestors);
       if (isCall(node, 'importScripts') && node.arguments.some((arg) => blobUrl(arg))) add('blob-code-execution', node);
-      if ((method === 'readText' || method === 'read') && property(callee.object) === 'clipboard') add('clipboard-access', node);
+      if (isClipboardRead(callee)) add('clipboard-access', node);
       if (method === 'getData' && property(callee.object) === 'clipboardData') add('clipboard-access', node);
       if ((method === 'writeText' && property(callee.object) === 'clipboard') || (method === 'setData' && property(callee.object) === 'clipboardData')) {
         clipboardWrite ??= node;
