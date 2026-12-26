@@ -111,6 +111,33 @@ test('browser workers with resolved targets contribute to external script covera
   assert.match(report.verdict.reasons.join(), /external script contents were not analyzed/i);
 });
 
+test('worker URLs relative to import.meta.url retain their statically resolved specifiers', () => {
+  const report = analyze(`
+    new Worker(new URL('./jobs.js', import.meta.url), { type: 'module' });
+    const Start = self.SharedWorker;
+    const folder = '../features/';
+    new Start(new globalThis.URL(folder + 'menu.js', import.meta['url']));
+    new SharedWorker(new URL('https://cdn.example.test/shared.js', import.meta.url));
+    new Worker('./jobs.js');
+  `);
+  assert.equal(report.metadata.parsed, true);
+  assert.equal(report.verdict.confidence, 'medium');
+  assert.deepEqual(report.input.externalScripts, ['./jobs.js', '../features/menu.js', 'https://cdn.example.test/shared.js']);
+  assert.match(report.verdict.reasons.join(), /external script contents were not analyzed/i);
+});
+
+test('worker URL coverage requires real constructors, a known specifier and the module URL base', () => {
+  const report = analyze(`
+    function start(URL) { new Worker(new URL('./local-url.js', import.meta.url)); }
+    function startLocal(SharedWorker) { new SharedWorker(new URL('./local-worker.js', import.meta.url)); }
+    function startWithLocalHost(window) { new Worker(new window.URL('./local-host.js', import.meta.url)); }
+    new Worker(new URL('./other-base.js', document.baseURI));
+    new SharedWorker(new URL(modulePath, import.meta.url));
+  `);
+  assert.deepEqual(report.input.externalScripts, []);
+  assert.equal(report.verdict.confidence, 'high');
+});
+
 test('shadowed worker constructors and unresolved targets leave external coverage alone', () => {
   const report = analyze(`
     class Worker {} new Worker('./local.js');

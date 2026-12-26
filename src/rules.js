@@ -141,6 +141,14 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
     if (target !== undefined) externalScriptTargets.add(target);
     return target;
   };
+  const workerSpecifier = (target) => {
+    if (target?.type !== 'NewExpression' || !evaluator.isURLConstructor(target.callee)) return target;
+    const [specifier, base] = target.arguments;
+    // Keep relative specifiers because the analyzed module may have no known URL.
+    if (property(base) === 'url' && base.object.type === 'MetaProperty' &&
+        name(base.object.meta) === 'import' && name(base.object.property) === 'meta') return specifier;
+    return target;
+  };
   const stats = { calls: 0, opaqueCalls: 0, tableCalls: 0, unreadDynamicCode: false, identifiers: new Set(), hexIdentifiers: new Set() };
   const bindings = new WeakMap();
   const assignments = [];
@@ -408,7 +416,7 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
       if (isNew(node, 'RTCPeerConnection')) add('webrtc', node);
       if (isNew(node, 'XMLHttpRequest')) add('network-request', node);
       recordSink(node);
-      if (evaluator.isWorkerConstructor(node.callee)) recordExternalScript(node.arguments[0]);
+      if (evaluator.isWorkerConstructor(node.callee)) recordExternalScript(workerSpecifier(node.arguments[0]));
       if ((isNew(node, 'Worker') || isNew(node, 'SharedWorker')) && blobUrl(node.arguments[0])) add('blob-code-execution', node);
       if (isNew(node, 'AudioContext') || isNew(node, 'OfflineAudioContext')) fingerprint('audio', node);
     },

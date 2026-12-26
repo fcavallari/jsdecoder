@@ -156,6 +156,7 @@ The web page is served with a Content Security Policy that allows only its own f
 `analyze - --json` includes `coverage` independently of risk. `parsed` means the supplied input was parsed with high confidence. `partial` preserves findings while flagging decoding loss, incomplete parsing, a fragment or limited confidence. When `input.externalScripts` lists references left outside the analysis, `coverage.reasons` includes `external_scripts_not_analyzed`, even if `metadata.parsed` is `true`. Neither state establishes that a checkout was fully observed.
 
 The report budgets 1 Mi UTF-16 code units for distinct specifiers resolved statically from `import()`, `Worker`, and `SharedWorker`. If a specifier exceeds the remaining budget, `input.externalScriptsTruncated` is `true` and coverage still reports `external_scripts_not_analyzed`.
+When a worker receives `new URL(specifier, import.meta.url)` directly, the report records the statically resolved specifier, including relative paths.
 
 If analysis cannot resolve an `import()` destination to a string, `input.unresolvedDynamicImports` is `true`, the verdict caps confidence at `medium`, and CLI JSON coverage reports `unresolved_dynamic_import`.
 

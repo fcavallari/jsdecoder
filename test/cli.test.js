@@ -182,6 +182,7 @@ for (const [kind, code] of [
   ['static module dependencies', 'import "./setup.js"; export * from "./helpers.js";'],
   ['resolved dynamic module dependencies', 'import("./setup.js"); import("./" + "helpers.js");'],
   ['resolved worker scripts', 'new Worker("./setup.js"); new SharedWorker("./" + "helpers.js");'],
+  ['module-relative worker scripts', 'new Worker(new URL("./setup.js", import.meta.url)); new SharedWorker(new URL("./" + "helpers.js", import.meta.url));'],
 ]) {
   test(`CLI marks ${kind} as unanalyzed in the verdict and JSON coverage`, () => {
     const source = `<script type="module">${code}</script>`;
