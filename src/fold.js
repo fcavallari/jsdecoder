@@ -1238,6 +1238,7 @@ export function createEvaluator(ast, source, { runsAgain = false } = {}) {
     isBrowserStorage(node) { return isBrowserObject(node, (key) => key === 'localStorage' || key === 'sessionStorage'); },
     isWorkerConstructor(node) { return isBrowserObject(node, (key) => key === 'Worker' || key === 'SharedWorker'); },
     isURLConstructor(node) { return isBrowserObject(node, (key) => key === 'URL'); },
+    isImportScripts(node) { return isBrowserObject(node, (key) => key === 'importScripts'); },
     /** Source expressions that still need inspecting after recognizing the intrinsic wrapper. */
     conversionInputs(node) { return node.type === 'CallExpression' && value(node) !== UNKNOWN ? conversionInputs.get(node) : undefined; },
     /** The string a node folds to, or undefined. */

@@ -529,7 +529,10 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
         if (hiddenAddress(node.arguments[0])) add('hidden-redirect', node);
       }
       if (method === 'open' && globalObject(callee.object) && node.arguments.length) targeted(node, ancestors);
-      if (isCall(node, 'importScripts') && node.arguments.some((arg) => blobUrl(arg))) add('blob-code-execution', node);
+      if (evaluator.isImportScripts(callee)) {
+        for (const argument of node.arguments) recordExternalScript(argument);
+        if (node.arguments.some((argument) => blobUrl(argument))) add('blob-code-execution', node);
+      }
       if (isClipboardRead(callee)) add('clipboard-access', node);
       if (method === 'getData' && property(callee.object) === 'clipboardData') add('clipboard-access', node);
       if ((method === 'writeText' && property(callee.object) === 'clipboard') || (method === 'setData' && property(callee.object) === 'clipboardData')) {
