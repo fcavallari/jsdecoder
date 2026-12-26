@@ -81,12 +81,12 @@ test('dynamic imports resolved in a rewritten layer contribute to external cover
   assert.doesNotMatch(report.verdict.reasons.join(), /import\(\) destination could not be resolved/i);
 });
 
-test('resolved worker targets and dynamic imports share a deduplicated report-wide text budget', () => {
+test('resolved script targets share a deduplicated report-wide text budget', () => {
   const target = (name) => `"./" + "x".repeat(400000) + "/${name}.js"`;
   const scripts = [
     `<script>new Worker(${target('one')});</script>`,
     `<script>import(${target('one')});</script>`,
-    `<script>import(${target('two')});</script>`,
+    `<script>importScripts(${target('two')});</script>`,
     `<script>new SharedWorker(${target('three')});</script>`,
   ];
   const report = analyze(`${scripts.join('')}<script>import("./end.js");</script>`);
@@ -153,6 +153,38 @@ test('worker detection preserves the blob finding when the URL is unresolved', (
   const report = analyze(`new Worker(URL.createObjectURL(new Blob(['console.info(1)'])));`);
   assert.deepEqual(report.input.externalScripts, []);
   assert.ok(report.findings.some(({ id }) => id === 'blob-code-execution'));
+});
+
+test('importScripts lists known arguments and shares the external script collector', () => {
+  const report = analyze(`
+    new Worker('./setup.js');
+    importScripts('./setup.js', './literal.js', unknownPath, './' + 'after.js');
+    const host = globalThis;
+    const load = host['import' + 'Scripts'];
+    load('https://cdn.example.test/helpers.js');
+    self.importScripts('./literal.js', './qualified.js');
+  `);
+  assert.equal(report.metadata.parsed, true);
+  assert.equal(report.verdict.confidence, 'medium');
+  assert.deepEqual(report.input.externalScripts, [
+    './setup.js', './literal.js', './after.js', 'https://cdn.example.test/helpers.js', './qualified.js',
+  ]);
+  assert.match(report.verdict.reasons.join(), /external script contents were not analyzed/i);
+});
+
+test('importScripts checks the lexical callee for coverage and blob findings', () => {
+  const local = analyze(`
+    function start(importScripts) { importScripts('./local.js', 'blob:https://example.test/id'); }
+    function run(self) { self.importScripts('./fake.js'); }
+    importScripts(unknownPath);
+  `);
+  assert.deepEqual(local.input.externalScripts, []);
+  assert.equal(local.verdict.confidence, 'high');
+  assert.ok(!local.findings.some(({ id }) => id === 'blob-code-execution'));
+
+  const blob = analyze(`self.importScripts(URL.createObjectURL(new Blob(['console.info(1)'])));`);
+  assert.deepEqual(blob.input.externalScripts, []);
+  assert.ok(blob.findings.some(({ id }) => id === 'blob-code-execution'));
 });
 
 test('unresolved import destinations limit coverage without inventing script references', () => {
