@@ -130,15 +130,23 @@ export function extractScripts(text, depth = 0) {
     const chunks = joined === code ? [chunk] : [{ ...chunk, pair: 'url' }, { ...chunk, code: joined, exact: false, pair: 'url' }];
     return { kind: 'javascript-url', chunks, externalScripts: [] };
   }
+  return extractHtmlScripts(text, depth);
+}
 
+export function extractWrittenScriptTargets(text) {
+  return extractHtmlScripts(text, 0, true).externalScripts;
+}
+
+function extractHtmlScripts(text, depth, writtenMarkup = false) {
   // The content of a <title> or <style> is text, so a comment or quote left open in it ends with it. Inside
   // an SVG the same tags hold markup, and there it does not. Telling which applies takes a full HTML parser,
   // so a page where it matters is read both ways and whatever either reading finds is kept. Without an SVG,
   // MathML or <select>, the first reading is the right one, and the page is not called ambiguous.
-  const page = scan(text, depth, true);
+  const page = scan(text, depth, true, writtenMarkup);
   if (!page.clipped) return page;
   const mixed = /<(?:svg|math|select)[\t\n\f\r />]/i.test(text);
-  const other = scan(text, depth, false);
+  if (writtenMarkup && !mixed) return page;
+  const other = scan(text, depth, false, writtenMarkup);
   const merged = (key, name) => [...new Map([...page[name], ...other[name]].map((item) => [key(item), item])).values()].sort((a, b) => a.base - b.base);
   return {
     kind: 'html',
@@ -151,7 +159,7 @@ export function extractScripts(text, depth = 0) {
 }
 
 /** One reading of a page. With `clip`, nothing opened inside a text element reaches past its closing tag. */
-function scan(text, depth, clip) {
+function scan(text, depth, clip, writtenMarkup) {
   const chunks = [];
   const externalScripts = [];
   // Markup that acts without any script: a meta refresh to another site, a remote frame kept out of sight.
@@ -266,6 +274,8 @@ function scan(text, depth, clip) {
       if (tagName === 'noscript') noscript = false;
       continue;
     }
+    // A standalone write must contain the full start tag to supply a reliable src.
+    const collectExternal = !writtenMarkup || (cursor < limit && !noscript && !closings.length);
 
     for (const { name: attributeName, raw, base } of attributes) {
       const decoded = decodeEntities(raw);
@@ -291,10 +301,10 @@ function scan(text, depth, clip) {
     const inner = tagName === 'iframe' ? attributes.find((item) => item.name === 'srcdoc') : undefined;
     if (inner?.raw.trim() && depth >= MAX_FRAMES) ambiguous = true;
     else if (inner?.raw.trim()) {
-      const page = extractScripts(decodeEntities(inner.raw), depth + 1);
+      const page = extractHtmlScripts(decodeEntities(inner.raw), depth + 1, writtenMarkup);
       for (const chunk of page.chunks) chunks.push({ ...chunk, base: inner.base, end: inner.base + inner.raw.length, exact: false, label: `${chunk.label} in srcdoc`, ...(chunk.pair && { pair: `${inner.base}/${chunk.pair}` }) });
       if (page.ambiguous) ambiguous = true;
-      externalScripts.push(...page.externalScripts);
+      if (collectExternal) externalScripts.push(...page.externalScripts);
       for (const element of page.elements ?? []) elements.push({ ...element, base: open, end: at });
     }
     if (elements.length < MAX_ELEMENTS) {
@@ -315,7 +325,7 @@ function scan(text, depth, clip) {
     const isJavaScript = isJavaScriptType(value('type') ?? '');
     const svgSource = foreign.at(-1) === 'svg' ? value('href') ?? value('xlink:href') : undefined;
     const src = svgSource ?? value('src');
-    if (src?.trim() && isJavaScript) externalScripts.push(src);
+    if (collectExternal && src?.trim() && isJavaScript) externalScripts.push(src);
     if (selfClosing && foreign.length) {
       // In an SVG this script has no body; elsewhere the slash means nothing. Each reading takes one.
       clipped = true;

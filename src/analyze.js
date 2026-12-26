@@ -6,7 +6,7 @@ import { decodeStaticStrings } from './decode.js';
 import { collectFindings, RULES } from './rules.js';
 import { createEvaluator } from './fold.js';
 import { rewrite } from './deobfuscate.js';
-import { extractScripts, looksLikeHtml, startsLikeHtml } from './html.js';
+import { extractScripts, extractWrittenScriptTargets, looksLikeHtml, startsLikeHtml } from './html.js';
 import { decodeJJEncode } from './jjencode.js';
 import { unflatten } from './unflatten.js';
 import { readPhp, startsLikePhp, phpScripts } from './php.js';
@@ -17,6 +17,7 @@ const MAX_LAYER_DEPTH = 5;
 const MAX_LAYERS = 40;
 const MAX_LAYER_BYTES = 1024 * 1024;
 const MAX_RESOLVED_SCRIPT_CHARS = 1024 * 1024;
+const MAX_WRITTEN_MARKUP_CHARS = 1024 * 1024;
 const MAX_LAYER_ORIGINS = 1000;
 const MAX_OCCURRENCES = 50;
 const MAX_UNFLATTEN_ROUNDS = 6;
@@ -255,6 +256,16 @@ export function analyzeSync(given, options = {}, captureDecryptionContext = fals
   const printedScripts = printedPage?.chunks.map((chunk) => ({ code: chunk.code, via: `PHP output, ${chunk.label}` })) ?? [];
   const externalScripts = new Set([...input.externalScripts, ...(printedPage?.externalScripts ?? [])]);
   let remainingScriptChars = MAX_RESOLVED_SCRIPT_CHARS;
+  let remainingWrittenMarkupChars = MAX_WRITTEN_MARKUP_CHARS;
+  const writtenScriptTargets = (parts, length) => {
+    if (length > remainingWrittenMarkupChars) {
+      totals.exhausted = true;
+      return [];
+    }
+    remainingWrittenMarkupChars -= length;
+    const html = parts.join('');
+    return html.includes('<') ? extractWrittenScriptTargets(html) : [];
+  };
   let outputIndex = 0;
   for (const item of [...printedScripts, ...(options.observed ?? [])]) {
     outputIndex++;
@@ -340,7 +351,7 @@ export function analyzeSync(given, options = {}, captureDecryptionContext = fals
         if (exact || id !== 'data-exfiltration') return anchor;
         return { ...anchor, approximate: true, site: { pass, start: node.start, end: node.end } };
       };
-      const result = collectFindings(tree, code, evaluator, locateFinding, { concealed });
+      const result = collectFindings(tree, code, evaluator, locateFinding, { concealed, writtenScriptTargets });
       for (const target of result.externalScriptTargets) {
         if (externalScripts.has(target)) continue;
         if (target.length > remainingScriptChars) {
@@ -521,7 +532,7 @@ export function analyzeSync(given, options = {}, captureDecryptionContext = fals
   const unread = totals.encodedUnread ?? (encoder === 'AAEncode' || (encoder && !layers.length) ? encoder : undefined);
   if (unread) { opaque = true; reasons.push(`The source is encoded with ${unread} and its payload could not be recovered.`); }
   if (totals.aborted) { opaque = true; reasons.push('Part of the code is nested too deeply to walk, so the rules did not run on it.'); }
-  if (totals.exhausted) reasons.push('The analysis budget ran out before every expression was evaluated.');
+  if (totals.exhausted) reasons.push('The analysis budget ran out before all input could be checked.');
   if (totals.invalidLayer) {
     const message = 'A decoded layer could not be parsed, so its contents were not analysed.';
     reasons.push(message);

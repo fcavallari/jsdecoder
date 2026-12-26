@@ -439,6 +439,23 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
     return false;
   };
   const markup = (node) => MARKUP_THAT_RUNS.test(stringPieces(node).join(''));
+  const recordWrittenScripts = (method, args) => {
+    if (!args.length || !options.writtenScriptTargets) return;
+    const parts = [];
+    let length = 0;
+    for (const argument of args) {
+      const value = evaluator.value(argument);
+      if (!isPrimitive(value)) return;
+      const part = String(value);
+      parts.push(part);
+      length += part.length;
+    }
+    if (method === 'writeln') {
+      parts.push('\n');
+      length++;
+    }
+    for (const target of options.writtenScriptTargets(parts, length)) externalScriptTargets.add(target);
+  };
 
   // Whether an expression looks at where the visitor came from: document.referrer itself, a variable
   // set from it, or a parameter named for it.
@@ -640,7 +657,10 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
         socketMessage ??= node;
         if (directSink(handler(node.arguments[1]))) add('remote-code-execution-chain', node);
       }
-      if ((method === 'write' || method === 'writeln') && documentObject(callee.object) && node.arguments.some(markup)) { add('dom-injection', node); targeted(node, ancestors); }
+      if ((method === 'write' || method === 'writeln') && documentObject(callee.object)) {
+        if (node.arguments.some(markup)) { add('dom-injection', node); targeted(node, ancestors); }
+        recordWrittenScripts(method, node.arguments);
+      }
       if (method === 'insertAdjacentHTML' && markup(node.arguments[1])) { add('dom-injection', node); targeted(node, ancestors); }
       if (isLocationCall(callee)) {
         targeted(node, ancestors);
