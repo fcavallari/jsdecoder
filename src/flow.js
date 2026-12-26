@@ -35,7 +35,7 @@ function given(node, depth = 0) {
 }
 
 export function collectFlows(ast, evaluator, helpers, bindingOf) {
-  const { property, browserObject, isNew, prefix } = helpers;
+  const { property, browserObject, documentObject, isNew, prefix } = helpers;
   const keyOf = (node) => node?.type === 'Identifier' ? bindingOf(node) : undefined;
   const tainted = new Map(); // binding -> Set of kinds
   const keyParams = new Set(); // first parameter of key event listeners
@@ -45,6 +45,7 @@ export function collectFlows(ast, evaluator, helpers, bindingOf) {
   const calls = new WeakMap();
   const receiverArguments = new Map(); // parameter binding -> argument binding, when consistent across calls
   const minimumArity = new Map();
+  const fetchParameters = new Set(); // an anonymous inline call passes the browser API to `fetch`
   const writes = new Map();
   const flows = [];
 
@@ -63,7 +64,7 @@ export function collectFlows(ast, evaluator, helpers, bindingOf) {
     if (node.type === 'Identifier' && (node.name === 'localStorage' || node.name === 'sessionStorage')) return 'storage';
     if (node.type === 'MemberExpression') {
       const key = property(node);
-      if (key === 'cookie' && browserObject(node.object, 'document')) return 'cookie';
+      if (key === 'cookie' && documentObject(node.object)) return 'cookie';
       if (browserObject(node, 'localStorage') || browserObject(node, 'sessionStorage')) return 'storage';
       if (key === 'value') return 'form';
       if (KEY_PROPERTIES.has(key) && keyParams.has(keyOf(node.object))) return 'keys';
@@ -126,6 +127,12 @@ export function collectFlows(ast, evaluator, helpers, bindingOf) {
         const spread = node.arguments.findIndex((argument) => argument.type === 'SpreadElement');
         const arity = Math.min(target.params.length, spread === -1 ? node.arguments.length : spread);
         minimumArity.set(target, Math.min(minimumArity.get(target) ?? arity, arity));
+        if (node.callee === target && !target.id) {
+          const index = target.params.findLastIndex((param) => name(param) === 'fetch');
+          if (index >= 0 && index < arity && evaluator.nativeName(node.arguments[index]) === 'fetch') {
+            fetchParameters.add(keyOf(target.params[index]));
+          }
+        }
         for (let index = 0; index < arity; index++) {
           const id = keyOf(target.params[index]);
           if (!id) continue;
@@ -139,6 +146,7 @@ export function collectFlows(ast, evaluator, helpers, bindingOf) {
     }
     const target = node.type === 'VariableDeclarator' ? node.id : node.type === 'AssignmentExpression' ? node.left : undefined;
     if (node.type === 'AssignmentExpression' || (node.type === 'VariableDeclarator' && node.init)) noteWrites(target);
+    if (node.type === 'FunctionDeclaration' && node.id?.name === 'fetch') noteWrites(node.id);
     if (node.type === 'UpdateExpression') noteWrites(node.argument);
     if (node.type === 'ForInStatement' || node.type === 'ForOfStatement') {
       if (node.left.type === 'VariableDeclaration') for (const declaration of node.left.declarations) noteWrites(declaration.id);
@@ -229,7 +237,10 @@ export function collectFlows(ast, evaluator, helpers, bindingOf) {
   full(ast, (node) => {
     if (node.type === 'CallExpression') {
       const method = property(node.callee);
-      const fetchCall = name(node.callee) === 'fetch' || evaluator.nativeName(node.callee) === 'fetch';
+      const calleeBinding = keyOf(node.callee);
+      const fetchCall = (name(node.callee) === 'fetch' && !bindingOf.isBound(node.callee)) ||
+        (fetchParameters.has(calleeBinding) && !writes.has(calleeBinding)) ||
+        evaluator.nativeName(node.callee) === 'fetch';
       if (fetchCall) {
         const kinds = taintOf(node.arguments[0]);
         for (const kind of bodyTaint(node.arguments[1])) kinds.add(kind);
