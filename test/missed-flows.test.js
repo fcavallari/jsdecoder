@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { runInNewContext } from 'node:vm';
 import { analyzeSync as analyze } from '../src/index.js';
 import { emulate } from '../src/emulate.js';
 
@@ -48,6 +49,131 @@ test('the readable code keeps calls whose result is not used', () => {
     ['y = void send(atob("aGk=")) || "x";', 'y=(send("hi"),"x");'],
     ['return_ = [atob("aGk=", a(1)), atob("aGk=", b(2))];', 'return_=[(a(1),"hi"),(b(2),"hi")];'],
   ]) assert.equal(squash(readable(source)), expected, source);
+});
+
+test('folded numeric expressions preserve negative zero', () => {
+  const code = readable('const value = 0 / (-1);');
+  assert.match(code, /const value = \(-0\)/);
+  assert.ok(Object.is(Function(`${code}\nreturn value;`)(), -0));
+});
+
+test('rewriting retains getter reads even when their values are discarded', () => {
+  for (const access of ['target.value', 'target["val" + "ue"]', 'target?.value']) {
+    const source = `let reads = 0; const target = { get value() { reads++; return 1; } };
+      const result = void (${access}) || "ready";`;
+    const code = readable(source);
+    assert.deepEqual(Function(`${code}\nreturn [result, reads];`)(), ['ready', 1], access);
+  }
+});
+
+test('rewriting retains inherited and implicit property reads', () => {
+  const inherited = readable(`
+    let reads = 0;
+    Object.defineProperty(Array.prototype, "probe", { get() { reads++; return 1; } });
+    const result = void [].probe || "ready";
+  `);
+  assert.equal(runInNewContext(`${inherited}\nreads;`), 1);
+
+  for (const declaration of ['function local() {}', 'const local = Function("");']) {
+    const code = readable(`
+      let reads = 0;
+      ${declaration}
+      Object.defineProperty(local, "constructor", { get() { reads++; return Function; } });
+      const result = void local.constructor || "ready";
+    `);
+    assert.equal(runInNewContext(`${code}\nreads;`), 1, declaration);
+  }
+
+  for (const [target, expression] of [
+    ['{ get value() { reads++; return 1; } }', '{ ...target }'],
+    ['{ get [Symbol.iterator]() { reads++; return function* () {}; } }', '[ ...target ]'],
+    ['{ toString() { reads++; return "key"; } }', '{ [target]: 1 }'],
+  ]) {
+    const code = readable(`let reads = 0; const target = ${target}; const result = void (${expression}) || "ready";`);
+    assert.deepEqual(Function(`${code}\nreturn [result, reads];`)(), ['ready', 1], expression);
+  }
+});
+
+test('rewriting keeps choices controlled by an observable read', () => {
+  for (const statement of [
+    'const result = void ([].probe && target.value) || "ready";',
+    'const result = void ([].probe === true ? target.value : "skip") || "ready";',
+    'if ([].probe === true) target.value;',
+  ]) {
+    const code = readable(`
+      let reads = 0;
+      Object.defineProperty(Array.prototype, "probe", { get() { return true; } });
+      const target = { get value() { reads++; return "read"; } };
+      ${statement}
+    `);
+    assert.equal(runInNewContext(`${code}\nreads;`), 1, statement);
+  }
+});
+
+test('rewriting retains successive reads and invocation through an unknown receiver', () => {
+  for (const expression of ['target.constructor.constructor.name', 'target.constructor.constructor("ready")']) {
+    const code = readable(`
+      let effects = 0;
+      function custom() { effects++; }
+      Object.defineProperty(custom, "name", { get() { effects++; return "custom"; } });
+      const target = { get constructor() { effects++; return { get constructor() { effects++; return custom; } }; } };
+      const result = void (${expression}) || "ready";
+    `);
+    assert.deepEqual(Function(`${code}\nreturn [result, effects];`)(), ['ready', 3], expression);
+  }
+});
+
+test('rewriting preserves read errors without turning typeof or optional reads into errors', () => {
+  for (const [source, error] of [
+    ['const result = void missingName || "ready";', ReferenceError],
+    ['const result = void later || "ready"; const later = 1;', ReferenceError],
+    ['const result = void typeof later || "ready"; const later = 1;', ReferenceError],
+    ['const target = null; const result = void target.value || "ready";', TypeError],
+    ['class Child extends Object { constructor() { const result = void this || "ready"; super(); } } new Child();', ReferenceError],
+    ['const target = { get value() { throw new Error("getter failed"); } }; const result = void target.value || "ready";', /getter failed/],
+  ]) {
+    assert.throws(Function(readable(source)), error, source);
+  }
+  for (const read of ['typeof missingName', 'target?.value']) {
+    const code = readable(`const target = null; const result = void (${read}) || "ready";`);
+    assert.equal(Function(`${code}\nreturn result;`)(), 'ready', read);
+  }
+});
+
+test('modeled byte conversions still fold and keep reads in their inputs', () => {
+  const variants = [
+    'new TextDecoder().decode(new Uint8Array((target.value, [104, 105])))',
+    'Buffer.from((target.value, "6869"), "hex").toString()',
+  ];
+  for (const expression of variants) {
+    const code = readable(`let reads = 0; const target = { get value() { reads++; } }; const result = ${expression};`);
+    assert.match(code, /result = \(target\.value, "hi"\)/);
+    assert.deepEqual(Function(`${code}\nreturn [result, reads];`)(), ['hi', 1]);
+  }
+  const shadowed = readable('class TextDecoder { constructor() { throw new Error("custom constructor"); } } const result = void new TextDecoder() || "ready";');
+  assert.throws(Function(shadowed), /custom constructor/);
+});
+
+test('rewriting keeps the iterator read and result of a spread call', () => {
+  const code = readable(`
+    let reads = 0;
+    Object.defineProperty(Array.prototype, Symbol.iterator, {
+      get() { reads++; return function* () { yield 65; }; },
+    });
+    const result = String.fromCharCode(...[66]) + "!";
+  `);
+  assert.equal(runInNewContext(`${code}\nresult + reads;`), 'A!1');
+});
+
+test('rewriting preserves reads in a with block', () => {
+  const code = readable(`
+    let reads = 0;
+    const key = 1;
+    with ({ get key() { reads++; return 2; } }) {
+      const result = void key || "ready";
+    }
+  `);
+  assert.equal(runInNewContext(`${code}\nreads;`), 1);
 });
 
 test('a call that only sometimes runs keeps its condition, and one inside a key is kept', () => {

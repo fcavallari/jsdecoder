@@ -205,6 +205,7 @@ export function createEvaluator(ast, source, { runsAgain = false } = {}) {
   const accessors = new Map(); // function node -> { array, offset, encoding }
   const plumbing = []; // statements that only exist to hide strings
   const memo = new Map();
+  const conversionInputs = new WeakMap(); // modeled conversions whose wrapper reads are part of the model
   const active = new Set();
   const stats = { accessorCalls: 0, unresolvedAccessorCalls: 0, unreadArrays: 0, exhausted: false, plumbingKept: false };
 
@@ -735,6 +736,7 @@ export function createEvaluator(ast, source, { runsAgain = false } = {}) {
       if (view.type !== 'NewExpression' || !global(view.callee, 'Uint8Array') || view.arguments.length !== 1) return UNKNOWN;
       const input = evaluate(view.arguments[0], depth + 1);
       if (input?.t !== 'array' || !input.items.every(isPrimitive)) return UNKNOWN;
+      conversionInputs.set(node, view.arguments);
       return new TextDecoder().decode(Uint8Array.from(input.items));
     }
     if (method !== 'toString' || receiver.type !== 'CallExpression' || receiver.callee.type !== 'MemberExpression' ||
@@ -749,7 +751,9 @@ export function createEvaluator(ast, source, { runsAgain = false } = {}) {
       if (raw.length % 4 === 1) return UNKNOWN;
       data = decodeBase64(raw.padEnd(Math.ceil(raw.length / 4) * 4, '='));
     } else return UNKNOWN;
-    return cap(new TextDecoder('utf-8', { ignoreBOM: true }).decode(data));
+    const decoded = cap(new TextDecoder('utf-8', { ignoreBOM: true }).decode(data));
+    if (decoded !== UNKNOWN) conversionInputs.set(node, [...receiver.arguments, ...node.arguments]);
+    return decoded;
   }
 
   // Model only the exact one-argument character conversion, never a general callback.
@@ -847,7 +851,9 @@ export function createEvaluator(ast, source, { runsAgain = false } = {}) {
             const fn = evaluate(node.callee.object, depth + 1);
             if (characterFunction(fn) && evaluate(node.arguments[0], depth + 1) == null) {
               const list = evaluate(node.arguments[1], depth + 1);
-              return list?.t === 'array' ? call(fn, list.items, depth) : UNKNOWN;
+              const result = list?.t === 'array' ? call(fn, list.items, depth) : UNKNOWN;
+              if (result !== UNKNOWN) conversionInputs.set(node, [node.callee.object, ...node.arguments]);
+              return result;
             }
           }
           const decoded = byteText(node, depth);
@@ -1205,6 +1211,8 @@ export function createEvaluator(ast, source, { runsAgain = false } = {}) {
   const value = (node) => evaluate(node);
   return {
     value,
+    /** Source expressions that still need inspecting after recognizing the intrinsic wrapper. */
+    conversionInputs(node) { return node.type === 'CallExpression' && value(node) !== UNKNOWN ? conversionInputs.get(node) : undefined; },
     /** The string a node folds to, or undefined. */
     string(node) { const result = value(node); return typeof result === 'string' ? result : undefined; },
     /** The name of the built-in a callee resolves to (eval, Function, setTimeout, ...), or undefined. */

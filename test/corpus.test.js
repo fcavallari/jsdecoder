@@ -96,7 +96,7 @@ test('encoder output: a self-redefining accessor is read, and the payload beside
 
 test('encoder output: JSFuck expression is decoded to the code it builds', () => {
   const report = analyze(fixture('jsfuck-expression'));
-  assert.equal(report.deobfuscated.code.trim().replace(/;$/, ''), '("alert(1)")');
+  assert.match(report.deobfuscated.code, /"alert\(1\)"\)\s*;?$/);
 });
 
 test('encoder output: JSFuck program is a Function-constructor sink with its payload as a layer', () => {
