@@ -24,6 +24,43 @@ test('external scripts limit confidence without changing the parse result or inl
   assert.match(broken.verdict.reasons.join(), /external script contents were not analyzed/i);
 });
 
+test('static imports and reexports are listed as unanalyzed dependencies', () => {
+  const source = `
+    import "./setup.js";
+    import client from "@example/client";
+    export { client };
+    export { default as config } from "/config.js";
+    export * from "https://cdn.example.test/helpers.js";
+    export * as setup from "./setup.js";
+  `;
+  const report = analyze(source);
+  assert.equal(report.metadata.parsed, true);
+  assert.equal(report.risk, 'none');
+  assert.equal(report.verdict.confidence, 'medium');
+  assert.match(report.verdict.reasons.join(), /external script contents were not analyzed/i);
+  assert.deepEqual(report.input.externalScripts, ['./setup.js', '@example/client', '/config.js', 'https://cdn.example.test/helpers.js']);
+});
+
+test('inline module dependencies are deduplicated with markup references', () => {
+  const page = '<script src="/setup.js"></script><script type="module">' +
+    'import "/setup.js"; export * from "./helpers.js"; fetch("https://example.test/status");</script>';
+  const report = analyze(page);
+  assert.equal(report.metadata.parsed, true);
+  assert.equal(report.verdict.confidence, 'medium');
+  assert.deepEqual(report.input.externalScripts, ['/setup.js', './helpers.js']);
+  assert.ok(report.findings.some(({ id }) => id === 'network-request'));
+
+  const broken = analyze(`${page}<script>let = (</script>`);
+  assert.equal(broken.verdict.confidence, 'low');
+  assert.deepEqual(broken.input.externalScripts, report.input.externalScripts);
+});
+
+test('dynamic imports, local exports and quoted examples leave static dependency coverage alone', () => {
+  const report = analyze(`export const text = 'import "./example.js"'; import("./dynamic.js");`);
+  assert.deepEqual(report.input.externalScripts, []);
+  assert.equal(report.verdict.confidence, 'high');
+});
+
 test('non-executable script data does not limit confidence as an external script', () => {
   const report = analyze('<script type="application/json" src="/settings.json"></script><script>const ready = true;</script>');
   assert.deepEqual(report.input.externalScripts, []);

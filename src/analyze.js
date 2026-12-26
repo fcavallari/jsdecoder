@@ -196,6 +196,7 @@ export function analyzeSync(given, options = {}, captureDecryptionContext = fals
   // code and actions it observed. All of it is only ever parsed.
   const printedPage = php?.printed.trim() ? extractScripts(php.printed) : undefined;
   const printedScripts = printedPage?.chunks.map((chunk) => ({ code: chunk.code, via: `PHP output, ${chunk.label}` })) ?? [];
+  const externalScripts = new Set([...input.externalScripts, ...(printedPage?.externalScripts ?? [])]);
   let outputIndex = 0;
   for (const item of [...printedScripts, ...(options.observed ?? [])]) {
     outputIndex++;
@@ -245,6 +246,13 @@ export function analyzeSync(given, options = {}, captureDecryptionContext = fals
         : `parse error at line ${error.loc?.line ?? '?'} column ${error.loc?.column ?? '?'}${where}`);
       if (!isLayer) rewritten.push({ chunk, code: chunk.code, parsed: false });
       continue;
+    }
+
+    // Static module dependencies are declared at the top level and their specifiers are literals.
+    for (const node of ast.body) {
+      if (node.type === 'ImportDeclaration' || node.type === 'ExportNamedDeclaration' || node.type === 'ExportAllDeclaration') {
+        if (node.source) externalScripts.add(node.source.value);
+      }
     }
 
     const lax = isLayer || Boolean(chunk.body);
@@ -361,15 +369,14 @@ export function analyzeSync(given, options = {}, captureDecryptionContext = fals
       scripts.push({ start, end: deobfuscatedCode.length, body: Boolean(chunk.body) });
     }
   }
-  const externalScripts = [...new Set([...input.externalScripts, ...(printedPage?.externalScripts ?? [])])];
-  report.input = { kind: input.kind, scripts: input.chunks.length, externalScripts };
+  report.input = { kind: input.kind, scripts: input.chunks.length, externalScripts: [...externalScripts] };
   if (stored) report.input.unwrapped = { rounds: stored.rounds, serialized: stored.serialized, cutAtStart: Boolean(input.cutAtStart), cutAtEnd: Boolean(input.cutAtEnd) };
   report.deobfuscated = { code: deobfuscatedCode, changed: totals.changes > 0 || input.kind !== 'javascript' || Boolean(stored), layers };
   if (scripts.length) report.deobfuscated.scripts = scripts;
 
   // How much of the code the rules could actually read.
   const reasons = [];
-  const omittedExternalScripts = externalScripts.length > 0;
+  const omittedExternalScripts = externalScripts.size > 0;
   if (omittedExternalScripts) reasons.push('External script contents were not analyzed.');
   const encoder = encoderSignature(source);
   if (!parsed) reasons.push('Part of the source could not be parsed, so no rules ran on it.');
