@@ -508,7 +508,8 @@ export function createEvaluator(ast, source, { runsAgain = false } = {}) {
   /** What a name stands for, where `at` (when given) reads it. */
   function identifier(id, depth, at) {
     if (reassigned.has(id)) return UNKNOWN;
-    if (!definitions.has(id)) return lookupGlobal(id);
+    // A declaration without a modeled value can still shadow a built-in.
+    if (!definitions.has(id)) return bindingOf.isBound(at) ? UNKNOWN : lookupGlobal(id);
     const node = soleDefinition(id);
     if (!node) return UNKNOWN;
     if (at && readEarly(at, node)) return UNKNOWN;

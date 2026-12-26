@@ -21,10 +21,19 @@ export function patternIdentifiers(pattern, out = []) {
   return out;
 }
 
-/** Returns key(identifier): the key of the binding an Identifier node refers to, or its bare name. */
+/** Returns key(identifier) for binding identity and key.isBound(identifier) for local declarations. */
 export function bindingKeys(ast) {
-  const scope = (parent, isFunction) => ({ parent, isFunction, names: new Map() });
-  const program = scope(null, true);
+  const scope = (parent, isFunction, strict = parent?.strict) => ({ parent, isFunction, strict, names: new Map() });
+  const hasUseStrict = (body) => {
+    for (const statement of body) {
+      if (statement.directive === 'use strict') return true;
+      if (statement.directive === undefined) return false;
+    }
+    return false;
+  };
+  // Plain JavaScript is parsed module-first even when meant to run as a classic script.
+  const program = scope(null, true, hasUseStrict(ast.body) || ast.body.some((node) =>
+    node.type === 'ImportDeclaration' || node.type.startsWith('Export')));
   const bindings = [];
   const occurrences = []; // [identifier, scope it is read or declared in]
   const functionBodies = new WeakSet();
@@ -49,11 +58,17 @@ export function bindingKeys(ast) {
     }
   };
   const enterFunction = (node, outer) => {
-    const inner = scope(outer, true);
+    const block = node.body.type === 'BlockStatement';
+    const strict = outer.strict || (block && hasUseStrict(node.body.body));
+    const inner = scope(outer, true, strict);
     for (const param of node.params) declarePattern(inner, param);
     pushAll(node.params, inner);
-    if (node.body.type === 'BlockStatement') functionBodies.add(node.body);
-    push(node.body, inner);
+    if (block) functionBodies.add(node.body);
+    // A parameter initializer can see the outer scope, but cannot see declarations in the body.
+    const body = node.params.some((param) => param.type !== 'Identifier') ? scope(inner, true) : inner;
+    // A body var that redeclares a parameter starts with that parameter's value.
+    if (body !== inner) body.names = new Map(inner.names);
+    push(node.body, body);
   };
 
   while (stack.length) {
@@ -68,9 +83,13 @@ export function bindingKeys(ast) {
         break;
       }
       case 'FunctionDeclaration':
-        // In a script a function declared in a block is also assigned to the enclosing function's variable,
+        // In a sloppy script a function declared in a block is also assigned to the enclosing function's variable,
         // so it is read as that one variable: two blocks that each declare it make it not a constant.
-        if (node.id) { declare(functionScope(current), node.id); push(node.id, current); }
+        if (node.id) {
+          const target = current.strict || node.async || node.generator ? current : functionScope(current);
+          declare(target, node.id);
+          push(node.id, current);
+        }
         enterFunction(node, current);
         break;
       case 'FunctionExpression': {
@@ -82,14 +101,16 @@ export function bindingKeys(ast) {
       case 'ArrowFunctionExpression':
         enterFunction(node, current);
         break;
-      case 'ClassDeclaration':
+      case 'ClassDeclaration': {
         if (node.id) { declare(current, node.id); push(node.id, current); }
-        push(node.superClass, current);
-        push(node.body, current);
+        const inner = scope(current, false, true);
+        push(node.superClass, inner);
+        push(node.body, inner);
         break;
+      }
       case 'ClassExpression': {
-        let inner = current;
-        if (node.id) { inner = scope(current, false); declare(inner, node.id); push(node.id, inner); }
+        const inner = scope(current, false, true);
+        if (node.id) { declare(inner, node.id); push(node.id, inner); }
         push(node.superClass, inner);
         push(node.body, inner);
         break;
@@ -162,5 +183,7 @@ export function bindingKeys(ast) {
     const shared = (counts.get(binding.name) ?? 0) > 1 || unboundNames.has(binding.name);
     binding.key = binding.scope === program || !shared ? binding.name : `${binding.name}@${binding.start}`;
   }
-  return (identifier) => resolved.get(identifier)?.key ?? identifier.name;
+  const key = (identifier) => resolved.get(identifier)?.key ?? identifier.name;
+  key.isBound = (identifier) => Boolean(resolved.get(identifier));
+  return key;
 }

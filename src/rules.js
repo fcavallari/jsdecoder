@@ -68,15 +68,16 @@ const entropy = (value) => {
 };
 
 /** Shared syntax helpers bound to one evaluator, so computed and folded names read like plain ones. */
-export function createHelpers(evaluator) {
+export function createHelpers(evaluator, bindingKey) {
   const property = (node) => (node?.type !== 'MemberExpression' ? undefined
     : node.computed ? (typeof node.property?.value === 'string' ? node.property.value : evaluator.string(node.property)) : name(node.property));
   const globalObject = (node) => ['window', 'globalThis', 'self', 'top', 'parent', 'frames'].includes(name(node));
   // Uses of another name for the document: var d = document, or the parameter of a function called
   // on the spot with it. Filled once the names in scope are known, before any rule is applied.
   const documentAliases = new WeakSet();
-  const browserObject = (node, target) => name(node) === target || (property(node) === target && globalObject(node.object)) ||
-    (target === 'document' && documentAliases.has(node));
+  const browserObject = (node, target) => name(node) === target || (property(node) === target && globalObject(node.object));
+  const documentObject = (node) => documentAliases.has(node) || (name(node) === 'document' && !bindingKey.isBound(node)) ||
+    (property(node) === 'document' && globalObject(node.object) && !bindingKey.isBound(node.object));
   const isCall = (node, target) => node?.type === 'CallExpression' && name(node.callee) === target;
   const isNew = (node, target) => node?.type === 'NewExpression' &&
     (name(node.callee) === target || (property(node.callee) === target && globalObject(node.callee.object)));
@@ -108,7 +109,7 @@ export function createHelpers(evaluator) {
     if (node?.type === 'TemplateLiteral') return node.quasis[0].value.cooked ?? undefined;
     return undefined;
   };
-  return { property, globalObject, browserObject, isCall, isNew, stringPieces, prefix, documentAliases };
+  return { property, globalObject, browserObject, documentObject, isCall, isNew, stringPieces, prefix, documentAliases };
 }
 
 /**
@@ -116,9 +117,9 @@ export function createHelpers(evaluator) {
  * only came to light through decoding.
  */
 export function collectFindings(ast, source, evaluator, locate, options = {}) {
-  const helpers = createHelpers(evaluator);
-  const { property, globalObject, browserObject, isCall, isNew, stringPieces, documentAliases } = helpers;
   const bindingKey = bindingKeys(ast);
+  const helpers = createHelpers(evaluator, bindingKey);
+  const { property, globalObject, browserObject, documentObject, isCall, isNew, stringPieces, documentAliases } = helpers;
   const found = new Map();
   const layers = [];
   const stats = { calls: 0, opaqueCalls: 0, tableCalls: 0, unreadDynamicCode: false, identifiers: new Set(), hexIdentifiers: new Set() };
@@ -145,7 +146,6 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
     if (occurrences.length < MAX_OCCURRENCES) occurrences.push(occurrence);
   };
 
-  const documentObject = (node) => browserObject(node, 'document');
   // With the chain of enclosing nodes, a second name for the document counts too: var d = document, or
   // the parameter of a function called on the spot with it, which is how packed loaders receive it.
   const scriptCreation = (node, ancestors) => node?.type === 'CallExpression' &&
@@ -219,7 +219,7 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
   const bind = (scope, identifier, value) => {
     if (!name(identifier)) return;
     if (!bindings.has(scope)) bindings.set(scope, new Map());
-    bindings.get(scope).set(identifier.name, { value, start: identifier.start });
+    bindings.get(scope).set(identifier.name, { value, identifier });
   };
   const scopeOf = (ancestors, blockScoped) => [...ancestors].reverse().find((node) =>
     (blockScoped ? isScope(node) : isExecutionScope(node)));
@@ -235,11 +235,13 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
     if (!identifier) return false;
     const resolved = resolveBinding(identifier, ancestors);
     if (!resolved?.binding.value?.[kind]) return false;
+    if (kind === 'document' && bindingKey(node) !== bindingKey(resolved.binding.identifier)) return false;
     const changes = firstReassignment.get(resolved.scope)?.get(identifier);
     return !ancestors.filter(isExecutionScope).some((scope) => (changes?.get(scope) ?? Infinity) < node.start);
   };
   const assignmentsTo = new Map();
   const assignmentsByScope = new Map();
+  const functionBindings = new Set();
   let aliasesDocument = false;
   // (function (d) { ... })(document): the parameter is the document inside the function.
   const bindParameters = (node, _state, ancestors) => {
@@ -247,7 +249,7 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
     const immediate = call?.type === 'CallExpression' && call.callee === node;
     node.params.forEach((param, index) => {
       const argument = immediate ? call.arguments[index] : undefined;
-      const isDocument = Boolean(argument) && documentObject(argument);
+      const isDocument = param.type === 'Identifier' && !functionBindings.has(bindingKey(param)) && documentObject(argument);
       const text = argument ? evaluator.string(argument) : undefined;
       if (isDocument) aliasesDocument = true;
       bind(node, param, isDocument || text !== undefined ? { document: isDocument, text } : false);
@@ -343,14 +345,17 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
       if (!assignmentsTo.has(assignment.identifier)) assignmentsTo.set(assignment.identifier, []);
       assignmentsTo.get(assignment.identifier).push(assignment);
     },
-    FunctionDeclaration(node) { for (const param of node.params) bind(node, param, false); },
+    FunctionDeclaration(node) {
+      if (node.id) functionBindings.add(bindingKey(node.id));
+      for (const param of node.params) bind(node, param, false);
+    },
     FunctionExpression: bindParameters,
     ArrowFunctionExpression: bindParameters,
   });
 
   for (const assignment of assignments) {
     const resolved = resolveBinding(assignment.identifier, assignment.ancestors);
-    if (!resolved || assignment.start <= resolved.binding.start) continue;
+    if (!resolved || assignment.start <= resolved.binding.identifier.start) continue;
     if (!firstReassignment.has(resolved.scope)) firstReassignment.set(resolved.scope, new Map());
     const byName = firstReassignment.get(resolved.scope);
     if (!byName.has(assignment.identifier)) byName.set(assignment.identifier, new Map());
@@ -359,7 +364,7 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
     byExecutionScope.set(executionScope, Math.min(byExecutionScope.get(executionScope) ?? Infinity, assignment.start));
   }
   if (aliasesDocument) {
-    ancestor(ast, { Identifier(node, _state, ancestors) { if (node.name !== 'document' && boundDocument(node, ancestors)) documentAliases.add(node); } });
+    ancestor(ast, { Identifier(node, _state, ancestors) { if (boundDocument(node, ancestors)) documentAliases.add(node); } });
   }
 
   const recordSink = (node) => {
