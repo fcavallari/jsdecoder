@@ -200,6 +200,7 @@ export function createEvaluator(ast, source, { runsAgain = false } = {}) {
   let steps = 0;
   let bytes = 0;
   const definitions = new Map(); // name -> { nodes: [value nodes], unstable: boolean }
+  const destructuredAliases = new Map(); // binding -> property and its declaration, for browser loader recognition
   const functions = new Map(); // name -> function node
   const stringArrays = new Map(); // array function or variable name -> { items, rotation, node }
   const accessors = new Map(); // function node -> { array, offset, encoding }
@@ -210,10 +211,21 @@ export function createEvaluator(ast, source, { runsAgain = false } = {}) {
   const stats = { accessorCalls: 0, unresolvedAccessorCalls: 0, unreadArrays: 0, exhausted: false, plumbingKept: false };
 
   const define = (id, node) => {
+    destructuredAliases.delete(id);
     if (!definitions.has(id)) definitions.set(id, { nodes: [], unstable: false });
     if (node) definitions.get(id).nodes.push(node); else definitions.get(id).unstable = true;
   };
   const unstable = (pattern) => { const names = []; patternNames(pattern, names, name); for (const id of names) define(id, null); };
+  const defineDestructuring = (declaration) => {
+    for (const property of declaration.id.properties) {
+      const target = property.value ?? property.argument;
+      const id = name(property.value);
+      const singleDefinition = id !== undefined && !definitions.has(id);
+      // Keep these bindings unknown to constant folding.
+      unstable(target);
+      if (singleDefinition) destructuredAliases.set(id, { property, declaration });
+    }
+  };
 
   // A name stops being a constant once the script changes what it holds without assigning to it: a write
   // through a member (a[0] = x, window.a = x), an in-place array method, or handing the array to a
@@ -257,6 +269,7 @@ export function createEvaluator(ast, source, { runsAgain = false } = {}) {
         // A second name for the same array: a change made through either shows through both.
         if (node.init?.type === 'Identifier') handedOver.add(name(node.init));
         if (node.id.type === 'Identifier') { if (node.init) define(name(node.id), node.init); else define(name(node.id), undefined); }
+        else if (node.init && node.id.type === 'ObjectPattern') defineDestructuring(node);
         else unstable(node.id);
         break;
       case 'FunctionDeclaration':
@@ -513,18 +526,30 @@ export function createEvaluator(ast, source, { runsAgain = false } = {}) {
   }
 
   // Resolve browser globals and aliases for the rules without adding new foldable values.
-  function isBrowserObject(node, matches, depth = 0) {
-    if (!node || depth >= 16) return false;
-    if (node.type === 'ChainExpression') return isBrowserObject(node.expression, matches, depth + 1);
-    if (node.type === 'MemberExpression') {
-      const key = node.computed ? evaluate(node.property) : name(node.property);
-      return matches(key) && evaluate(node.object)?.t === 'global';
+  const isGlobalObject = (node) => evaluate(node)?.t === 'global';
+  function isBrowserObject(node, matches, { receiver = isGlobalObject, destructure = false, bare = true } = {}) {
+    for (let depth = 0; node && depth < 16; depth++) {
+      if (node.type === 'ChainExpression') { node = node.expression; continue; }
+      if (node.type === 'MemberExpression') {
+        const key = node.computed ? evaluate(node.property) : name(node.property);
+        return matches(key) && receiver(node.object);
+      }
+      if (node.type !== 'Identifier') return false;
+      const id = name(node);
+      if (!definitions.has(id)) return bare && matches(node.name) && !bindingOf.isBound(node);
+      const alias = destructure && destructuredAliases.get(id);
+      if (alias) {
+        const { property, declaration } = alias;
+        if (reassigned.has(id) || (node.start >= declaration.start && node.end <= declaration.end) ||
+            readEarly(node, declaration.init)) return false;
+        const key = property.computed ? evaluate(property.key) : property.key.name ?? property.key.value;
+        return matches(key) && receiver(declaration.init);
+      }
+      node = definitionAt(node);
     }
-    if (node.type !== 'Identifier') return false;
-    const id = name(node);
-    if (!definitions.has(id)) return matches(node.name) && !bindingOf.isBound(node);
-    return isBrowserObject(definitionAt(node), matches, depth + 1);
+    return false;
   }
+  const isNavigator = (node) => isBrowserObject(node, (key) => key === 'navigator');
 
   /** What a name stands for, where `at` (when given) reads it. */
   function identifier(id, depth, at) {
@@ -1233,12 +1258,15 @@ export function createEvaluator(ast, source, { runsAgain = false } = {}) {
   const value = (node) => evaluate(node);
   return {
     value,
-    isGlobalObject(node) { return value(node)?.t === 'global'; },
-    isNavigator(node) { return isBrowserObject(node, (key) => key === 'navigator'); },
+    isGlobalObject,
+    isNavigator,
     isBrowserStorage(node) { return isBrowserObject(node, (key) => key === 'localStorage' || key === 'sessionStorage'); },
-    isWorkerConstructor(node) { return isBrowserObject(node, (key) => key === 'Worker' || key === 'SharedWorker'); },
+    isWorkerConstructor(node) { return isBrowserObject(node, (key) => key === 'Worker' || key === 'SharedWorker', { destructure: true }); },
+    isServiceWorkerContainer(node) {
+      return isBrowserObject(node, (key) => key === 'serviceWorker', { destructure: true, bare: false, receiver: isNavigator });
+    },
     isURLConstructor(node) { return isBrowserObject(node, (key) => key === 'URL'); },
-    isImportScripts(node) { return isBrowserObject(node, (key) => key === 'importScripts'); },
+    isImportScripts(node) { return isBrowserObject(node, (key) => key === 'importScripts', { destructure: true }); },
     isBrowserGlobal(node, target) { return isBrowserObject(node, (key) => key === target); },
     /** Source expressions that still need inspecting after recognizing the intrinsic wrapper. */
     conversionInputs(node) { return node.type === 'CallExpression' && value(node) !== UNKNOWN ? conversionInputs.get(node) : undefined; },

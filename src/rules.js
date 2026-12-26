@@ -580,8 +580,7 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
         if (hiddenAddress(node.arguments[0])) add('hidden-redirect', node);
       }
       if (method === 'open' && globalObject(callee.object) && node.arguments.length) targeted(node, ancestors);
-      if (method === 'register' && node.arguments.length && definitionMatching(callee.object,
-        (target) => property(target) === 'serviceWorker' && evaluator.isNavigator(target.object))) {
+      if (method === 'register' && node.arguments.length && evaluator.isServiceWorkerContainer(callee.object)) {
         if (recordExternalScript(scriptSpecifier(node.arguments[0])) === undefined) unresolvedWorkerScripts = true;
       }
       if (method === 'setAttribute' && node.arguments.length >= 2) {

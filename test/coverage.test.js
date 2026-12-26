@@ -168,6 +168,69 @@ test('browser Service Worker registration contributes known and unknown destinat
   assert.ok(report.verdict.reasons.some((reason) => /Service Worker destination could not be resolved/i.test(reason)));
 });
 
+test('stable one-level browser loader destructuring preserves destinations', () => {
+  const report = analyze(`
+    const root = globalThis;
+    const { ['Wor' + 'ker']: Start, SharedWorker } = root;
+    const launch = Start;
+    new launch('./worker.js');
+    new SharedWorker('./shared.js');
+    const { importScripts: load } = self;
+    load('./helper.js', helperPath);
+    const browser = window.navigator;
+    const { serviceWorker: service } = browser;
+    const registration = service;
+    registration.register(new URL('./sw.js', import.meta.url));
+    registration.register(workerPath);
+  `);
+  assert.deepEqual(report.input.externalScripts, ['./worker.js', './shared.js', './helper.js', './sw.js']);
+  assert.equal(report.input.unresolvedWorkerScripts, true);
+  assert.equal(report.input.unresolvedImportScripts, true);
+  assert.equal(report.verdict.confidence, 'medium');
+});
+
+test('loader destructuring requires a stable binding from a browser receiver', () => {
+  const report = analyze(`
+    new Before('./early.js');
+    const { Worker: Before } = globalThis;
+    function local(globalThis, self, navigator) {
+      const { Worker } = globalThis;
+      const { importScripts: load } = self;
+      const { serviceWorker } = navigator;
+      new Worker(path);
+      load(path);
+      serviceWorker.register(path);
+    }
+    const mock = { Worker: class {}, serviceWorker: { register() {} } };
+    const { Worker: Local, serviceWorker } = mock;
+    new Local(path);
+    serviceWorker.register(path);
+    let { Worker: Changed } = self;
+    Changed = Local;
+    new Changed(path);
+    let { importScripts: load } = self;
+    ({ load } = mock);
+    load(path);
+    const { SharedWorker: Default = Local } = self;
+    new Default(path);
+    const { ...Rest } = self;
+    new Rest(path);
+    const { serviceWorker: { register } } = navigator;
+    register(path);
+  `);
+  assert.deepEqual(report.input.externalScripts, []);
+  assert.equal(report.input.unresolvedWorkerScripts, undefined);
+  assert.equal(report.input.unresolvedImportScripts, undefined);
+  assert.equal(report.verdict.confidence, 'high');
+});
+
+test('an unknown destination through a destructured worker alias limits coverage', () => {
+  const report = analyze(`const { SharedWorker: Share } = self; new Share(workerPath);`);
+  assert.deepEqual(report.input.externalScripts, []);
+  assert.equal(report.input.unresolvedWorkerScripts, true);
+  assert.equal(report.verdict.confidence, 'medium');
+});
+
 test('scripts with DOM insertion evidence contribute destinations from src properties and attributes', () => {
   const report = analyze(`
     const one = document.createElement('script');
