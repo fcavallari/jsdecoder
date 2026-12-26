@@ -128,7 +128,7 @@ export function createHelpers(evaluator, bindingKey) {
     if (node?.type === 'TemplateLiteral') return node.quasis[0].value.cooked ?? undefined;
     return undefined;
   };
-  return { property, globalObject, browserObject, documentObject, isLocationCall, isLocationWrite, isSendBeacon, isClipboardRead, isCall, isNew, stringPieces, prefix, documentAliases };
+  return { property, globalObject, browserObject, documentObject, isLocationCall, isLocationWrite, isSendBeacon, clipboardObject, isClipboardRead, isCall, isNew, stringPieces, prefix, documentAliases };
 }
 
 /**
@@ -138,7 +138,7 @@ export function createHelpers(evaluator, bindingKey) {
 export function collectFindings(ast, source, evaluator, locate, options = {}) {
   const bindingKey = bindingKeys(ast);
   const helpers = createHelpers(evaluator, bindingKey);
-  const { property, globalObject, browserObject, documentObject, isLocationCall, isLocationWrite, isSendBeacon, isClipboardRead, isCall, isNew, stringPieces, documentAliases } = helpers;
+  const { property, globalObject, browserObject, documentObject, isLocationCall, isLocationWrite, isSendBeacon, clipboardObject, isClipboardRead, isCall, isNew, stringPieces, documentAliases } = helpers;
   const found = new Map();
   const layers = [];
   const externalScriptTargets = new Set();
@@ -538,7 +538,7 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
         if (node.arguments.some((argument) => blobUrl(argument))) add('blob-code-execution', node);
       }
       if (isClipboardRead(callee)) add('clipboard-access', node);
-      if ((method === 'writeText' && property(callee.object) === 'clipboard') || (method === 'setData' && property(callee.object) === 'clipboardData')) {
+      if ((method === 'writeText' && clipboardObject(callee.object)) || (method === 'setData' && property(callee.object) === 'clipboardData')) {
         clipboardWrite ??= node;
         if (WALLET_ADDRESS.test(stringPieces(node.arguments.at(-1)).join(' '))) add('clipboard-hijack', node);
       }
