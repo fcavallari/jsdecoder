@@ -3,7 +3,8 @@
 // The analysis tracks lexical bindings within one script. Any assignment of tainted data marks the
 // binding throughout that script. Findings require an absolute URL, or an unresolved destination
 // for cookies, keystrokes and clipboard text.
-import { full } from 'acorn-walk';
+import { full, fullAncestor } from 'acorn-walk';
+import { UNKNOWN } from './fold.js';
 import { patternIdentifiers } from './scope.js';
 
 const KEY_EVENTS = new Set(['keydown', 'keyup', 'keypress']);
@@ -48,6 +49,60 @@ export function collectFlows(ast, evaluator, helpers, bindingOf) {
   const fetchParameters = new Set(); // an anonymous inline call passes the browser API to `fetch`
   const writes = new Map();
   const flows = [];
+  const records = new WeakMap();
+  const uncertainRecords = new WeakSet();
+
+  const opaqueProducer = (node) => {
+    const expression = node.type === 'ChainExpression' ? node.expression : node;
+    return ['CallExpression', 'NewExpression', 'AwaitExpression'].includes(expression.type) && evaluator.value(node) === UNKNOWN;
+  };
+  const isRecord = (node) => {
+    if (node?.type !== 'ObjectExpression') return false;
+    let ownValue = false;
+    for (const entry of node.properties) {
+      if (entry.type !== 'Property' || entry.kind !== 'init') return false;
+      const key = (entry.computed ? undefined : name(entry.key)) ?? entry.key.value;
+      if (key === undefined || key === '__proto__') return false;
+      if (key === 'value') {
+        // An opaque producer can return form data that the taint pass cannot follow.
+        if (given(entry.value).some(opaqueProducer)) return false;
+        ownValue = true;
+      }
+    }
+    return ownValue;
+  };
+  const recordOrigin = (node) => {
+    if (!node) return undefined;
+    if (records.has(node)) return records.get(node);
+    const aliases = new Set();
+    let current = node;
+    while (current?.type === 'Identifier' && bindingOf.isBound(current) && !records.has(current) && !aliases.has(current)) {
+      aliases.add(current);
+      current = evaluator.definitionAt(current);
+    }
+    const origin = records.has(current) ? records.get(current) : isRecord(current) ? current : undefined;
+    if (current) records.set(current, origin);
+    for (const alias of aliases) records.set(alias, origin);
+    return origin;
+  };
+  const markUncertain = (node) => {
+    const origin = recordOrigin(node);
+    if (origin) uncertainRecords.add(origin);
+  };
+  const isMemberRead = (node, ancestors) => {
+    const member = ancestors.at(-2);
+    if (member?.type !== 'MemberExpression' || member.object !== node) return false;
+    const chain = ancestors.at(-3)?.type === 'ChainExpression';
+    const access = chain ? ancestors.at(-3) : member;
+    const parent = ancestors.at(chain ? -4 : -3);
+    const outer = ancestors.at(chain ? -5 : -4);
+    if (parent?.type === 'AssignmentExpression' || parent?.type === 'AssignmentPattern' ||
+        parent?.type === 'ForInStatement' || parent?.type === 'ForOfStatement') return parent.left !== access;
+    if (parent?.type === 'UpdateExpression' || (parent?.type === 'UnaryExpression' && parent.operator === 'delete')) return false;
+    if (parent?.type === 'CallExpression' || parent?.type === 'NewExpression') return parent.callee !== access;
+    if (parent?.type === 'Property' && outer?.type === 'ObjectPattern') return false;
+    return !['ArrayPattern', 'ObjectPattern', 'RestElement', 'TaggedTemplateExpression'].includes(parent?.type);
+  };
 
   const destination = (node) => {
     const text = node ? prefix(node) : undefined;
@@ -66,7 +121,10 @@ export function collectFlows(ast, evaluator, helpers, bindingOf) {
       const key = property(node);
       if (key === 'cookie' && documentObject(node.object)) return 'cookie';
       if (browserObject(node, 'localStorage') || browserObject(node, 'sessionStorage')) return 'storage';
-      if (key === 'value') return 'form';
+      if (key === 'value') {
+        const record = recordOrigin(node.object);
+        if (!record || uncertainRecords.has(record)) return 'form';
+      }
       if (KEY_PROPERTIES.has(key) && keyParams.has(keyOf(node.object))) return 'keys';
     }
     if (node.type === 'CallExpression') {
@@ -108,7 +166,19 @@ export function collectFlows(ast, evaluator, helpers, bindingOf) {
     }
   };
 
-  full(ast, (node) => {
+  fullAncestor(ast, (node, _state, ancestors) => {
+    // A record must stay within member reads and aliases with a single stable definition.
+    if (node.type === 'Identifier' || node.type === 'ObjectExpression') {
+      const parent = ancestors.at(-2);
+      const memberRead = isMemberRead(node, ancestors);
+      const declarator = parent?.type === 'VariableDeclarator';
+      const localAlias = declarator && parent.init === node && ancestors.at(-4)?.type !== 'ExportNamedDeclaration' &&
+        evaluator.definitionAt(parent.id, null) === node;
+      if (!memberRead && !localAlias && !(declarator && parent.id === node)) markUncertain(node);
+    }
+    if (node.type === 'ExportNamedDeclaration' && !node.source) {
+      for (const specifier of node.specifiers) markUncertain(specifier.local);
+    }
     if (node.type === 'CallExpression' && property(node.callee) === 'addEventListener' &&
         KEY_EVENTS.has(evaluator.string(node.arguments[0]))) {
       const listener = evaluator.functionNode(node.arguments[1]);
