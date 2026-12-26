@@ -16,7 +16,7 @@ import { decryptEmbeddedStrings } from './decrypt.js';
 const MAX_LAYER_DEPTH = 5;
 const MAX_LAYERS = 40;
 const MAX_LAYER_BYTES = 1024 * 1024;
-const MAX_DYNAMIC_IMPORT_CHARS = 1024 * 1024;
+const MAX_RESOLVED_SCRIPT_CHARS = 1024 * 1024;
 const MAX_LAYER_ORIGINS = 1000;
 const MAX_OCCURRENCES = 50;
 const MAX_UNFLATTEN_ROUNDS = 6;
@@ -254,7 +254,7 @@ export function analyzeSync(given, options = {}, captureDecryptionContext = fals
   const printedPage = php?.printed.trim() ? extractScripts(php.printed) : undefined;
   const printedScripts = printedPage?.chunks.map((chunk) => ({ code: chunk.code, via: `PHP output, ${chunk.label}` })) ?? [];
   const externalScripts = new Set([...input.externalScripts, ...(printedPage?.externalScripts ?? [])]);
-  let remainingImportChars = MAX_DYNAMIC_IMPORT_CHARS;
+  let remainingScriptChars = MAX_RESOLVED_SCRIPT_CHARS;
   let outputIndex = 0;
   for (const item of [...printedScripts, ...(options.observed ?? [])]) {
     outputIndex++;
@@ -341,13 +341,13 @@ export function analyzeSync(given, options = {}, captureDecryptionContext = fals
         return { ...anchor, approximate: true, site: { pass, start: node.start, end: node.end } };
       };
       const result = collectFindings(tree, code, evaluator, locateFinding, { concealed });
-      for (const target of result.dynamicImports) {
+      for (const target of result.externalScriptTargets) {
         if (externalScripts.has(target)) continue;
-        if (target.length > remainingImportChars) {
+        if (target.length > remainingScriptChars) {
           totals.externalScriptsTruncated = true;
           continue;
         }
-        remainingImportChars -= target.length;
+        remainingScriptChars -= target.length;
         externalScripts.add(target);
       }
       if (exfiltration && !result.findings.some(({ id }) => id === 'data-exfiltration')) exfiltration.latest = [];
@@ -482,7 +482,7 @@ export function analyzeSync(given, options = {}, captureDecryptionContext = fals
   const reasons = [];
   const omittedExternalScripts = externalScripts.size > 0 || totals.externalScriptsTruncated;
   if (omittedExternalScripts) reasons.push('External script contents were not analyzed.');
-  if (totals.externalScriptsTruncated) reasons.push('The resolved import specifier limit was reached. Some references could not be added to the external script list.');
+  if (totals.externalScriptsTruncated) reasons.push('The resolved script specifier limit was reached. Some references could not be added to the external script list.');
   const encoder = encoderSignature(source);
   if (!parsed) reasons.push('Part of the source could not be parsed, so no rules ran on it.');
   let opaque = false;

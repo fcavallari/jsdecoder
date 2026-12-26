@@ -123,7 +123,12 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
   const { property, globalObject, browserObject, documentObject, isSendBeacon, isCall, isNew, stringPieces, documentAliases } = helpers;
   const found = new Map();
   const layers = [];
-  const dynamicImports = new Set();
+  const externalScriptTargets = new Set();
+  const recordExternalScript = (expression) => {
+    const target = evaluator.string(expression);
+    if (target !== undefined) externalScriptTargets.add(target);
+    return target;
+  };
   const stats = { calls: 0, opaqueCalls: 0, tableCalls: 0, unreadDynamicCode: false, identifiers: new Set(), hexIdentifiers: new Set() };
   const bindings = new WeakMap();
   const assignments = [];
@@ -395,12 +400,12 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
       if (isNew(node, 'RTCPeerConnection')) add('webrtc', node);
       if (isNew(node, 'XMLHttpRequest')) add('network-request', node);
       recordSink(node);
+      if (evaluator.isWorkerConstructor(node.callee)) recordExternalScript(node.arguments[0]);
       if ((isNew(node, 'Worker') || isNew(node, 'SharedWorker')) && blobUrl(node.arguments[0])) add('blob-code-execution', node);
       if (isNew(node, 'AudioContext') || isNew(node, 'OfflineAudioContext')) fingerprint('audio', node);
     },
     ImportExpression(node) {
-      const target = evaluator.string(node.source);
-      if (target !== undefined) dynamicImports.add(target);
+      const target = recordExternalScript(node.source);
       if (blobUrl(node.source)) add('blob-code-execution', node);
       else if (target !== undefined && /^(https?:)?\/\//i.test(target.trim())) add('remote-import', node);
     },
@@ -581,5 +586,5 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
     add('checkout-review', paymentNumber, 'Payment field labels and sensitive browser data in one script.');
   }
   const findings = [...found.values()];
-  return { findings, layers, dynamicImports, stats: { unresolvedCode: Boolean(stats.unresolvedCode), unreadDynamicCode: stats.unreadDynamicCode, calls: stats.calls, opaqueCalls: stats.opaqueCalls, tableCalls: stats.tableCalls, identifiers: stats.identifiers.size, hexIdentifiers: stats.hexIdentifiers.size } };
+  return { findings, layers, externalScriptTargets, stats: { unresolvedCode: Boolean(stats.unresolvedCode), unreadDynamicCode: stats.unreadDynamicCode, calls: stats.calls, opaqueCalls: stats.opaqueCalls, tableCalls: stats.tableCalls, identifiers: stats.identifiers.size, hexIdentifiers: stats.hexIdentifiers.size } };
 }
