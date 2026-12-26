@@ -505,6 +505,13 @@ export function createEvaluator(ast, source, { runsAgain = false } = {}) {
 
   const readEarly = createOrder(ast, name, (id) => !reassigned.has(id) && Boolean(soleDefinition(id)), runsAgain);
 
+  function definitionAt(identifier, read = identifier) {
+    if (identifier?.type !== 'Identifier') return undefined;
+    const id = name(identifier);
+    const definition = reassigned.has(id) ? undefined : soleDefinition(id);
+    return definition && (!read || !readEarly(read, definition)) ? definition : undefined;
+  }
+
   // Resolve the receiver for beacon detection without treating Navigator as a foldable value.
   function isNavigator(node, depth = 0) {
     if (!node || depth >= 16) return false;
@@ -516,9 +523,7 @@ export function createEvaluator(ast, source, { runsAgain = false } = {}) {
     if (node.type !== 'Identifier') return false;
     const id = name(node);
     if (!definitions.has(id)) return node.name === 'navigator' && !bindingOf.isBound(node);
-    if (reassigned.has(id)) return false;
-    const definition = soleDefinition(id);
-    return Boolean(definition && !readEarly(node, definition) && isNavigator(definition, depth + 1));
+    return isNavigator(definitionAt(node), depth + 1);
   }
 
   /** What a name stands for, where `at` (when given) reads it. */
@@ -1239,6 +1244,7 @@ export function createEvaluator(ast, source, { runsAgain = false } = {}) {
     functionNode(node) { if (isFunction(node)) return node; const result = value(node); return isObject(result) && result.t === 'fn' ? result.node : undefined; },
     /** The single expression the variable an Identifier node refers to is ever given, when it has exactly one. */
     definitionOf(identifier) { return identifier?.type === 'Identifier' ? soleDefinition(name(identifier)) : undefined; },
+    definitionAt,
     isAccessor(node) { const fn = this.functionNode(node); return Boolean(fn && accessors.has(fn)); },
     plumbing,
     /** Whether the value of a declaration is plumbing that goes once every lookup is resolved. */
