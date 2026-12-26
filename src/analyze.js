@@ -23,6 +23,62 @@ const SEVERITIES = ['critical', 'high', 'medium', 'low'];
 // Internal extraction state stays out of the public, JSON-serializable report.
 const decryptionContexts = new WeakMap();
 
+// Translate a copied character back through one rewrite, or return the edit that emitted it.
+function beforeRewrite(replacements, offset) {
+  if (!replacements?.length) return offset;
+  let low = 0;
+  let high = replacements.length;
+  while (low < high) {
+    const middle = (low + high) >> 1;
+    if (replacements[middle].end <= offset) low = middle + 1;
+    else high = middle;
+  }
+  if (low < replacements.length && offset >= replacements[low].start) return replacements[low];
+  const previous = replacements[low - 1];
+  return previous ? previous.sourceEnd + offset - previous.end : offset;
+}
+
+const UNRESOLVED_DESTINATION = ' → a destination built at run time (';
+
+function refinesDestination(before, after) {
+  const index = before.indexOf(UNRESOLVED_DESTINATION);
+  return index >= 0 && !after.includes(UNRESOLVED_DESTINATION) && after.startsWith(before.slice(0, index) + ' → ') &&
+    after.endsWith(before.slice(index + UNRESOLVED_DESTINATION.length - 1));
+}
+
+function mergeExfiltration(evidence, occurrences, identify, base) {
+  const sites = occurrences.map((occurrence) => {
+    const start = occurrence.site?.start ?? occurrence.start - base;
+    const { key, replaced } = identify(start);
+    return { start, occurrence, key, replaced, previous: evidence.sites.get(key) };
+  });
+  const matched = new Set(sites.map(({ previous }) => previous).filter(Boolean));
+  const priorSites = evidence.latest;
+  evidence.latest = [];
+  for (const { start, key, occurrence, replaced, previous } of sites) {
+    let entry = previous;
+    if (!entry && replaced) {
+      // Generated code may move an existing call. Match only within that edit's input range.
+      const candidates = priorSites.filter(({ start, entry }) =>
+        start >= replaced.sourceStart && start < replaced.sourceEnd && !matched.has(entry));
+      const same = candidates.filter(({ entry }) => entry.detail === occurrence.detail);
+      entry = (same.find(({ entry }) => entry.snippet === occurrence.snippet) ?? same[0])?.entry;
+      if (!entry && candidates.length === 1 && refinesDestination(candidates[0].entry.detail, occurrence.detail)) entry = candidates[0].entry;
+    }
+    if (entry) {
+      if (refinesDestination(entry.detail, occurrence.detail)) entry.detail = occurrence.detail;
+    } else if (evidence.occurrences.length < MAX_OCCURRENCES) {
+      entry = occurrence;
+      evidence.occurrences.push(entry);
+    }
+    if (entry) {
+      matched.add(entry);
+      evidence.sites.set(key, entry);
+      evidence.latest.push({ start, entry });
+    }
+  }
+}
+
 function scoreReport(report, parsed) {
   report.scoreBreakdown = report.findings.map((item) => ({ id: item.id, points: RULES[item.id].points }));
   report.score = Math.min(100, report.scoreBreakdown.reduce((score, item) => score + item.points, 0));
@@ -265,9 +321,10 @@ export function analyzeSync(given, options = {}, captureDecryptionContext = fals
         return undefined;
       }
     };
+    const twin = !isLayer && chunk.pair ? pairs.get(chunk.pair) : undefined;
+    const exfiltration = twin?.found.has('data-exfiltration') ? undefined : { sites: new Map(), occurrences: [], latest: [] };
     // Reads one text: runs the rules on it, folds it, and queues the code it hands to eval and the like.
-    // `known` names findings already reported for the same script, which a second reading must not repeat.
-    const study = (tree, code, pass, known) => {
+    const study = (tree, code, pass, known, identify) => {
       const evaluator = createEvaluator(tree, code, { runsAgain: isLayer || Boolean(chunk.body) });
       const original = pass === 0;
       const exact = original && chunk.exact;
@@ -276,8 +333,20 @@ export function analyzeSync(given, options = {}, captureDecryptionContext = fals
         const end = exact ? chunk.base + node.end : chunk.end;
         return { ...position(start), start, end };
       };
-      const result = collectFindings(tree, code, evaluator, locate, { concealed });
-      for (const finding of result.findings) if (!known?.has(finding.id)) mergeFinding(finding, chunk.layer);
+      const locateFinding = (node, id) => {
+        const anchor = locate(node);
+        if (exact || id !== 'data-exfiltration') return anchor;
+        return { ...anchor, approximate: true, site: { pass, start: node.start, end: node.end } };
+      };
+      const result = collectFindings(tree, code, evaluator, locateFinding, { concealed });
+      if (exfiltration && !result.findings.some(({ id }) => id === 'data-exfiltration')) exfiltration.latest = [];
+      for (const finding of result.findings) {
+        if (finding.id === 'data-exfiltration') {
+          if (!exfiltration) continue;
+          exfiltration.finding ??= finding;
+          mergeExfiltration(exfiltration, finding.evidence.occurrences, identify, chunk.base);
+        } else if (!known?.has(finding.id)) mergeFinding(finding, chunk.layer);
+      }
       for (const { code: payload, node, via } of result.layers) {
         // This is how encoders fetch a global, not a payload worth showing.
         if (/^\s*return\s*[\w$./]+\s*;?\s*$/.test(payload)) continue;
@@ -298,8 +367,8 @@ export function analyzeSync(given, options = {}, captureDecryptionContext = fals
     };
 
     try {
-      const twin = !isLayer && chunk.pair ? pairs.get(chunk.pair) : undefined;
-      const first = study(ast, chunk.code, 0, twin?.found);
+      let identify = (offset) => ({ key: `0:${offset}` });
+      const first = study(ast, chunk.code, 0, twin?.found, identify);
       if (twin) { twin.read = true; for (const finding of first.result.findings) twin.found.add(finding.id); }
       let { result, output, outputTree } = first;
       let tableCalls = result.stats.tableCalls;
@@ -313,9 +382,27 @@ export function analyzeSync(given, options = {}, captureDecryptionContext = fals
           if (!flat.changes) break;
           const flatTree = parseRewrite(flat.code, outputTree);
           if (!flatTree) break;
-          const again = study(flatTree, flat.code, round + 1, known);
+          const before = identify;
+          const { replacements: folded, trimStart = 0 } = output;
+          const { replacements: flattened } = flat;
+          const pass = round + 1;
+          identify = (offset) => {
+            const flatOffset = beforeRewrite(flattened, offset);
+            if (typeof flatOffset === 'number') {
+              const original = beforeRewrite(folded, flatOffset + trimStart);
+              if (typeof original === 'number') return { key: before(original).key };
+              return { key: `${pass}:${offset}`, replaced: original };
+            }
+            const start = beforeRewrite(folded, flatOffset.sourceStart + trimStart);
+            const end = beforeRewrite(folded, flatOffset.sourceEnd + trimStart);
+            return { key: `${pass}:${offset}`, replaced: {
+              sourceStart: typeof start === 'number' ? start : start.sourceStart,
+              sourceEnd: typeof end === 'number' ? end : end.sourceEnd,
+            } };
+          };
+          const again = study(flatTree, flat.code, pass, known, identify);
           for (const finding of again.result.findings) known.add(finding.id);
-          output = { code: again.output.code, changes: output.changes + flat.changes + again.output.changes };
+          output = { ...again.output, changes: output.changes + flat.changes + again.output.changes };
           outputTree = again.outputTree;
           tableCalls = again.result.stats.tableCalls;
           // A sink only the later reading sees may be given code that could not be read.
@@ -349,6 +436,11 @@ export function analyzeSync(given, options = {}, captureDecryptionContext = fals
       totals.aborted = true;
       report.metadata.diagnostics.push('analysis stopped early: the source is nested too deeply');
       if (!isLayer && !rewritten.some((item) => item.chunk === chunk)) rewritten.push({ chunk, code: chunk.code, parsed: false });
+    }
+    if (exfiltration?.finding) {
+      const { finding, occurrences } = exfiltration;
+      mergeFinding({ ...finding, evidence: { ...finding.evidence, occurrences } }, chunk.layer);
+      twin?.found.add(finding.id);
     }
   }
   report.metadata.parsed = parsed;

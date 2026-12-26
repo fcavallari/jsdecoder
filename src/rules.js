@@ -134,7 +134,7 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
   let addressPattern = false;
 
   const add = (id, node, detail) => {
-    const place = locate(node);
+    const place = locate(node, id);
     const snippet = source.slice(node.start, node.end).replace(/\s+/g, ' ').slice(0, 160);
     const occurrence = { ...place, snippet, ...(detail ? { detail } : {}) };
     if (!found.has(id)) {
@@ -142,7 +142,8 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
       found.set(id, { id, severity, title, description, location: { line: place.line, column: place.column }, evidence: { snippet, occurrences: [] } });
     }
     const { occurrences } = found.get(id).evidence;
-    if (occurrences.some((item) => item.start === occurrence.start && item.end === occurrence.end && item.snippet === snippet)) return;
+    if (occurrences.some((item) => item.start === occurrence.start && item.end === occurrence.end && item.snippet === snippet &&
+      item.site?.start === occurrence.site?.start && item.site?.end === occurrence.site?.end)) return;
     if (occurrences.length < MAX_OCCURRENCES) occurrences.push(occurrence);
   };
 

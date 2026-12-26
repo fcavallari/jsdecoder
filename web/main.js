@@ -143,8 +143,9 @@ function renderFindings(report) {
         place.type = 'button';
         place.dataset.start = occurrence.start;
         place.dataset.end = occurrence.end;
-        place.title = 'Select this code in the source';
-        const label = occurrence.layer ? `line ${occurrence.line}, decoded layer` : `line ${occurrence.line}`;
+        place.title = occurrence.approximate ? 'Select the source containing this evidence' : 'Select this code in the source';
+        const line = occurrence.approximate ? `near line ${occurrence.line}, deobfuscated` : `line ${occurrence.line}`;
+        const label = occurrence.layer ? `${line}, decoded layer` : line;
         place.append(el('span', 'num', label), el('code', '', occurrence.snippet));
         const entry = el('li');
         entry.append(place);
