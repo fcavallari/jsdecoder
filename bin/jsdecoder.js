@@ -32,7 +32,7 @@ function coverageFor(report, input) {
   if (input.lossy) reasons.push('invalid_utf8');
   if (report.metadata.parsed !== true) reasons.push('parse_incomplete');
   if (report.input?.unwrapped?.cutAtStart || report.input?.unwrapped?.cutAtEnd) reasons.push('fragment');
-  if (report.input.externalScripts.length) reasons.push('external_scripts_not_analyzed');
+  if (report.input.externalScripts.length || report.input.externalScriptsTruncated) reasons.push('external_scripts_not_analyzed');
   if (report.verdict.confidence !== 'high') reasons.push('limited_confidence');
   return { state: reasons.length ? 'partial' : 'parsed', reasons, observedBytes: input.bytes };
 }

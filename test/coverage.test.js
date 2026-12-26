@@ -55,8 +55,42 @@ test('inline module dependencies are deduplicated with markup references', () =>
   assert.deepEqual(broken.input.externalScripts, report.input.externalScripts);
 });
 
-test('dynamic imports, local exports and quoted examples leave static dependency coverage alone', () => {
-  const report = analyze(`export const text = 'import "./example.js"'; import("./dynamic.js");`);
+test('resolved dynamic imports contribute to external coverage and preserve remote findings', () => {
+  const report = analyze(`
+    import './setup.js';
+    import('./setup.js');
+    import('./literal.js');
+    const folder = './features/';
+    import(folder + 'menu.js');
+    import('https://cdn.example.test/feature.js');
+  `);
+  assert.equal(report.metadata.parsed, true);
+  assert.equal(report.verdict.confidence, 'medium');
+  assert.match(report.verdict.reasons.join(), /external script contents were not analyzed/i);
+  assert.deepEqual(report.input.externalScripts, ['./setup.js', './literal.js', './features/menu.js', 'https://cdn.example.test/feature.js']);
+  assert.ok(report.findings.some(({ id }) => id === 'remote-import'));
+});
+
+test('dynamic imports resolved in a rewritten layer contribute to external coverage', () => {
+  const layer = `const table = { abcde: function(a, b) { return a + b; } };
+    import(table.abcde('./', 'setup.js'));`;
+  const report = analyze(`eval(${JSON.stringify(layer)})`);
+  assert.deepEqual(report.input.externalScripts, ['./setup.js']);
+  assert.match(report.verdict.reasons.join(), /external script contents were not analyzed/i);
+});
+
+test('resolved dynamic import specifiers share a deduplicated report-wide text budget', () => {
+  const scripts = ['one', 'one', 'two', 'three'].map((name) =>
+    `<script>import("./" + "x".repeat(400000) + "/${name}.js");</script>`);
+  const report = analyze(`${scripts.join('')}<script>import("./end.js");</script>`);
+  assert.deepEqual(report.input.externalScripts.map((target) => target.slice(target.lastIndexOf('/') + 1)), ['one.js', 'two.js', 'end.js']);
+  assert.equal(report.input.externalScriptsTruncated, true);
+  assert.equal(report.verdict.confidence, 'medium');
+  assert.match(report.verdict.reasons.join(), /resolved import specifier limit/i);
+});
+
+test('unresolved imports, local exports and quoted examples leave external coverage alone', () => {
+  const report = analyze(`export const text = 'import "./example.js"'; import(modulePath);`);
   assert.deepEqual(report.input.externalScripts, []);
   assert.equal(report.verdict.confidence, 'high');
 });
