@@ -490,6 +490,79 @@ test('iframe srcdoc coverage retains HTML that may apply before a removal', () =
   assert.equal(report.input.unresolvedIframeSrcdoc, true);
 });
 
+test('iframe srcdoc coverage concatenates known markup before and after insertion', () => {
+  const report = analyze(`
+    const frame = document.createElement('iframe');
+    frame.setAttributeNS(null, 'srcdoc', '<script src="./');
+    frame.setAttributeNS('urn:example', 'srcdoc', 'foreign attribute');
+    frame.toggleAttribute('srcdoc', true);
+    frame.srcdoc += 'assembled.js"></script>';
+    document.body.append(frame);
+    frame.srcdoc += '<script src="./later.js"></script>';
+    inspect(frame);
+
+    const cleared = document.createElement('iframe');
+    cleared.srcdoc = '<script src="./removed.js"></script>';
+    cleared.removeAttribute('srcdoc');
+    cleared.srcdoc += '<script src="./fresh.js"></script>';
+    document.body.append(cleared);
+  `);
+  assert.deepEqual(report.input.externalScripts, ['./assembled.js', './later.js', './fresh.js']);
+  assert.equal(report.input.unresolvedIframeSrcdoc, undefined);
+  assert.equal(report.verdict.confidence, 'medium');
+});
+
+test('iframe srcdoc compound coverage respects logical short-circuiting', () => {
+  const report = analyze(`
+    const empty = document.createElement('iframe');
+    empty.srcdoc &&= runtimeMarkup;
+    empty.srcdoc ??= '<script src="./nullish.js"></script>';
+    empty.srcdoc ||= '<script src="./default.js"></script>';
+    empty.srcdoc ||= runtimeMarkup;
+    document.body.append(empty);
+
+    const filled = document.createElement('iframe');
+    filled.srcdoc = '<script src="./old.js"></script>';
+    filled.srcdoc &&= '<script src="./current.js"></script>';
+    filled.srcdoc ??= runtimeMarkup;
+    document.body.append(filled);
+
+    const initiallyUnknown = document.createElement('iframe');
+    initiallyUnknown.srcdoc = runtimeMarkup;
+    initiallyUnknown.srcdoc &&= '<script src="./conditional.js"></script>';
+    initiallyUnknown.srcdoc ||= '<script src="./if-empty.js"></script>';
+    initiallyUnknown.srcdoc += '';
+    document.body.append(initiallyUnknown);
+  `);
+  assert.deepEqual(report.input.externalScripts, ['./default.js', './current.js', './conditional.js', './if-empty.js']);
+  assert.equal(report.input.unresolvedIframeSrcdoc, undefined);
+});
+
+test('iframe srcdoc compound coverage preserves candidate markup when the prior value is uncertain', () => {
+  const report = analyze(`
+    const frame = document.createElement('iframe');
+    frame.srcdoc = '<script src="./possible.js"></script>';
+    configure(frame);
+    frame.srcdoc ||= '<script src="./fallback.js"></script>';
+    document.body.append(frame);
+
+    const overwritten = document.createElement('iframe');
+    overwritten.srcdoc += runtimeMarkup;
+    overwritten.srcdoc = '<script src="./known.js"></script>';
+    document.body.append(overwritten);
+  `);
+  assert.deepEqual(report.input.externalScripts, ['./possible.js', './fallback.js', './known.js']);
+  assert.equal(report.input.unresolvedIframeSrcdoc, true);
+  const replaced = analyze(`
+    const frame = document.createElement('iframe');
+    frame.srcdoc += runtimeMarkup;
+    frame.removeAttributeNS(null, 'srcdoc');
+    document.body.append(frame);
+  `);
+  assert.equal(replaced.input.unresolvedIframeSrcdoc, undefined);
+  assert.equal(replaced.verdict.confidence, 'high');
+});
+
 test('iframe srcdoc coverage requires a real iframe and recognizable insertion', () => {
   const report = analyze(`
     const detached = document.createElement('iframe');
