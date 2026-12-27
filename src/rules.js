@@ -1,12 +1,16 @@
 import { isPrimitive, UNKNOWN } from './fold.js';
 import { ancestor } from 'acorn-walk';
-import { bindingKeys } from './scope.js';
+import { bindingKeys, patternIdentifiers } from './scope.js';
 import { collectFlows } from './flow.js';
 import { cardDataToWrapper } from './card-wrapper.js';
 import { checkoutReplacement } from './checkout-replacement.js';
 import { collectRtcExecution } from './rtc-flow.js';
 import { hostedPaymentReplacement } from './payment-skimmer.js';
 import { isJavaScriptType } from './html.js';
+
+// Nodes that always run the expressions inside them, unlike &&, ?: or an optional chain.
+const UNCONDITIONAL = new Set(['ExpressionStatement', 'VariableDeclaration', 'VariableDeclarator', 'AssignmentExpression',
+  'MemberExpression', 'CallExpression', 'NewExpression', 'UnaryExpression', 'BinaryExpression']);
 
 // Every rule the analyzer can report. `points` feed the score; the page's rule list is generated from this.
 export const RULES = {
@@ -227,12 +231,15 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
   const coverageElementTag = (node) => creationTag(node, undefined,
     (tag) => evaluator.string(tag) ?? evaluator.string(directArgument(tag)));
   const trackedTag = (tag) => tag === 'script' || tag === 'iframe';
-  const elementIdentity = (node, expectedTag) => definitionMatching(node, (source) => {
-    const tag = coverageElementTag(source);
-    return expectedTag ? tag === expectedTag : trackedTag(tag);
-  },
-    (reference) => lateScriptUses.get(reference) ?? directArgument(reference) ?? evaluator.definitionAt(reference));
-  const scriptIdentity = (node) => elementIdentity(node, 'script');
+  const elementIdentity = (node, expectedTag, ancestors) => {
+    const element = definitionMatching(node, (source) => {
+      const tag = coverageElementTag(source);
+      return expectedTag ? tag === expectedTag : trackedTag(tag);
+    }, (reference) => lateScriptUses.get(reference) ?? directArgument(reference) ?? evaluator.definitionAt(reference));
+    if (element || expectedTag === 'iframe') return element;
+    return certainlyAssignedScript(node, ancestors);
+  };
+  const scriptIdentity = (node, ancestors) => elementIdentity(node, 'script', ancestors);
   const elementRecord = (element) => {
     if (!domElements.has(element)) domElements.set(element, { insertions: [], sources: [], types: [], handoffs: [] });
     return domElements.get(element);
@@ -241,6 +248,18 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
     const block = ancestors.at(-3);
     if (ancestors.at(-2)?.type === 'ExpressionStatement' && ['Program', 'BlockStatement'].includes(block?.type)) return block;
     return undefined;
+  };
+  /** The block, or else the innermost sequence, in which an expression runs whatever the conditions around it are. */
+  const alwaysRunsIn = (ancestors) => {
+    let sequence;
+    for (let index = ancestors.length - 2; index >= 0; index--) {
+      const { type, operator, optional } = ancestors[index];
+      if (type === 'Program' || type === 'BlockStatement') return ancestors[index];
+      if (type === 'SequenceExpression') sequence ??= ancestors[index];
+      // (el = document.createElement('script')).type = 'text/javascript', el.src = address
+      else if (optional || (type === 'AssignmentExpression' && operator !== '=') || !UNCONDITIONAL.has(type)) break;
+    }
+    return sequence;
   };
   const recordElementCreation = (node, ancestors) => {
     const declaration = ancestors.at(-2);
@@ -252,7 +271,7 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
   };
   const recordElementProperty = (receiver, key, value, node, ancestors, operator = '=') => {
     if (key !== 'src' && key !== 'type' && key !== 'srcdoc' && key !== undefined) return;
-    const element = elementIdentity(receiver, key === 'srcdoc' ? 'iframe' : 'script');
+    const element = elementIdentity(receiver, key === 'srcdoc' ? 'iframe' : 'script', ancestors);
     if (!element) return;
     const record = elementRecord(element);
     if (key === undefined) record.sourceOrderUncertain = true;
@@ -261,8 +280,8 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
     if (key === 'src' || key === 'srcdoc') record.sources.push({ ...change, operator });
     else record.types.push(change);
   };
-  const markUncertainScriptSource = (receiver) => {
-    const script = scriptIdentity(receiver);
+  const markUncertainScriptSource = (receiver, ancestors) => {
+    const script = scriptIdentity(receiver, ancestors);
     if (script) elementRecord(script).sourceOrderUncertain = true;
   };
   const resolveCompoundSourceChanges = (changes, ordered) => {
@@ -340,7 +359,7 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
     const inserted = insertionArguments(node, method);
     for (const argument of inserted ?? node.arguments) {
       if (!inserted && argument.type !== 'Identifier') continue;
-      const element = elementIdentity(argument);
+      const element = elementIdentity(argument, undefined, ancestors);
       if (element) {
         const record = elementRecord(element);
         (inserted ? record.insertions : record.handoffs).push({ start: node.start, block: statementBlock(ancestors) });
@@ -352,7 +371,10 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
     const direct = nativeCallee(callee);
     const resolved = evaluator.nativeName(callee);
     if (resolved) return resolved;
-    return ['eval', 'Function', 'setTimeout', 'setInterval'].includes(direct) ? direct : undefined;
+    const sinks = ['eval', 'Function', 'setTimeout', 'setInterval'];
+    if (sinks.includes(direct)) return direct;
+    // const { eval: run } = window
+    return direct && bindingKey.isBound(callee) ? sinks.find((sink) => evaluator.isBrowserGlobal(callee, sink)) : undefined;
   };
 
   // A string operand makes the whole + chain a string even when the other side is unknown.
@@ -468,7 +490,7 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
   // point, in the same scope, is one.
   const assignedScript = (node, ancestors) => {
     const identifier = name(node);
-    if (!identifier) return false;
+    if (!identifier || !assignmentsTo.has(identifier)) return undefined;
     // Grouped by scope and in order of position, so that a name reused thousands of times stays cheap.
     if (!assignmentsByScope.has(identifier)) {
       const byScope = new Map();
@@ -484,7 +506,13 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
     let low = 0;
     let high = list.length; // how many of them start before this point
     while (low < high) { const middle = (low + high) >> 1; if (list[middle].start < node.start) low = middle + 1; else high = middle; }
-    return low > 0 && scriptCreation(list[low - 1].right, list[low - 1].ancestors);
+    return low > 0 && scriptCreation(list[low - 1].right, list[low - 1].ancestors) ? list[low - 1] : undefined;
+  };
+  const patternWrites = new Set(); // bindings written by ({ element } = object), which assignments do not list
+  /** The same, when no condition stands between the assignment and this use. */
+  const certainlyAssignedScript = (node, ancestors) => {
+    const assignment = assignedScript(node, ancestors);
+    return assignment?.within && ancestors.includes(assignment.within) && !patternWrites.has(bindingKey(node)) ? assignment.right : undefined;
   };
   const websocketReceiver = (node, ancestors) => isNewBrowser(node, 'WebSocket') || boundSocket(node, ancestors);
   const scriptReceiver = (node, ancestors) => scriptCreation(node, ancestors) || boundScript(node, ancestors) || assignedScript(node, ancestors);
@@ -545,6 +573,13 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
   // A fixed remote address that is not written in the source as given: it took decoding to see it.
   const hiddenAddress = (node) => node?.type === 'Literal' && typeof node.value === 'string' &&
     /^(?:https?:)?\/\/[^/\s]/i.test(node.value) && Boolean(options.concealed?.(node.value));
+  /** script.src = address, or script.setAttribute('src', address). */
+  const scriptAddress = (receiver, address, node, ancestors) => {
+    if (!scriptReceiver(receiver, ancestors)) return;
+    if (address.type !== 'Literal') add(blobUrl(address) ? 'blob-code-execution' : 'script-injection', node);
+    // A fixed address is how ordinary loaders are written, unless it took decoding to see it.
+    else if (hiddenAddress(address)) add('hidden-script-source', node);
+  };
   const fingerprint = (key, node) => { if (!fingerprints.has(key)) fingerprints.set(key, node); };
 
   ancestor(ast, {
@@ -569,8 +604,9 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
     },
     AssignmentExpression(node, _state, ancestors) {
       markURLWrite(node.left);
+      if (node.left.type.endsWith('Pattern')) for (const written of patternIdentifiers(node.left)) patternWrites.add(bindingKey(written));
       if (!name(node.left)) return;
-      const assignment = { identifier: node.left.name, start: node.start, right: node.right, ancestors: ancestors.slice(0, -1) };
+      const assignment = { identifier: node.left.name, start: node.start, right: node.right, ancestors: ancestors.slice(0, -1), within: alwaysRunsIn(ancestors) };
       assignments.push(assignment);
       if (!assignmentsTo.has(assignment.identifier)) assignmentsTo.set(assignment.identifier, []);
       assignmentsTo.get(assignment.identifier).push(assignment);
@@ -655,7 +691,7 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
         const target = recordExternalScript(node.arguments[0]);
         if (target === undefined) unresolvedWorkerScripts = true;
       }
-      if ((isNew(node, 'Worker') || isNew(node, 'SharedWorker')) && blobUrl(node.arguments[0])) add('blob-code-execution', node);
+      if ((isNew(node, 'Worker') || isNew(node, 'SharedWorker') || evaluator.isWorkerConstructor(node.callee)) && blobUrl(node.arguments[0])) add('blob-code-execution', node);
       if (isNew(node, 'AudioContext') || isNew(node, 'OfflineAudioContext')) fingerprint('audio', node);
     },
     ImportExpression(node) {
@@ -766,6 +802,7 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
       if (method === 'setAttribute' && node.arguments.length >= 2) {
         const key = evaluator.string(node.arguments[0])?.toLowerCase();
         recordElementProperty(callee.object, key, key === undefined ? undefined : node.arguments[1], node, ancestors);
+        if (key === 'src') scriptAddress(callee.object, node.arguments[1], node, ancestors);
       }
       if (method === 'removeAttribute' || method === 'toggleAttribute') {
         const key = evaluator.string(node.arguments[0])?.toLowerCase();
@@ -775,7 +812,7 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
         } else if (key === undefined || key === 'type' || removesSource) {
           recordElementProperty(callee.object, key, removesSource ? removeSourceByName : undefined, node, ancestors);
         } else if (key === 'src') {
-          markUncertainScriptSource(callee.object);
+          markUncertainScriptSource(callee.object, ancestors);
         }
       }
       if ((method === 'setAttributeNS' && node.arguments.length >= 3) ||
@@ -785,17 +822,18 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
         const key = evaluator.string(node.arguments[1]);
         if (noNamespace && key === 'src') {
           recordElementProperty(callee.object, key, method === 'setAttributeNS' ? node.arguments[2] : null, node, ancestors);
+          if (method === 'setAttributeNS') scriptAddress(callee.object, node.arguments[2], node, ancestors);
         } else if ((noNamespace || !isPrimitive(namespace)) && (key === undefined || key === 'type')) {
           const value = noNamespace && key === 'type' && method === 'setAttributeNS' ? node.arguments[2] : undefined;
           recordElementProperty(callee.object, key, value, node, ancestors);
         }
         if (!noNamespace && method === 'setAttributeNS' && (key === undefined || key === 'src' || key === 'srcdoc')) {
           const tag = key === 'srcdoc' ? 'iframe' : key === 'src' ? 'script' : undefined;
-          const element = elementIdentity(callee.object, tag);
+          const element = elementIdentity(callee.object, tag, ancestors);
           if (element) elementRecord(element).competingSourceName = true;
         }
         if (!isPrimitive(namespace) && method === 'removeAttributeNS' && (key === undefined || key === 'src')) {
-          markUncertainScriptSource(callee.object);
+          markUncertainScriptSource(callee.object, ancestors);
         }
       }
       recordElementArguments(node, method, ancestors);
@@ -855,11 +893,7 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
         socketMessage ??= node;
         if (directSink(handler(node.right))) add('remote-code-execution-chain', node);
       }
-      if (key === 'src' && scriptReceiver(node.left.object, ancestors)) {
-        if (node.right.type !== 'Literal') add(blobUrl(node.right) ? 'blob-code-execution' : 'script-injection', node);
-        // A fixed address is how ordinary loaders are written, unless it took decoding to see it.
-        else if (hiddenAddress(node.right)) add('hidden-script-source', node);
-      }
+      if (key === 'src') scriptAddress(node.left.object, node.right, node, ancestors);
       if ((key === 'innerHTML' || key === 'outerHTML' || key === 'srcdoc') && markup(node.right)) { add('dom-injection', node); targeted(node, ancestors); }
       if (isLocationWrite(node.left)) {
         targeted(node, ancestors);
@@ -870,7 +904,7 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
       if (node.argument.type !== 'MemberExpression') return;
       const key = property(node.argument);
       if (key === undefined || key === 'type') recordElementProperty(node.argument.object, key, undefined, node, ancestors);
-      else if (key === 'src') markUncertainScriptSource(node.argument.object);
+      else if (key === 'src') markUncertainScriptSource(node.argument.object, ancestors);
     },
   });
 

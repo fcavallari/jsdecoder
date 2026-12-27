@@ -91,7 +91,8 @@ test('encoder output: a self-redefining accessor is read, and the payload beside
   assert.match(code, /\.src\s*=\s*"https:\/\/cdn\.collect\.example\.net\/event\.min\."\s*\+/);
   assert.doesNotMatch(code, /parseInt|_0x58f1|_0xc4a7/);
   assert.ok(report.indicators.domains.includes('cdn.collect.example.net'), JSON.stringify(report.indicators));
-  assert.equal(report.verdict.confidence, 'high');
+  // Everything in the file is read; only the script it loads, from an address built with the time, is not.
+  assert.deepEqual(report.verdict.reasons, ['At least one DOM script destination could not be resolved statically.']);
 });
 
 test('encoder output: JSFuck expression is decoded to the code it builds', () => {
