@@ -203,6 +203,21 @@ for (const [kind, code] of [
   });
 }
 
+test('CLI reports module-relative URL aliases and remaining unresolved imports', () => {
+  const source = `const path = new URL('./module.js', import.meta.url);
+    import(path);
+    importScripts(new URL('../helper.js', import.meta.url), new URL(runtimePath, import.meta.url));`;
+  const result = invoke(['analyze', '-', '--json'], source);
+  assert.equal(result.status, 0, result.stderr);
+  const report = JSON.parse(result.stdout);
+  assert.deepEqual(report.input.externalScripts, ['./module.js', '../helper.js']);
+  assert.equal(report.verdict.confidence, 'medium');
+  assert.equal(report.coverage.state, 'partial');
+  assert.ok(report.coverage.reasons.includes('external_scripts_not_analyzed'));
+  assert.ok(report.coverage.reasons.includes('unresolved_import_scripts'));
+  assert.ok(!report.coverage.reasons.includes('unresolved_dynamic_import'));
+});
+
 test('CLI reports script load coverage from destructured aliases', () => {
   const source = `const { Worker: Start } = globalThis;
     new Start('./worker.js');
@@ -239,10 +254,64 @@ test('CLI combines DOM script and Service Worker destinations in coverage', () =
   assert.ok(report.coverage.reasons.includes('unresolved_dom_script'));
 });
 
+test('CLI reports external scripts from a single document.writeln call', () => {
+  const result = invoke(['analyze', '-', '--json'], `document.writeln('<scr', 'ipt src="./widget.js"></script>');`);
+  assert.equal(result.status, 0, result.stderr);
+  const report = JSON.parse(result.stdout);
+  assert.deepEqual(report.input.externalScripts, ['./widget.js']);
+  assert.equal(report.verdict.confidence, 'medium');
+  assert.equal(report.coverage.state, 'partial');
+  assert.ok(report.coverage.reasons.includes('external_scripts_not_analyzed'));
+});
+
+test('CLI keeps a DOM destination unresolved when a compound type write may enable the script', () => {
+  const source = `const script = document.createElement('script');
+    script.type = 'application/';
+    script.type += 'javascript';
+    script.src = runtimePath;
+    document.head.append(script);`;
+  const result = invoke(['analyze', '-', '--json'], source);
+  assert.equal(result.status, 0, result.stderr);
+  const report = JSON.parse(result.stdout);
+  assert.equal(report.input.unresolvedDOMScripts, true);
+  assert.equal(report.verdict.confidence, 'medium');
+  assert.equal(report.coverage.state, 'partial');
+  assert.ok(report.coverage.reasons.includes('unresolved_dom_script'));
+});
+
 test('CLI reports an unknown script destination from a DOM sibling insertion', () => {
   const source = `const script = document.createElement('script');
     script.src = runtimePath;
     document.currentScript.after(script);`;
+  const result = invoke(['analyze', '-', '--json'], source);
+  assert.equal(result.status, 0, result.stderr);
+  const report = JSON.parse(result.stdout);
+  assert.deepEqual(report.input.externalScripts, []);
+  assert.equal(report.input.unresolvedDOMScripts, true);
+  assert.equal(report.verdict.confidence, 'medium');
+  assert.equal(report.coverage.state, 'partial');
+  assert.ok(report.coverage.reasons.includes('unresolved_dom_script'));
+});
+
+test('CLI reports a compound DOM src with an unreadable previous URL', () => {
+  const source = `const script = document.createElement('script');
+    script.src = './previous.js';
+    script.src += suffix;
+    document.head.append(script);`;
+  const result = invoke(['analyze', '-', '--json'], source);
+  assert.equal(result.status, 0, result.stderr);
+  const report = JSON.parse(result.stdout);
+  assert.deepEqual(report.input.externalScripts, []);
+  assert.equal(report.input.unresolvedDOMScripts, true);
+  assert.equal(report.verdict.confidence, 'medium');
+  assert.equal(report.coverage.state, 'partial');
+  assert.ok(report.coverage.reasons.includes('unresolved_dom_script'));
+});
+
+test('CLI reports an unresolved src set in the null namespace', () => {
+  const source = `const script = document.createElement('script');
+    script.setAttributeNS(null, 'src', runtimePath);
+    document.head.append(script);`;
   const result = invoke(['analyze', '-', '--json'], source);
   assert.equal(result.status, 0, result.stderr);
   const report = JSON.parse(result.stdout);

@@ -288,6 +288,7 @@ test('setAttribute gives a script its address like an assignment does', () => {
   const add = 'document.head.appendChild(s);';
   has(`${script} s.setAttribute("src", "\\x68ttps://c.example.net/a.js"); ${add}`, 'hidden-script-source');
   has(`${script} s.setAttribute("SRC", address); ${add}`, 'script-injection');
+  has(`${script} s.setAttributeNS(null, "src", address); ${add}`, 'script-injection');
   has(`${script} s.setAttribute("src", URL.createObjectURL(new Blob([code]))); ${add}`, 'blob-code-execution');
   lacks(`${script} s.setAttribute("src", "https://c.example.net/a.js"); ${add}`, 'hidden-script-source', 'script-injection');
   lacks(`${script} s.setAttribute("id", address); ${add}`, 'script-injection');

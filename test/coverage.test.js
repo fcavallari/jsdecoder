@@ -139,6 +139,64 @@ test('worker URL coverage requires real constructors, a known specifier and the 
   assert.equal(report.verdict.confidence, 'medium');
 });
 
+test('script coverage resolves stable module-relative URL aliases across loaders', () => {
+  const report = analyze(`
+    const folder = './features/';
+    const worker = new URL(folder + 'worker.js', import.meta.url);
+    const alias = worker;
+    new Worker(alias);
+    new SharedWorker(alias);
+    navigator.serviceWorker.register(alias);
+    const script = document.createElement('script');
+    script.src = alias;
+    document.head.append(script);
+    const feature = new globalThis.URL('../feature.js', import.meta['url']);
+    import(feature);
+    import(new URL('./inline.js', import.meta.url));
+    importScripts(alias, new URL('./helper.js', import.meta.url));
+  `);
+  assert.deepEqual(report.input.externalScripts, ['./features/worker.js', '../feature.js', './inline.js', './helper.js']);
+  assert.equal(report.input.unresolvedWorkerScripts, undefined);
+  assert.equal(report.input.unresolvedDynamicImports, undefined);
+  assert.equal(report.input.unresolvedImportScripts, undefined);
+  assert.equal(report.input.unresolvedDOMScripts, undefined);
+  assert.equal(report.verdict.confidence, 'medium');
+});
+
+test('module-relative URL script coverage keeps unstable or unknown destinations unresolved', () => {
+  const report = analyze(`
+    import(early);
+    const early = new URL('./early.js', import.meta.url);
+    let changed = new URL('./old.js', import.meta.url);
+    changed = new URL('./new.js', import.meta.url);
+    import(changed);
+    const mutated = new URL('./outdated.js', import.meta.url);
+    const other = mutated;
+    other.pathname = '/runtime.js';
+    importScripts(mutated);
+    const query = new URL('./query.js', import.meta.url);
+    query.searchParams.set('mode', 'preview');
+    importScripts(query);
+    const aliasedQuery = new URL('./aliased-query.js', import.meta.url);
+    const params = aliasedQuery.searchParams;
+    params.append('mode', 'preview');
+    importScripts(aliasedQuery);
+    function load(URL) {
+      const local = new URL('./local.js', import.meta.url);
+      import(local);
+    }
+    const differentBase = new URL('./other.js', document.baseURI);
+    importScripts(differentBase);
+    const unknown = new URL(runtimePath, import.meta.url);
+    new Worker(unknown);
+  `);
+  assert.deepEqual(report.input.externalScripts, []);
+  assert.equal(report.input.unresolvedWorkerScripts, true);
+  assert.equal(report.input.unresolvedDynamicImports, true);
+  assert.equal(report.input.unresolvedImportScripts, true);
+  assert.equal(report.verdict.confidence, 'medium');
+});
+
 test('shadowed worker constructors leave external coverage alone', () => {
   const report = analyze(`
     class Worker {} new Worker('./local.js');
@@ -275,6 +333,48 @@ test('DOM script coverage requires a browser script element and a recognized ins
   assert.equal(report.verdict.confidence, 'high');
 });
 
+test('document writes report external scripts from strings resolved within one call', () => {
+  const report = analyze(`
+    document.write('<script src="./widget.js"></script>');
+    const doc = window.document;
+    const name = './helpers.js';
+    doc.writeln('<scr', 'ipt type="module" src="', name, '"></script>');
+    doc['wr' + 'ite']('<script src="./widget.js"></script>', '<script src="./a&amp;b.js"></script>');
+    doc.write('<title><script src="./title.js"></script><!--</title><script src="./after-title.js"></script>');
+  `);
+  assert.deepEqual(report.input.externalScripts, ['./widget.js', './helpers.js', './a&b.js', './after-title.js']);
+  assert.equal(report.verdict.confidence, 'medium');
+  assert.match(report.verdict.reasons.join(), /External script contents were not analyzed/);
+});
+
+test('document write coverage excludes shadowed receivers and arguments outside one resolved call', () => {
+  const report = analyze(`
+    function fake(document) { document.write('<script src="./local.js"></script>'); }
+    document.write('<!-- <script src="./comment.js"></script> -->');
+    document.writeln('<script type="application/json" src="./settings.json"></script>');
+    document.write('<script src="./incomplete.js');
+    document.write('<noscript><script src="./noscript.js"></script></noscript>');
+    document.write('<script src="', runtimePath, '"></script>');
+    document.write('<scr');
+    document.write('ipt src="./split.js"></script>');
+    document.body.innerHTML = '<script src="./inner.js"></script>';
+  `);
+  assert.deepEqual(report.input.externalScripts, []);
+  assert.equal(report.input.unresolvedDOMScripts, undefined);
+  assert.equal(report.verdict.confidence, 'high');
+});
+
+test('document write coverage bounds the total markup scanned', () => {
+  const report = analyze(`
+    const padding = ' '.repeat(400000);
+    document.write(padding, '<script src="./first.js"></script>');
+    document.write(padding, '<script src="./second.js"></script>');
+    document.write(padding, '<script src="./too-late.js"></script>');
+  `);
+  assert.deepEqual(report.input.externalScripts, ['./first.js', './second.js']);
+  assert.match(report.verdict.reasons.join(), /analysis budget ran out/i);
+});
+
 for (const insertion of [
   "document.head.replaceChildren(' ', script)",
   "document.head.replaceChild(script, document.querySelector('meta'))",
@@ -383,6 +483,151 @@ test('DOM script coverage ignores a src removed before insertion', () => {
   assert.equal(report.verdict.confidence, 'high');
 });
 
+test('DOM script coverage resolves compound src writes when the previous source is known to be absent', () => {
+  const report = analyze(`
+    const appended = document.createElement('script');
+    appended.src += './appended.js';
+    document.head.append(appended);
+
+    const fallback = document.createElement('script');
+    fallback.src = './removed.js';
+    fallback.removeAttribute('src');
+    fallback.src ||= './fallback.js';
+    document.head.append(fallback);
+
+    const retained = document.createElement('script');
+    retained.src = './retained.js';
+    retained.src ||= './unused.js';
+    document.head.append(retained);
+  `);
+  assert.deepEqual(report.input.externalScripts, ['./appended.js', './fallback.js', './retained.js']);
+  assert.equal(report.input.unresolvedDOMScripts, undefined);
+});
+
+test('DOM compound src writes distinguish definite replacements from possible writes', () => {
+  const report = analyze(`
+    const appended = document.createElement('script');
+    appended.src = './previous.js';
+    appended.src += suffix;
+    appended.src ||= './unused-after-append.js';
+    document.head.append(appended);
+
+    const maybe = document.createElement('script');
+    maybe.src = runtimePath;
+    maybe.src ||= './maybe.js';
+    maybe.src ||= './unused-second-fallback.js';
+    document.head.append(maybe);
+
+    const conditional = document.createElement('script');
+    conditional.src = './conditional.js';
+    if (enabled) conditional.src += suffix;
+    document.head.append(conditional);
+
+    const late = document.createElement('script');
+    late.src = './already-loaded.js';
+    document.head.append(late);
+    late.src += suffix;
+  `);
+  assert.deepEqual(report.input.externalScripts, ['./maybe.js', './conditional.js', './already-loaded.js']);
+  assert.equal(report.input.unresolvedDOMScripts, true);
+  assert.equal(report.verdict.confidence, 'medium');
+});
+
+test('DOM compound src coverage preserves alternatives when a removal cannot be resolved', () => {
+  const report = analyze(`
+    const script = document.createElement('script');
+    script.src = './possibly-retained.js';
+    script.removeAttributeNS(namespace, 'src');
+    script.src ||= './possible-fallback.js';
+    document.head.append(script);
+  `);
+  assert.deepEqual(report.input.externalScripts, ['./possibly-retained.js', './possible-fallback.js']);
+});
+
+test('DOM compound src coverage respects short-circuiting for &&= and ??=', () => {
+  const report = analyze(`
+    const missing = document.createElement('script');
+    missing.src &&= './unused.js';
+    missing.src ??= './also-unused.js';
+    document.head.append(missing);
+
+    const present = document.createElement('script');
+    present.src = './superseded.js';
+    present.src &&= './current.js';
+    document.head.append(present);
+  `);
+  assert.deepEqual(report.input.externalScripts, ['./current.js']);
+  assert.equal(report.input.unresolvedDOMScripts, undefined);
+});
+
+test('DOM script coverage reads src set in the null or empty namespace', () => {
+  const report = analyze(`
+    const script = document.createElement('script');
+    script.src = './superseded.js';
+    script.setAttributeNS(null, 's' + 'rc', './current.js');
+    document.head.append(script);
+
+    const another = document.createElement('script');
+    another.setAttributeNS('', 'src', './another.js');
+    another.setAttributeNS('urn:example', 'src', './namespaced.js');
+    another.setAttributeNS(null, 'SRC', './uppercase.js');
+    another.toggleAttribute('src', true);
+    document.head.append(another);
+  `);
+  assert.deepEqual(report.input.externalScripts, ['./current.js', './another.js']);
+  assert.equal(report.input.unresolvedDOMScripts, undefined);
+  assert.equal(report.verdict.confidence, 'medium');
+});
+
+test('DOM script coverage omits src removed by a namespace call or forced toggle before insertion', () => {
+  const report = analyze(`
+    const first = document.createElement('script');
+    first.src = './unused.js';
+    first.removeAttributeNS('', 'src');
+    document.head.append(first);
+
+    const second = document.createElement('script');
+    second.src = runtimePath;
+    const force = !true;
+    second.toggleAttribute('SRC', force);
+    document.head.append(second);
+
+    const third = document.createElement('script');
+    third.src = './retained.js';
+    third.removeAttributeNS('urn:example', 'src');
+    third.removeAttributeNS(null, 'SRC');
+    document.head.append(third);
+  `);
+  assert.deepEqual(report.input.externalScripts, ['./retained.js']);
+  assert.equal(report.input.unresolvedDOMScripts, undefined);
+});
+
+test('DOM script coverage preserves src removed after insertion by a namespace call or forced toggle', () => {
+  const report = analyze(`
+    const first = document.createElement('script');
+    first.setAttributeNS('', 'src', './loaded.js');
+    document.head.append(first);
+    first.removeAttributeNS(null, 'src');
+
+    const second = document.createElement('script');
+    second.src = './also-loaded.js';
+    document.head.append(second);
+    second.toggleAttribute('src', false);
+  `);
+  assert.deepEqual(report.input.externalScripts, ['./loaded.js', './also-loaded.js']);
+});
+
+test('DOM script coverage retains src when a forced toggle may remove a different namespace', () => {
+  const report = analyze(`
+    const script = document.createElement('script');
+    script.setAttributeNS('urn:example', 'src', './namespaced.js');
+    script.src = './retained.js';
+    script.toggleAttribute('src', false);
+    document.head.append(script);
+  `);
+  assert.deepEqual(report.input.externalScripts, ['./retained.js']);
+});
+
 test('DOM script coverage retains possible loads around conditional and repeated insertion', () => {
   const report = analyze(`
     const conditional = document.createElement('script');
@@ -435,6 +680,98 @@ test('DOM script coverage follows document lookups and observes a cleared type',
   assert.deepEqual(report.input.externalScripts, ['./widget.js', './helpers.js']);
   assert.equal(report.input.unresolvedDOMScripts, undefined);
   assert.equal(report.verdict.confidence, 'medium');
+});
+
+test('DOM script coverage uses the last ordered type before insertion', () => {
+  const report = analyze(`
+    const data = document.createElement('script');
+    data.type = 'module';
+    data.src = unknownDataPath;
+    data.setAttribute('TYPE', 'application/json');
+    document.head.append(data);
+
+    const active = document.createElement('script');
+    active.setAttribute('type', 'application/json');
+    active.src = './active.js';
+    const alias = active;
+    alias.type = 'module';
+    document.head.append(alias);
+
+    const primitive = document.createElement('script');
+    primitive.type = 'module';
+    primitive.setAttribute('type', null);
+    primitive.src = './inert.js';
+    document.head.append(primitive);
+  `);
+  assert.deepEqual(report.input.externalScripts, ['./active.js']);
+  assert.equal(report.input.unresolvedDOMScripts, undefined);
+  assert.equal(report.verdict.confidence, 'medium');
+});
+
+test('uncertain DOM type changes preserve possible script destinations', () => {
+  const report = analyze(`
+    const compound = document.createElement('script');
+    compound.type = 'application/';
+    compound.type += 'javascript';
+    compound.src = './compound.js';
+    document.head.append(compound);
+
+    const removed = document.createElement('script');
+    removed.type = 'application/json';
+    removed.removeAttribute(attributeName);
+    removed.src = './removed.js';
+    document.head.append(removed);
+
+    const condition = document.createElement('script');
+    condition.type = 'application/json';
+    if (enabled) condition.type = 'module';
+    condition.src = './conditional.js';
+    document.head.append(condition);
+
+    const passed = document.createElement('script');
+    passed.type = 'application/json';
+    passed.src = './handoff.js';
+    function attach(node) {
+      node.type = 'module';
+      document.head.append(node);
+    }
+    attach(passed);
+    document.head.append(passed);
+
+    const namespaced = document.createElement('script');
+    namespaced.type = 'module';
+    namespaced.type = 'application/json';
+    namespaced.setAttributeNS(null, 'type', 'module');
+    namespaced.src = './namespace-set.js';
+    document.head.append(namespaced);
+
+    const removedNS = document.createElement('script');
+    removedNS.type = 'application/json';
+    removedNS.removeAttributeNS([], 'type');
+    removedNS.src = './namespace-removed.js';
+    document.head.append(removedNS);
+  `);
+  assert.deepEqual(report.input.externalScripts, [
+    './compound.js', './removed.js', './conditional.js', './handoff.js', './namespace-set.js', './namespace-removed.js',
+  ]);
+});
+
+test('DOM type changes do not hide possible loads at later insertions or src writes', () => {
+  const report = analyze(`
+    const script = document.createElement('script');
+    script.type = 'application/json';
+    script.src = './reinserted.js';
+    document.head.append(script);
+    script.type = 'module';
+    document.body.append(script);
+
+    const late = document.createElement('script');
+    late.type = 'application/json';
+    document.head.append(late);
+    late.type = 'module';
+    late.src = './late.js';
+  `);
+  assert.deepEqual(report.input.externalScripts, ['./reinserted.js', './late.js']);
 });
 
 test('browser script load coverage includes decoded layers', () => {
