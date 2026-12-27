@@ -238,6 +238,23 @@ test('CLI reports script load coverage from destructured aliases', () => {
   }
 });
 
+test('CLI reports known loader spread destinations and remaining unknown script arguments', () => {
+  const source = `new Worker(...['./worker.js'], ...runtimeOptions);
+    new SharedWorker(...['./shared.js']);
+    navigator.serviceWorker.register(...['./service.js']);
+    importScripts(...['./helper.js']);
+    importScripts(...runtimeScripts, './last.js');`;
+  const result = invoke(['analyze', '-', '--json'], source);
+  assert.equal(result.status, 0, result.stderr);
+  const report = JSON.parse(result.stdout);
+  assert.deepEqual(report.input.externalScripts, ['./worker.js', './shared.js', './service.js', './helper.js', './last.js']);
+  assert.equal(report.input.unresolvedWorkerScripts, undefined);
+  assert.equal(report.input.unresolvedImportScripts, true);
+  assert.equal(report.verdict.confidence, 'medium');
+  assert.equal(report.coverage.state, 'partial');
+  assert.deepEqual(report.coverage.reasons, ['external_scripts_not_analyzed', 'unresolved_import_scripts', 'limited_confidence']);
+});
+
 test('CLI combines DOM script and Service Worker destinations in coverage', () => {
   const source = `navigator.serviceWorker.register('./setup.js'); navigator.serviceWorker.register(workerPath);
     const script = document.createElement('script'); script.src = './setup.js'; document.head.appendChild(script);
