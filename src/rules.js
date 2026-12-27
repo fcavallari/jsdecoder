@@ -396,12 +396,19 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
         node = node.type === 'ChainExpression' ? node.expression : evaluator.definitionAt(node);
         continue;
       }
-      if (!collectionAccess && ['head', 'body', 'documentElement', 'currentScript'].includes(property(node)) &&
-          documentObject(node.object)) return element ?? node;
-      if (!collectionAccess && node.type === 'MemberExpression' && node.computed && staticCollectionIndex(node.property)) {
+      if (node.type === 'MemberExpression') {
+        const key = property(node);
+        if (collectionAccess) {
+          if (key === 'scripts' && documentObject(node.object)) return element;
+          if (key !== 'children') return undefined;
+          collectionAccess = undefined;
+        } else {
+          if (['head', 'body', 'documentElement', 'currentScript'].includes(key) && documentObject(node.object)) return element ?? node;
+          if (node.computed && staticCollectionIndex(node.property)) collectionAccess = 'item';
+          else if (key !== 'firstElementChild' && key !== 'lastElementChild') return undefined;
+        }
         element ??= node;
         node = node.object;
-        collectionAccess = 'item';
         continue;
       }
       if (node.type !== 'CallExpression' || !node.arguments.length) return undefined;
