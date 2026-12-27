@@ -233,15 +233,46 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
       scriptRecord(node).creationBlock = block;
     }
   };
-  const recordScriptProperty = (receiver, key, value, node, ancestors) => {
-    if (key !== 'src' && key !== 'type') return;
+  const recordScriptProperty = (receiver, key, value, node, ancestors, operator = '=') => {
+    if (key !== 'src' && key !== 'type' && key !== undefined) return;
     const script = scriptIdentity(receiver);
     if (!script) return;
     const record = scriptRecord(script);
+    if (key === undefined) record.sourceOrderUncertain = true;
     // A null AST value represents removal rather than an unreadable source expression.
     const change = { value, start: node.start, block: statementBlock(ancestors) };
-    if (key === 'src') record.sources.push(change);
+    if (key === 'src') record.sources.push({ ...change, operator });
     else record.types.push(change);
+  };
+  const markUncertainScriptSource = (receiver) => {
+    const script = scriptIdentity(receiver);
+    if (script) scriptRecord(script).sourceOrderUncertain = true;
+  };
+  const resolveCompoundSourceChanges = (changes, ordered) => {
+    // The src getter returns an empty string when the attribute is absent. For a present
+    // attribute it can resolve against a document base that the analyzer does not know.
+    let hasSource = ordered ? false : undefined;
+    const writes = [];
+    for (const change of changes) {
+      const { operator } = change;
+      if (operator === '??=') continue; // The reflected getter returns a string.
+      let { value } = change;
+      let possible = false;
+      if (operator === '||=' || operator === '&&=') {
+        if (hasSource === (operator === '||=')) continue;
+        possible = hasSource === undefined;
+      } else if (operator !== '=' && (operator !== '+=' || hasSource !== false)) {
+        value = undefined;
+      }
+      writes.push({ ...change, value, possible });
+      if (ordered) {
+        const staysNonempty = operator === '+=' && hasSource === true;
+        if (value === null || value === removeSourceByName) hasSource = false;
+        else if (staysNonempty || ((!possible || operator === '||=') && scriptSpecifier(value))) hasSource = true;
+        else hasSource = undefined;
+      }
+    }
+    return writes;
   };
   const documentLookup = (node, methods) => node?.type === 'CallExpression' &&
     methods.includes(property(node.callee)) && documentObject(node.callee.object);
@@ -674,13 +705,15 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
       if (method === 'createElement') recordScriptCreation(node, ancestors);
       if (method === 'setAttribute' && node.arguments.length >= 2) {
         const key = evaluator.string(node.arguments[0])?.toLowerCase();
-        recordScriptProperty(callee.object, key ?? 'type', key === undefined ? undefined : node.arguments[1], node, ancestors);
+        recordScriptProperty(callee.object, key, key === undefined ? undefined : node.arguments[1], node, ancestors);
       }
       if (method === 'removeAttribute' || method === 'toggleAttribute') {
         const key = evaluator.string(node.arguments[0])?.toLowerCase();
         const removesSource = key === 'src' && (method === 'removeAttribute' || evaluator.value(node.arguments[1]) === false);
         if (key === undefined || key === 'type' || removesSource) {
-          recordScriptProperty(callee.object, key ?? 'type', removesSource ? removeSourceByName : undefined, node, ancestors);
+          recordScriptProperty(callee.object, key, removesSource ? removeSourceByName : undefined, node, ancestors);
+        } else if (key === 'src') {
+          markUncertainScriptSource(callee.object);
         }
       }
       if ((method === 'setAttributeNS' && node.arguments.length >= 3) ||
@@ -692,11 +725,14 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
           recordScriptProperty(callee.object, key, method === 'setAttributeNS' ? node.arguments[2] : null, node, ancestors);
         } else if ((noNamespace || !isPrimitive(namespace)) && (key === undefined || key === 'type')) {
           const value = noNamespace && key === 'type' && method === 'setAttributeNS' ? node.arguments[2] : undefined;
-          recordScriptProperty(callee.object, 'type', value, node, ancestors);
+          recordScriptProperty(callee.object, key, value, node, ancestors);
         }
         if (!noNamespace && method === 'setAttributeNS' && (key === undefined || key === 'src')) {
           const script = scriptIdentity(callee.object);
           if (script) scriptRecord(script).competingSourceName = true;
+        }
+        if (!isPrimitive(namespace) && method === 'removeAttributeNS' && (key === undefined || key === 'src')) {
+          markUncertainScriptSource(callee.object);
         }
       }
       recordScriptArguments(node, method, ancestors);
@@ -745,8 +781,10 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
     },
     AssignmentExpression(node, _state, ancestors) {
       const key = property(node.left);
-      if (node.left.type === 'MemberExpression' && key === undefined) {
-        recordScriptProperty(node.left.object, 'type', undefined, node, ancestors);
+      if (key === 'src') {
+        recordScriptProperty(node.left.object, key, node.right, node, ancestors, node.operator);
+      } else if (node.left.type === 'MemberExpression' && key === undefined) {
+        recordScriptProperty(node.left.object, key, undefined, node, ancestors);
       } else if (node.operator === '=') recordScriptProperty(node.left.object, key, node.right, node, ancestors);
       else if (key === 'type') recordScriptProperty(node.left.object, key, undefined, node, ancestors);
       if (key === 'nonce' && property(node.right) === 'nonce' && scriptReceiver(node.left.object, ancestors)) add('script-nonce-reuse', node);
@@ -768,29 +806,35 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
     UpdateExpression(node, _state, ancestors) {
       if (node.argument.type !== 'MemberExpression') return;
       const key = property(node.argument);
-      if (key === undefined || key === 'type') recordScriptProperty(node.argument.object, 'type', undefined, node, ancestors);
+      if (key === undefined || key === 'type') recordScriptProperty(node.argument.object, key, undefined, node, ancestors);
+      else if (key === 'src') markUncertainScriptSource(node.argument.object);
     },
   });
 
-  for (const { insertions, sources, types, handoffs, creationBlock, competingSourceName } of domScripts.values()) {
+  for (const { insertions, sources, types, handoffs, creationBlock, competingSourceName, sourceOrderUncertain } of domScripts.values()) {
     if (!insertions.length || !sources.length) continue;
     // A removal by name can select a same-named attribute from another namespace.
-    const sourceChanges = competingSourceName ? sources.filter(({ value }) => value !== removeSourceByName) : sources;
-    // A fresh element can only load the last src set before its first insertion in this block.
-    let lastBeforeInsertion = -1;
-    if (creationBlock && insertions.every(({ block }) => block === creationBlock)) {
-      const firstInsertion = insertions.reduce((first, { start }) => Math.min(first, start), Infinity);
+    let sourceChanges = competingSourceName ? sources.filter(({ value }) => value !== removeSourceByName) : sources;
+    const firstInsertion = creationBlock && insertions.every(({ block }) => block === creationBlock)
+      ? insertions.reduce((first, { start }) => Math.min(first, start), Infinity) : undefined;
+    if (firstInsertion !== undefined) {
       // Only discard sources if the last type is known to be inert and still applies at insertion and later writes.
       if (types.length && !handoffs.length && types.every(({ block, start }) => block === creationBlock && start < firstInsertion)) {
         const lastType = types.reduce((last, change) => change.start > last.start ? change : last);
         const type = evaluator.value(lastType.value);
         if (isPrimitive(type) && !isJavaScriptType(String(type))) continue;
       }
-      // Another call receiving the element may have inserted it earlier.
-      if (handoffs.every(({ block, start }) => block === creationBlock && start > firstInsertion)) {
-        for (const { block, start } of sourceChanges) {
-          if (block === creationBlock && start < firstInsertion) lastBeforeInsertion = Math.max(lastBeforeInsertion, start);
-        }
+    }
+    if (sourceChanges.some(({ operator }) => operator !== '=')) {
+      const ordered = firstInsertion !== undefined && !handoffs.length && !competingSourceName && !sourceOrderUncertain &&
+        sourceChanges.every(({ block }) => block === creationBlock);
+      sourceChanges = resolveCompoundSourceChanges(sourceChanges, ordered);
+    }
+    // Only a definite write can supersede an earlier candidate before the first insertion.
+    let lastBeforeInsertion = -1;
+    if (firstInsertion !== undefined && handoffs.every(({ block, start }) => block === creationBlock && start > firstInsertion)) {
+      for (const { block, start, possible } of sourceChanges) {
+        if (!possible && block === creationBlock && start < firstInsertion) lastBeforeInsertion = Math.max(lastBeforeInsertion, start);
       }
     }
     for (const { value, start, block } of sourceChanges) {

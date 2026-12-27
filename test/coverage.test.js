@@ -483,6 +483,83 @@ test('DOM script coverage ignores a src removed before insertion', () => {
   assert.equal(report.verdict.confidence, 'high');
 });
 
+test('DOM script coverage resolves compound src writes when the previous source is known to be absent', () => {
+  const report = analyze(`
+    const appended = document.createElement('script');
+    appended.src += './appended.js';
+    document.head.append(appended);
+
+    const fallback = document.createElement('script');
+    fallback.src = './removed.js';
+    fallback.removeAttribute('src');
+    fallback.src ||= './fallback.js';
+    document.head.append(fallback);
+
+    const retained = document.createElement('script');
+    retained.src = './retained.js';
+    retained.src ||= './unused.js';
+    document.head.append(retained);
+  `);
+  assert.deepEqual(report.input.externalScripts, ['./appended.js', './fallback.js', './retained.js']);
+  assert.equal(report.input.unresolvedDOMScripts, undefined);
+});
+
+test('DOM compound src writes distinguish definite replacements from possible writes', () => {
+  const report = analyze(`
+    const appended = document.createElement('script');
+    appended.src = './previous.js';
+    appended.src += suffix;
+    appended.src ||= './unused-after-append.js';
+    document.head.append(appended);
+
+    const maybe = document.createElement('script');
+    maybe.src = runtimePath;
+    maybe.src ||= './maybe.js';
+    maybe.src ||= './unused-second-fallback.js';
+    document.head.append(maybe);
+
+    const conditional = document.createElement('script');
+    conditional.src = './conditional.js';
+    if (enabled) conditional.src += suffix;
+    document.head.append(conditional);
+
+    const late = document.createElement('script');
+    late.src = './already-loaded.js';
+    document.head.append(late);
+    late.src += suffix;
+  `);
+  assert.deepEqual(report.input.externalScripts, ['./maybe.js', './conditional.js', './already-loaded.js']);
+  assert.equal(report.input.unresolvedDOMScripts, true);
+  assert.equal(report.verdict.confidence, 'medium');
+});
+
+test('DOM compound src coverage preserves alternatives when a removal cannot be resolved', () => {
+  const report = analyze(`
+    const script = document.createElement('script');
+    script.src = './possibly-retained.js';
+    script.removeAttributeNS(namespace, 'src');
+    script.src ||= './possible-fallback.js';
+    document.head.append(script);
+  `);
+  assert.deepEqual(report.input.externalScripts, ['./possibly-retained.js', './possible-fallback.js']);
+});
+
+test('DOM compound src coverage respects short-circuiting for &&= and ??=', () => {
+  const report = analyze(`
+    const missing = document.createElement('script');
+    missing.src &&= './unused.js';
+    missing.src ??= './also-unused.js';
+    document.head.append(missing);
+
+    const present = document.createElement('script');
+    present.src = './superseded.js';
+    present.src &&= './current.js';
+    document.head.append(present);
+  `);
+  assert.deepEqual(report.input.externalScripts, ['./current.js']);
+  assert.equal(report.input.unresolvedDOMScripts, undefined);
+});
+
 test('DOM script coverage reads src set in the null or empty namespace', () => {
   const report = analyze(`
     const script = document.createElement('script');

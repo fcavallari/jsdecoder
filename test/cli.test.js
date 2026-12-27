@@ -293,6 +293,21 @@ test('CLI reports an unknown script destination from a DOM sibling insertion', (
   assert.ok(report.coverage.reasons.includes('unresolved_dom_script'));
 });
 
+test('CLI reports a compound DOM src with an unreadable previous URL', () => {
+  const source = `const script = document.createElement('script');
+    script.src = './previous.js';
+    script.src += suffix;
+    document.head.append(script);`;
+  const result = invoke(['analyze', '-', '--json'], source);
+  assert.equal(result.status, 0, result.stderr);
+  const report = JSON.parse(result.stdout);
+  assert.deepEqual(report.input.externalScripts, []);
+  assert.equal(report.input.unresolvedDOMScripts, true);
+  assert.equal(report.verdict.confidence, 'medium');
+  assert.equal(report.coverage.state, 'partial');
+  assert.ok(report.coverage.reasons.includes('unresolved_dom_script'));
+});
+
 test('CLI reports an unresolved src set in the null namespace', () => {
   const source = `const script = document.createElement('script');
     script.setAttributeNS(null, 'src', runtimePath);
