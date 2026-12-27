@@ -291,6 +291,19 @@ test('CLI keeps a DOM destination unresolved when a compound type write may enab
   assert.ok(report.coverage.reasons.includes('unresolved_dom_script'));
 });
 
+test('CLI reports an unknown DOM script destination after a scoped lookup', () => {
+  const source = `const script = document.createElement('script');
+    script.src = runtimePath;
+    document.head.querySelectorAll('meta')[0].after(script);`;
+  const result = invoke(['analyze', '-', '--json'], source);
+  assert.equal(result.status, 0, result.stderr);
+  const report = JSON.parse(result.stdout);
+  assert.equal(report.input.unresolvedDOMScripts, true);
+  assert.equal(report.verdict.confidence, 'medium');
+  assert.equal(report.coverage.state, 'partial');
+  assert.ok(report.coverage.reasons.includes('unresolved_dom_script'));
+});
+
 test('CLI reports an unknown script destination from a DOM sibling insertion', () => {
   const source = `const script = document.createElement('script');
     script.src = runtimePath;
