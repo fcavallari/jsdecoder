@@ -214,6 +214,7 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
     return tag?.toLowerCase() === 'script';
   };
   const domScripts = new Map();
+  const removeSourceByName = Symbol('removeSourceByName');
   const scriptIdentity = (node) => definitionMatching(node, (source) => scriptCreation(source));
   const scriptRecord = (script) => {
     if (!domScripts.has(script)) domScripts.set(script, { insertions: [], sources: [], types: [], handoffs: [] });
@@ -677,8 +678,9 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
       }
       if (method === 'removeAttribute' || method === 'toggleAttribute') {
         const key = evaluator.string(node.arguments[0])?.toLowerCase();
-        if (key === undefined || key === 'type' || (key === 'src' && method === 'removeAttribute')) {
-          recordScriptProperty(callee.object, key ?? 'type', key === 'src' ? null : undefined, node, ancestors);
+        const removesSource = key === 'src' && (method === 'removeAttribute' || evaluator.value(node.arguments[1]) === false);
+        if (key === undefined || key === 'type' || removesSource) {
+          recordScriptProperty(callee.object, key ?? 'type', removesSource ? removeSourceByName : undefined, node, ancestors);
         }
       }
       if ((method === 'setAttributeNS' && node.arguments.length >= 3) ||
@@ -686,9 +688,15 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
         const namespace = evaluator.value(node.arguments[0]);
         const noNamespace = namespace === null || namespace === undefined || namespace === '';
         const key = evaluator.string(node.arguments[1]);
-        if ((noNamespace || !isPrimitive(namespace)) && (key === undefined || key === 'type')) {
+        if (noNamespace && key === 'src') {
+          recordScriptProperty(callee.object, key, method === 'setAttributeNS' ? node.arguments[2] : null, node, ancestors);
+        } else if ((noNamespace || !isPrimitive(namespace)) && (key === undefined || key === 'type')) {
           const value = noNamespace && key === 'type' && method === 'setAttributeNS' ? node.arguments[2] : undefined;
           recordScriptProperty(callee.object, 'type', value, node, ancestors);
+        }
+        if (!noNamespace && method === 'setAttributeNS' && (key === undefined || key === 'src')) {
+          const script = scriptIdentity(callee.object);
+          if (script) scriptRecord(script).competingSourceName = true;
         }
       }
       recordScriptArguments(node, method, ancestors);
@@ -764,8 +772,10 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
     },
   });
 
-  for (const { insertions, sources, types, handoffs, creationBlock } of domScripts.values()) {
+  for (const { insertions, sources, types, handoffs, creationBlock, competingSourceName } of domScripts.values()) {
     if (!insertions.length || !sources.length) continue;
+    // A removal by name can select a same-named attribute from another namespace.
+    const sourceChanges = competingSourceName ? sources.filter(({ value }) => value !== removeSourceByName) : sources;
     // A fresh element can only load the last src set before its first insertion in this block.
     let lastBeforeInsertion = -1;
     if (creationBlock && insertions.every(({ block }) => block === creationBlock)) {
@@ -778,13 +788,13 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
       }
       // Another call receiving the element may have inserted it earlier.
       if (handoffs.every(({ block, start }) => block === creationBlock && start > firstInsertion)) {
-        for (const { block, start } of sources) {
+        for (const { block, start } of sourceChanges) {
           if (block === creationBlock && start < firstInsertion) lastBeforeInsertion = Math.max(lastBeforeInsertion, start);
         }
       }
     }
-    for (const { value, start, block } of sources) {
-      if (value === null || (block === creationBlock && start < lastBeforeInsertion)) continue;
+    for (const { value, start, block } of sourceChanges) {
+      if (value === null || value === removeSourceByName || (block === creationBlock && start < lastBeforeInsertion)) continue;
       const target = scriptSpecifier(value);
       if (target === undefined) unresolvedDOMScripts = true;
       else if (target) externalScriptTargets.add(target);
