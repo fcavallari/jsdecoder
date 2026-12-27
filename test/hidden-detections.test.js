@@ -274,7 +274,8 @@ test('a worker under another name still runs its blob', () => {
 
 test('a script element assigned after its declaration counts as unread code', () => {
   for (const setup of ["var el; el = document.createElement('script');", "var el = null; el = document.createElement('script');",
-    "var el = document.createElement('img'); el = document.createElement('script');"]) {
+    "var el = document.createElement('img'); el = document.createElement('script');",
+    "var el = null, other; el = document.createElement('script'), other = 1;"]) {
     const report = analyze(`${setup} el.src = 'https://c.example.net/a.js'; document.head.appendChild(el);`);
     assert.deepEqual(report.input.externalScripts, ['https://c.example.net/a.js'], setup);
     assert.equal(report.verdict.confidence, 'medium', setup);

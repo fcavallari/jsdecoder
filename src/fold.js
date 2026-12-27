@@ -216,7 +216,7 @@ export function createEvaluator(ast, source, { runsAgain = false } = {}) {
   let steps = 0;
   let searching = false; // while the rotation of a string array is being tried out
   let bytes = 0;
-  const definitions = new Map(); // name -> { nodes: [value nodes], unstable: boolean }
+  const definitions = new Map(); // binding -> value nodes, instability, and total definition count
   const destructuredAliases = new Map(); // binding -> property and its declaration, for browser loader recognition
   const functions = new Map(); // name -> function node
   const stringArrays = new Map(); // array function or variable name -> { items, rotation, node }
@@ -229,8 +229,10 @@ export function createEvaluator(ast, source, { runsAgain = false } = {}) {
 
   const define = (id, node) => {
     destructuredAliases.delete(id);
-    if (!definitions.has(id)) definitions.set(id, { nodes: [], unstable: false });
-    if (node) definitions.get(id).nodes.push(node); else definitions.get(id).unstable = true;
+    if (!definitions.has(id)) definitions.set(id, { nodes: [], unstable: false, count: 0 });
+    const entry = definitions.get(id);
+    entry.count++;
+    if (node) entry.nodes.push(node); else entry.unstable = true;
   };
   const unstable = (pattern) => { const names = []; patternNames(pattern, names, name); for (const id of names) define(id, null); };
   const defineDestructuring = (declaration) => {
@@ -1318,6 +1320,10 @@ export function createEvaluator(ast, source, { runsAgain = false } = {}) {
     /** The single expression the variable an Identifier node refers to is ever given, when it has exactly one. */
     definitionOf(identifier) { return identifier?.type === 'Identifier' ? soleDefinition(name(identifier)) : undefined; },
     definitionAt,
+    bindingDefinitionCount(identifier) {
+      const id = name(identifier);
+      return reassigned.has(id) ? undefined : definitions.get(id)?.count;
+    },
     isAccessor(node) { const fn = this.functionNode(node); return Boolean(fn && accessors.has(fn)); },
     plumbing,
     /** Whether the value of a declaration is plumbing that goes once every lookup is resolved. */
