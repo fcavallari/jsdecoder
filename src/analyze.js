@@ -351,7 +351,9 @@ export function analyzeSync(given, options = {}, captureDecryptionContext = fals
         if (exact || id !== 'data-exfiltration') return anchor;
         return { ...anchor, approximate: true, site: { pass, start: node.start, end: node.end } };
       };
-      const result = collectFindings(tree, code, evaluator, locateFinding, { concealed, writtenScriptTargets });
+      const result = collectFindings(tree, code, evaluator, locateFinding, {
+        concealed, writtenScriptTargets, maxWrittenMarkupChars: MAX_WRITTEN_MARKUP_CHARS,
+      });
       for (const target of result.externalScriptTargets) {
         if (externalScripts.has(target)) continue;
         if (target.length > remainingScriptChars) {

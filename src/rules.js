@@ -257,7 +257,6 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
     if (element || (expectedTag && expectedTag !== 'script')) return element;
     return certainlyAssignedScript(node, ancestors);
   };
-  const scriptIdentity = (node, ancestors) => elementIdentity(node, 'script', ancestors);
   const elementRecord = (element) => {
     if (!domElements.has(element)) domElements.set(element, { insertions: [], sources: [], types: [], handoffs: [] });
     return domElements.get(element);
@@ -289,6 +288,7 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
   };
   const recordElementProperty = (receiver, key, value, node, ancestors, operator = '=') => {
     if (key !== 'src' && key !== 'type' && key !== 'srcdoc' && key !== undefined) return;
+    if (key === undefined) markUncertainSource(receiver, 'iframe', ancestors);
     const element = elementIdentity(receiver, key === 'srcdoc' ? 'iframe' : 'script', ancestors);
     if (!element) return;
     const record = elementRecord(element);
@@ -301,9 +301,9 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
     } else if (key === 'src') record.sources.push({ ...change, operator });
     else record.types.push(change);
   };
-  const markUncertainScriptSource = (receiver, ancestors) => {
-    const script = scriptIdentity(receiver, ancestors);
-    if (script) elementRecord(script).sourceOrderUncertain = true;
+  const markUncertainSource = (receiver, tag, ancestors) => {
+    const element = elementIdentity(receiver, tag, ancestors);
+    if (element) elementRecord(element).sourceOrderUncertain = true;
   };
   const recordSvgAttribute = (node, method, ancestors) => {
     const namespaced = method.endsWith('NS');
@@ -380,6 +380,54 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
         else if (staysNonempty || ((!possible || operator === '||=') && scriptSpecifier(value))) hasSource = true;
         else hasSource = undefined;
       }
+    }
+    return writes;
+  };
+  const iframeMarkup = (expression) => {
+    const value = evaluator.value(expression);
+    return isPrimitive(value) ? String(value) : undefined;
+  };
+  const resolveCompoundSrcdocChanges = (changes, ordered) => {
+    // The getter returns the literal attribute text, or an empty string when absent.
+    let current = ordered ? '' : undefined;
+    const truthiness = (html) => html === undefined ? undefined : Boolean(html);
+    let nonempty = truthiness(current);
+    // Several known alternatives can lack a single current string without leaving unknown markup.
+    let unknownMarkup = !ordered;
+    const writes = [];
+    for (const change of changes) {
+      const { operator, value } = change;
+      if (operator === '=') {
+        if (ordered) {
+          current = value === null || value === removeSourceByName ? '' : iframeMarkup(value);
+          nonempty = truthiness(current);
+          unknownMarkup = current === undefined;
+        }
+        writes.push(change);
+        continue;
+      }
+      if (operator === '??=' || (operator !== '+=' && nonempty === (operator === '||='))) continue;
+      const right = iframeMarkup(value);
+      if (ordered && operator === '+=' && right === '') continue;
+      const conditional = nonempty === undefined;
+      let html = right;
+      // An ordered &&= can only leave the old value in place when it is empty.
+      let possible = conditional && (!ordered || operator === '||=');
+      if (operator === '+=') {
+        html = current !== undefined && right !== undefined &&
+          current.length + right.length <= options.maxWrittenMarkupChars ? current + right : undefined;
+        // Even if the complete document is unknown, a known prefix can contain script references.
+        possible = html === undefined;
+        if (ordered) nonempty = nonempty === true || Boolean(right) ? true : truthiness(html);
+      } else if (ordered && (!conditional || truthiness(right) === (operator === '||='))) {
+        nonempty = truthiness(right);
+      }
+      const unknownFallback = conditional && operator === '||=' && unknownMarkup;
+      if (ordered) {
+        current = nonempty === false ? '' : conditional && operator !== '+=' ? undefined : html;
+        unknownMarkup = html === undefined || unknownFallback;
+      }
+      writes.push({ ...change, html, possible, unknownFallback });
     }
     return writes;
   };
@@ -952,12 +1000,13 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
       }
       if (method === 'removeAttribute' || method === 'toggleAttribute') {
         const key = evaluator.string(node.arguments[0])?.toLowerCase();
-        const removesSource = (key === 'src' || key === 'srcdoc') &&
-          (method === 'removeAttribute' || evaluator.value(node.arguments[1]) === false);
+        const source = key === 'src' || key === 'srcdoc';
+        const force = source && method === 'toggleAttribute' ? evaluator.value(node.arguments[1]) : undefined;
+        const removesSource = source && (method === 'removeAttribute' || force === false);
         if (key === undefined || key === 'type' || removesSource) {
           recordElementProperty(callee.object, key, removesSource ? removeSourceByName : undefined, node, ancestors);
-        } else if (key === 'src') {
-          markUncertainScriptSource(callee.object, ancestors);
+        } else if (key === 'src' || (key === 'srcdoc' && force !== true)) {
+          markUncertainSource(callee.object, key === 'src' ? 'script' : 'iframe', ancestors);
         }
       }
       if ((method === 'setAttributeNS' && node.arguments.length >= 3) ||
@@ -977,8 +1026,12 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
           const element = elementIdentity(callee.object, tag, ancestors);
           if (element) elementRecord(element).competingSourceName = true;
         }
-        if (!isPrimitive(namespace) && method === 'removeAttributeNS' && (key === undefined || key === 'src')) {
-          markUncertainScriptSource(callee.object, ancestors);
+        if (!isPrimitive(namespace) && method === 'setAttributeNS' && key === 'srcdoc') {
+          markUncertainSource(callee.object, 'iframe', ancestors);
+        }
+        if (!isPrimitive(namespace) && method === 'removeAttributeNS') {
+          if (key === undefined || key === 'src') markUncertainSource(callee.object, 'script', ancestors);
+          if (key === undefined || key === 'srcdoc') markUncertainSource(callee.object, 'iframe', ancestors);
         }
       }
       recordElementArguments(node, method, ancestors);
@@ -1027,8 +1080,10 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
     },
     AssignmentExpression(node, _state, ancestors) {
       const key = property(node.left);
-      if (key === 'src') {
-        recordElementProperty(node.left.object, key, node.right, node, ancestors, node.operator);
+      if (key === 'src' || key === 'srcdoc') {
+        if (key === 'src' || ['=', '+=', '||=', '&&=', '??='].includes(node.operator)) {
+          recordElementProperty(node.left.object, key, node.right, node, ancestors, node.operator);
+        } else markUncertainSource(node.left.object, 'iframe', ancestors);
       } else if (node.left.type === 'MemberExpression' && key === undefined) {
         recordElementProperty(node.left.object, key, undefined, node, ancestors);
       } else if (node.operator === '=') recordElementProperty(node.left.object, key, node.right, node, ancestors);
@@ -1049,7 +1104,8 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
       if (node.argument.type !== 'MemberExpression') return;
       const key = property(node.argument);
       if (key === undefined || key === 'type') recordElementProperty(node.argument.object, key, undefined, node, ancestors);
-      else if (key === 'src') markUncertainScriptSource(node.argument.object, ancestors);
+      else if (key === 'src') markUncertainSource(node.argument.object, 'script', ancestors);
+      else if (key === 'srcdoc') markUncertainSource(node.argument.object, 'iframe', ancestors);
     },
   });
 
@@ -1078,9 +1134,15 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
       }
     }
     if (sourceChanges.some(({ operator }) => operator !== '=')) {
-      const ordered = firstInsertion !== undefined && !handoffs.length && !competingSourceName && !sourceOrderUncertain &&
+      const lastRelevant = isIframe ? Math.max(
+        insertions.reduce((last, { start }) => Math.max(last, start), 0),
+        sources.reduce((last, { start }) => Math.max(last, start), 0),
+      ) : Infinity;
+      const mayWriteThroughHandoff = handoffs.some(({ block, start }) => block !== creationBlock || start <= lastRelevant);
+      const namespaceConflict = competingSourceName && (!isIframe || sources.some(({ byName, value }) => byName || value === removeSourceByName));
+      const ordered = firstInsertion !== undefined && !mayWriteThroughHandoff && !namespaceConflict && !sourceOrderUncertain &&
         sourceChanges.every(({ block }) => block === creationBlock);
-      sourceChanges = resolveCompoundSourceChanges(sourceChanges, ordered);
+      sourceChanges = isIframe ? resolveCompoundSrcdocChanges(sourceChanges, ordered) : resolveCompoundSourceChanges(sourceChanges, ordered);
     }
     // Only a definite write can supersede an earlier candidate before the first insertion.
     let lastBeforeInsertion = -1;
@@ -1092,15 +1154,12 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
         }
       }
     }
-    for (const { value, start, block } of sourceChanges) {
+    for (const { value, start, block, operator, html, unknownFallback } of sourceChanges) {
       if (value === null || value === removeSourceByName || (block === creationBlock && start < lastBeforeInsertion)) continue;
       if (isIframe) {
-        const markup = evaluator.value(value);
-        if (!isPrimitive(markup)) unresolvedIframeSrcdoc = true;
-        else {
-          const html = String(markup);
-          if (html) recordMarkupScripts([html], html.length);
-        }
+        const markup = operator === '=' ? iframeMarkup(value) : html;
+        if (markup === undefined || unknownFallback) unresolvedIframeSrcdoc = true;
+        if (markup) recordMarkupScripts([markup], markup.length);
         continue;
       }
       recordDOMScript(value);

@@ -282,6 +282,23 @@ test('CLI reports an unresolved iframe srcdoc independently of unresolved script
   assert.deepEqual(report.coverage.reasons, ['unresolved_iframe_srcdoc', 'limited_confidence']);
 });
 
+test('CLI reports partial coverage for indeterminate compound iframe srcdoc', () => {
+  const source = `const frame = document.createElement('iframe');
+    frame.srcdoc = '<p>Preview</p>';
+    frame.srcdoc += runtimeMarkup;
+    frame.srcdoc ||= '<script src="./skipped.js"></script>';
+    document.body.lastElementChild.append(frame);`;
+  const result = invoke(['analyze', '-', '--json'], source);
+  assert.equal(result.status, 0, result.stderr);
+  const report = JSON.parse(result.stdout);
+  assert.deepEqual(report.input.externalScripts, []);
+  assert.equal(report.input.unresolvedDOMScripts, undefined);
+  assert.equal(report.input.unresolvedIframeSrcdoc, true);
+  assert.equal(report.verdict.confidence, 'medium');
+  assert.equal(report.coverage.state, 'partial');
+  assert.ok(report.coverage.reasons.includes('unresolved_iframe_srcdoc'));
+});
+
 test('CLI reports external scripts from a single document.writeln call', () => {
   const result = invoke(['analyze', '-', '--json'], `document.writeln('<scr', 'ipt src="./widget.js"></script>');`);
   assert.equal(result.status, 0, result.stderr);
