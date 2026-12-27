@@ -156,6 +156,7 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
   let unresolvedWorkerScripts = false;
   let unresolvedDOMScripts = false;
   let unresolvedIframeSrcdoc = false;
+  let unresolvedDocumentWrite = false;
   const definitionMatching = (node, matches, readDefinition = evaluator.definitionAt) => {
     for (let depth = 0; node && depth < 16; depth++) {
       if (matches(node)) return node;
@@ -745,8 +746,12 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
     const parts = [];
     let length = 0;
     for (const argument of args) {
-      const value = evaluator.value(argument);
-      if (!isPrimitive(value)) return;
+      // A hole in a spread array contributes undefined. A literal null is an AST node.
+      const value = argument === null ? undefined : evaluator.value(argument);
+      if (!isPrimitive(value)) {
+        unresolvedDocumentWrite = true;
+        return;
+      }
       const part = String(value);
       parts.push(part);
       length += part.length;
@@ -999,7 +1004,7 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
       }
       if ((method === 'write' || method === 'writeln') && documentObject(callee.object)) {
         if (node.arguments.some(markup)) { add('dom-injection', node); targeted(node, ancestors); }
-        recordWrittenScripts(method, node.arguments);
+        recordWrittenScripts(method, args);
       }
       if (method === 'insertAdjacentHTML') {
         if (markup(node.arguments[1])) { add('dom-injection', node); targeted(node, ancestors); }
@@ -1222,5 +1227,5 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
     add('checkout-review', paymentNumber, 'Payment field labels and sensitive browser data in one script.');
   }
   const findings = [...found.values()];
-  return { findings, layers, externalScriptTargets, unresolvedDynamicImports, unresolvedImportScripts, unresolvedWorkerScripts, unresolvedDOMScripts, unresolvedIframeSrcdoc, stats: { unresolvedCode: Boolean(stats.unresolvedCode), unreadDynamicCode: stats.unreadDynamicCode, calls: stats.calls, opaqueCalls: stats.opaqueCalls, tableCalls: stats.tableCalls, identifiers: stats.identifiers.size, hexIdentifiers: stats.hexIdentifiers.size } };
+  return { findings, layers, externalScriptTargets, unresolvedDynamicImports, unresolvedImportScripts, unresolvedWorkerScripts, unresolvedDOMScripts, unresolvedIframeSrcdoc, unresolvedDocumentWrite, stats: { unresolvedCode: Boolean(stats.unresolvedCode), unreadDynamicCode: stats.unreadDynamicCode, calls: stats.calls, opaqueCalls: stats.opaqueCalls, tableCalls: stats.tableCalls, identifiers: stats.identifiers.size, hexIdentifiers: stats.hexIdentifiers.size } };
 }
