@@ -418,6 +418,75 @@ test('document write coverage bounds the total markup scanned', () => {
   assert.match(report.verdict.reasons.join(), /analysis budget ran out/i);
 });
 
+test('static fragment insertions report external scripts from iframe srcdoc', () => {
+  const frame = (file) => JSON.stringify(`<iframe srcdoc="&lt;script src=&quot;./${file}.js&quot;&gt;&lt;/script&gt;"></iframe>`);
+  const report = analyze(`
+    const body = document.body;
+    body.innerHTML = ${frame('inner')};
+    document.querySelector('#anchor').outerHTML = ${frame('outer')};
+    document.querySelector('section').insertAdjacentHTML('BeforeEnd', ${frame('inside')});
+    document.getElementById('anchor').insertAdjacentHTML('afterend', ${frame('sibling')});
+  `);
+  assert.deepEqual(report.input.externalScripts, ['./inner.js', './outer.js', './inside.js', './sibling.js']);
+  assert.equal(report.verdict.confidence, 'medium');
+});
+
+test('fragment coverage requires a recognizable HTML insertion', () => {
+  const frame = JSON.stringify('<iframe srcdoc="&lt;script src=&quot;./unused.js&quot;&gt;&lt;/script&gt;"></iframe>');
+  const report = analyze(`
+    const detached = document.createElement('div');
+    detached.innerHTML = ${frame};
+    detached.outerHTML = ${frame};
+    detached.insertAdjacentHTML('beforeend', ${frame});
+    document.querySelector('template').innerHTML = ${frame};
+    document.querySelector('textarea').innerHTML = ${frame};
+    document.scripts.item(0).innerHTML = ${frame};
+    document.scripts[0].insertAdjacentHTML('beforeend', ${frame});
+    document.querySelector('svg').querySelector('section').innerHTML = ${frame};
+    document.documentElement.outerHTML = ${frame};
+    document.documentElement.insertAdjacentHTML('beforebegin', ${frame});
+    document.body.insertAdjacentHTML('invalid', ${frame});
+    document.body.insertAdjacentHTML(runtimePosition, ${frame});
+    document.body.innerHTML = runtimeMarkup;
+    function shadow(document) { document.body.innerHTML = ${frame}; }
+  `);
+  assert.deepEqual(report.input.externalScripts, []);
+  assert.equal(report.input.unresolvedIframeSrcdoc, undefined);
+  assert.equal(report.verdict.confidence, 'high');
+});
+
+test('fragment coverage skips inactive iframe markup and keeps active srcdoc references', () => {
+  const frame = (file, attributes = '') => `<iframe ${attributes} srcdoc="&lt;script src=&quot;./${file}.js&quot;&gt;&lt;/script&gt;"></iframe>`;
+  const markup = [
+    `<template><template>${frame('template')}</template>${frame('outer-template')}</template>`,
+    `<textarea>${frame('text')}</textarea>`,
+    `<svg>${frame('foreign')}</svg>`,
+    frame('sandboxed', 'sandbox="allow-forms"'),
+    frame('sandboxed-entity', 'sandbox="allow-scripts&nbsp;allow-forms"'),
+    frame('allowed', 'sandbox="allow-forms ALLOW-SCRIPTS"'),
+    frame('ordinary'),
+    '<iframe srcdoc="&lt;script src=&quot;./unclosed-script.js&quot;&gt;"></iframe>',
+    '<style>' + frame('unclosed-text'),
+  ].join('');
+  const report = analyze(`
+    document.body.innerHTML = ${JSON.stringify(markup)};
+    document.body.innerHTML = ${JSON.stringify(frame('unclosed-frame').replace('</iframe>', '') + frame('iframe-text'))};
+  `);
+  assert.deepEqual(report.input.externalScripts, ['./allowed.js', './ordinary.js', './unclosed-frame.js']);
+  assert.equal(report.verdict.confidence, 'medium');
+});
+
+test('fragment srcdoc coverage shares the document write markup budget', () => {
+  const report = analyze(`
+    const padding = ' '.repeat(400000);
+    document.write(padding, '<script src="./first.js"></script>');
+    document.write(padding, '<script src="./second.js"></script>');
+    document.body.innerHTML = padding + '<iframe srcdoc="&lt;script src=&quot;./too-late.js&quot;&gt;&lt;/script&gt;"></iframe>';
+  `);
+  assert.deepEqual(report.input.externalScripts, ['./first.js', './second.js']);
+  assert.match(report.verdict.reasons.join(), /analysis budget ran out/i);
+});
+
 test('inserted iframes contribute external scripts from static srcdoc writes', () => {
   const report = analyze(`
     const frame = document.createElement('iframe');

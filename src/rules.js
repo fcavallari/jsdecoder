@@ -8,6 +8,9 @@ import { collectRtcExecution } from './rtc-flow.js';
 import { hostedPaymentReplacement } from './payment-skimmer.js';
 import { isJavaScriptType } from './html.js';
 
+const HTML_FRAGMENT_CONTAINERS = new Set(['body', 'div', 'main', 'section', 'article', 'aside', 'nav', 'header',
+  'footer', 'address', 'blockquote', 'details', 'dialog', 'figure', 'figcaption', 'form', 'fieldset', 'ul', 'ol', 'li', 'p', 'span']);
+
 // Nodes that always run the expressions inside them, unlike &&, ?: or an optional chain.
 const UNCONDITIONAL = new Set(['ExpressionStatement', 'VariableDeclaration', 'VariableDeclarator', 'AssignmentExpression',
   'MemberExpression', 'CallExpression', 'NewExpression', 'UnaryExpression', 'BinaryExpression']);
@@ -438,7 +441,16 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
     const key = evaluator.value(node);
     return (typeof key === 'number' || typeof key === 'string') && /^(?:0|[1-9]\d*)$/.test(key);
   };
-  const documentElement = (node) => {
+  const htmlFragmentLookup = (method, argument) => {
+    const selector = evaluator.string(argument)?.trim();
+    if (!selector) return false;
+    if (method === 'getElementById' || method === 'getElementsByClassName') return true;
+    if (method === 'getElementsByTagName') return HTML_FRAGMENT_CONTAINERS.has(selector.toLowerCase());
+    // The parser context for a complex selector may be a template, text element, or foreign element.
+    const simple = /^(?:([a-z][\w-]*))?(?:[.#][\w-]+)*$/i.exec(selector);
+    return Boolean(simple && (!simple[1] || HTML_FRAGMENT_CONTAINERS.has(simple[1].toLowerCase())));
+  };
+  const documentElement = (node, fragment = false) => {
     let element;
     let collectionAccess;
     // Spend the same depth budget on both lexical aliases and DOM lookup steps.
@@ -450,11 +462,13 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
       if (node.type === 'MemberExpression') {
         const key = property(node);
         if (collectionAccess) {
-          if (key === 'scripts' && documentObject(node.object)) return element;
+          if (key === 'scripts' && documentObject(node.object)) return fragment ? undefined : element;
           if (key !== 'children') return undefined;
           collectionAccess = undefined;
         } else {
-          if (['head', 'body', 'documentElement', 'currentScript'].includes(key) && documentObject(node.object)) return element ?? node;
+          if (['head', 'body', 'documentElement', 'currentScript'].includes(key) && documentObject(node.object)) {
+            return fragment && key === 'currentScript' ? undefined : element ?? node;
+          }
           if (node.computed && staticCollectionIndex(node.property)) collectionAccess = 'item';
           else if (key !== 'firstElementChild' && key !== 'lastElementChild') return undefined;
         }
@@ -478,7 +492,7 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
         ? method === 'getElementsByTagName' || method === 'getElementsByClassName' ||
           (method === 'querySelectorAll' && collectionAccess === 'item')
         : method === 'querySelector' || (onDocument && method === 'getElementById');
-      if (!lookup) return undefined;
+      if (!lookup || (fragment && !htmlFragmentLookup(method, node.arguments[0]))) return undefined;
       element ??= node;
       if (onDocument) return element;
       node = receiver;
@@ -488,9 +502,9 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
   };
   const insertionTarget = (node) => definitionMatching(node, (target) => documentObject(target) ||
     (['parentNode', 'parentElement'].includes(property(target)) && documentElement(target.object))) || documentElement(node);
-  const insertionElement = (node) => documentElement(node) || definitionMatching(node, (target) => {
+  const insertionElement = (node, fragment = false) => documentElement(node, fragment) || definitionMatching(node, (target) => {
     if (property(target) !== 'parentElement') return false;
-    const child = documentElement(target.object);
+    const child = documentElement(target.object, fragment);
     return child && property(child) !== 'documentElement';
   });
   const expandLiteralSpreads = (args) => {
@@ -719,8 +733,12 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
     return false;
   };
   const markup = (node) => MARKUP_THAT_RUNS.test(stringPieces(node).join(''));
-  const recordMarkupScripts = (parts, length) => {
-    for (const target of options.writtenScriptTargets?.(parts, length) ?? []) externalScriptTargets.add(target);
+  const recordMarkupScripts = (parts, length, mode) => {
+    for (const target of options.writtenScriptTargets?.(parts, length, mode) ?? []) externalScriptTargets.add(target);
+  };
+  const recordFragmentScripts = (expression) => {
+    const html = evaluator.string(expression);
+    if (html) recordMarkupScripts([html], html.length, 'fragment');
   };
   const recordWrittenScripts = (method, args) => {
     if (!args.length || !options.writtenScriptTargets) return;
@@ -983,7 +1001,16 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
         if (node.arguments.some(markup)) { add('dom-injection', node); targeted(node, ancestors); }
         recordWrittenScripts(method, node.arguments);
       }
-      if (method === 'insertAdjacentHTML' && markup(node.arguments[1])) { add('dom-injection', node); targeted(node, ancestors); }
+      if (method === 'insertAdjacentHTML') {
+        if (markup(node.arguments[1])) { add('dom-injection', node); targeted(node, ancestors); }
+        if (!hasUnknownSpread(args, 2)) {
+          const position = evaluator.string(args[0])?.toLowerCase();
+          const element = insertionElement(callee.object, true);
+          const inside = position === 'afterbegin' || position === 'beforeend';
+          const beside = position === 'beforebegin' || position === 'afterend';
+          if (element && (inside || (beside && property(element) !== 'documentElement'))) recordFragmentScripts(args[1]);
+        }
+      }
       if (isLocationCall(callee)) {
         targeted(node, ancestors);
         if (hiddenAddress(node.arguments[0])) add('hidden-redirect', node);
@@ -1098,6 +1125,10 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
       }
       if (key === 'src') scriptAddress(node.left.object, node.right, node, ancestors);
       if ((key === 'innerHTML' || key === 'outerHTML' || key === 'srcdoc') && markup(node.right)) { add('dom-injection', node); targeted(node, ancestors); }
+      if ((key === 'innerHTML' || key === 'outerHTML') && node.operator === '=') {
+        const element = insertionElement(node.left.object, true);
+        if (element && (key === 'innerHTML' || property(element) !== 'documentElement')) recordFragmentScripts(node.right);
+      }
       if (isLocationWrite(node.left)) {
         targeted(node, ancestors);
         if (hiddenAddress(node.right)) add('hidden-redirect', node);
