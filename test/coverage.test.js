@@ -375,6 +375,90 @@ test('document write coverage bounds the total markup scanned', () => {
   assert.match(report.verdict.reasons.join(), /analysis budget ran out/i);
 });
 
+test('inserted iframes contribute external scripts from static srcdoc writes', () => {
+  const report = analyze(`
+    const frame = document.createElement('iframe');
+    frame.srcdoc = '<script src="./one.js"></script>';
+    document.body.append(frame);
+
+    const other = window.document.createElement('IFRAME');
+    const alias = other;
+    const folder = './';
+    alias.setAttribute('src' + 'doc', '<script type="module" src="' + folder + 'two.js"></script>');
+    document.body.appendChild(other);
+
+    const late = document.createElement('iframe');
+    document.body.prepend(late);
+    late.srcdoc = '<script src="./one.js"></script><script src="./late.js"></script>';
+  `);
+  assert.deepEqual(report.input.externalScripts, ['./one.js', './two.js', './late.js']);
+  assert.equal(report.verdict.confidence, 'medium');
+  assert.match(report.verdict.reasons.join(), /External script contents were not analyzed/);
+});
+
+test('iframe srcdoc coverage keeps writes that can apply at insertion', () => {
+  const report = analyze(`
+    const frame = document.createElement('iframe');
+    frame.srcdoc = '<script src="./superseded.js"></script>';
+    frame.setAttribute('srcdoc', '<script src="./current.js"></script>');
+    document.body.append(frame);
+    frame.srcdoc = '<script src="./later.js"></script>';
+
+    const unknown = document.createElement('iframe');
+    unknown.srcdoc = '<script src="./superseded-by-runtime.js"></script>';
+    unknown.srcdoc = runtimeMarkup;
+    document.body.append(unknown);
+
+    const removed = document.createElement('iframe');
+    removed.srcdoc = '<script src="./removed.js"></script>';
+    removed.removeAttribute('srcdoc');
+    document.body.append(removed);
+  `);
+  assert.deepEqual(report.input.externalScripts, ['./current.js', './later.js']);
+  assert.equal(report.input.unresolvedDOMScripts, undefined);
+});
+
+test('iframe srcdoc coverage requires a real iframe and recognizable insertion', () => {
+  const report = analyze(`
+    const detached = document.createElement('iframe');
+    detached.srcdoc = '<script src="./detached.js"></script>';
+    const mockParent = { append() {} };
+    mockParent.append(detached);
+
+    function shadow(document) {
+      const frame = document.createElement('iframe');
+      frame.setAttribute('srcdoc', '<script src="./fake.js"></script>');
+      globalThis.document.body.append(frame);
+    }
+    const div = document.createElement('div');
+    div.srcdoc = '<script src="./div.js"></script>';
+    document.body.append(div);
+
+    const inert = document.createElement('iframe');
+    inert.srcdoc = '<script type="application/json" src="./data.js"></script>';
+    document.body.append(inert);
+  `);
+  assert.deepEqual(report.input.externalScripts, []);
+  assert.equal(report.verdict.confidence, 'high');
+});
+
+test('iframe srcdoc coverage preserves candidates when another namespace can absorb a write or removal', () => {
+  const report = analyze(`
+    const written = document.createElement('iframe');
+    written.setAttributeNS('urn:example', 'srcdoc', 'other namespace');
+    written.srcdoc = '<script src="./kept-after-write.js"></script>';
+    written.setAttribute('srcdoc', '<script src="./possible-write.js"></script>');
+    document.body.append(written);
+
+    const removed = document.createElement('iframe');
+    removed.setAttributeNS('urn:example', 'srcdoc', 'other namespace');
+    removed.srcdoc = '<script src="./kept-after-removal.js"></script>';
+    removed.removeAttribute('srcdoc');
+    document.body.append(removed);
+  `);
+  assert.deepEqual(report.input.externalScripts, ['./kept-after-write.js', './possible-write.js', './kept-after-removal.js']);
+});
+
 for (const insertion of [
   "document.head.replaceChildren(' ', script)",
   "document.head.replaceChild(script, document.querySelector('meta'))",
