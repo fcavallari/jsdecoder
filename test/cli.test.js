@@ -283,6 +283,20 @@ test('CLI reports external scripts in a static srcdoc on an inserted iframe', ()
   assert.ok(report.coverage.reasons.includes('external_scripts_not_analyzed'));
 });
 
+test('CLI reports a fragment iframe dependency while excluding direct fragment scripts', () => {
+  const markup = '<script src="./inert.js"></script>' +
+    '<iframe srcdoc="&lt;script src=&quot;./preview.js&quot;&gt;&lt;/script&gt;"></iframe>';
+  const source = `document.body.insertAdjacentHTML('beforeend', ${JSON.stringify(markup)});`;
+  const result = invoke(['analyze', '-', '--json'], source);
+  assert.equal(result.status, 0, result.stderr);
+  const report = JSON.parse(result.stdout);
+  assert.deepEqual(report.input.externalScripts, ['./preview.js']);
+  assert.equal(report.input.unresolvedIframeSrcdoc, undefined);
+  assert.equal(report.verdict.confidence, 'medium');
+  assert.equal(report.coverage.state, 'partial');
+  assert.ok(report.coverage.reasons.includes('external_scripts_not_analyzed'));
+});
+
 test('CLI reports an unresolved iframe srcdoc independently of unresolved script destinations', () => {
   const result = invoke(['analyze', '-', '--json'], `const frame = document.createElement('iframe');
     frame.setAttributeNS('', 'srcdoc', runtimeMarkup);

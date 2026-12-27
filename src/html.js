@@ -27,13 +27,15 @@ export function startsLikeHtml(text) {
   return HTML_START.test(text);
 }
 
-function decodeEntities(text) {
+function decodeEntities(text, preserveNbsp = false) {
   return text.replace(/&(#x[0-9a-f]+|#\d+|[a-z]+);?/gi, (match, body) => {
     if (body[0] === '#') {
       const code = body[1].toLowerCase() === 'x' ? parseInt(body.slice(2), 16) : parseInt(body.slice(1), 10);
       return Number.isFinite(code) && code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : match;
     }
-    return ENTITIES.get(body.toLowerCase()) ?? (match.endsWith(';') ? STRICT_ENTITIES.get(body) : undefined) ?? match;
+    const lower = body.toLowerCase();
+    if (preserveNbsp && lower === 'nbsp') return '\u00a0';
+    return ENTITIES.get(lower) ?? (match.endsWith(';') ? STRICT_ENTITIES.get(body) : undefined) ?? match;
   });
 }
 
@@ -133,20 +135,20 @@ export function extractScripts(text, depth = 0) {
   return extractHtmlScripts(text, depth);
 }
 
-export function extractWrittenScriptTargets(text) {
-  return extractHtmlScripts(text, 0, true).externalScripts;
+export function extractWrittenScriptTargets(text, mode = 'written') {
+  return extractHtmlScripts(text, 0, mode).externalScripts;
 }
 
-function extractHtmlScripts(text, depth, writtenMarkup = false) {
+function extractHtmlScripts(text, depth, mode = 'page') {
   // The content of a <title> or <style> is text, so a comment or quote left open in it ends with it. Inside
   // an SVG the same tags hold markup, and there it does not. Telling which applies takes a full HTML parser,
   // so a page where it matters is read both ways and whatever either reading finds is kept. Without an SVG,
   // MathML or <select>, the first reading is the right one, and the page is not called ambiguous.
-  const page = scan(text, depth, true, writtenMarkup);
-  if (!page.clipped) return page;
+  const page = scan(text, depth, true, mode);
+  if (!page.clipped || mode === 'fragment') return page;
   const mixed = /<(?:svg|math|select)[\t\n\f\r />]/i.test(text);
-  if (writtenMarkup && !mixed) return page;
-  const other = scan(text, depth, false, writtenMarkup);
+  if (mode === 'written' && !mixed) return page;
+  const other = scan(text, depth, false, mode);
   const merged = (key, name) => [...new Map([...page[name], ...other[name]].map((item) => [key(item), item])).values()].sort((a, b) => a.base - b.base);
   return {
     kind: 'html',
@@ -159,7 +161,7 @@ function extractHtmlScripts(text, depth, writtenMarkup = false) {
 }
 
 /** One reading of a page. With `clip`, nothing opened inside a text element reaches past its closing tag. */
-function scan(text, depth, clip, writtenMarkup) {
+function scan(text, depth, clip, mode) {
   const chunks = [];
   const externalScripts = [];
   // Markup that acts without any script: a meta refresh to another site, a remote frame kept out of sight.
@@ -183,6 +185,9 @@ function scan(text, depth, clip, writtenMarkup) {
   let endless = false; // a script was found that never closes
   const foreign = []; // the open <svg> and <math> elements, and each <foreignObject> in them
   let foreignObjects = 0; // how many of those are a <foreignObject>, so that a stray end tag costs no search
+  const fragment = mode === 'fragment';
+  let templateDepth = 0;
+  let selectDepth = 0;
   let ambiguous = false;
   const quoteEnd = { '"': searcher(text, /"/g), "'": searcher(text, /'/g) };
   // Where the open text elements close, innermost last. Nothing is read past `limit`, the nearest of them.
@@ -270,12 +275,18 @@ function scan(text, depth, clip, writtenMarkup) {
       else if (tagName === 'foreignobject') { if (foreignObjects) { foreign.length = foreign.lastIndexOf(tagName); foreignObjects--; } }
       else if (foreign.at(-1) === tagName) foreign.pop();
     }
+    const completeTag = cursor < limit && !noscript && !closings.length;
+    if (fragment && completeTag && !foreign.length) {
+      if (tagName === 'template') templateDepth = Math.max(0, templateDepth + (closingTag ? -1 : 1));
+      if (tagName === 'select' && !templateDepth) selectDepth = Math.max(0, selectDepth + (closingTag ? -1 : 1));
+      if (tagName === 'plaintext' && !closingTag && !templateDepth && !selectDepth) break;
+    }
     if (closingTag) {
       if (tagName === 'noscript') noscript = false;
       continue;
     }
     // A standalone write must contain the full start tag to supply a reliable src.
-    const collectExternal = !writtenMarkup || (cursor < limit && !noscript && !closings.length);
+    const collectExternal = mode === 'page' || (completeTag && !templateDepth && !selectDepth);
 
     for (const { name: attributeName, raw, base } of attributes) {
       const decoded = decodeEntities(raw);
@@ -289,24 +300,33 @@ function scan(text, depth, clip, writtenMarkup) {
         chunks.push({ code, base: base + Math.min(skip, raw.length), end: base + raw.length, exact: code === raw.slice(skip), label: `javascript: URL in ${attributeName}`, body: true });
       }
     }
-    const value = (wanted) => { const found = attributes.find((item) => item.name === wanted); return found ? decodeEntities(found.raw) : undefined; };
+    const value = (wanted) => {
+      const found = attributes.find((item) => item.name === wanted);
+      return found ? decodeEntities(found.raw, fragment) : undefined;
+    };
     tags++;
     if (tagName === 'noscript' && !noscript) { noscript = true; noscriptLimit = limit; }
+    let textToEnd = false;
     if (clip && TEXT_ELEMENTS.has(tagName)) {
       if (!closingOf.has(tagName)) closingOf.set(tagName, searcher(text, new RegExp(`</${tagName}(?=[\\s>/])`, 'gi')));
       const closing = closingOf.get(tagName)(at)?.index;
       if (closing < limit) closings.push(limit = closing);
+      else textToEnd = fragment && completeTag && !foreign.length;
     }
     // A frame's srcdoc is a page of its own, and its scripts run.
-    const inner = tagName === 'iframe' ? attributes.find((item) => item.name === 'srcdoc') : undefined;
+    const sandbox = fragment && tagName === 'iframe' ? value('sandbox') : undefined;
+    const activeFrame = !fragment || (collectExternal && !foreign.length &&
+      (sandbox === undefined || /(?:^|[\t\n\f\r ])allow-scripts(?:$|[\t\n\f\r ])/i.test(sandbox)));
+    const inner = tagName === 'iframe' && activeFrame ? attributes.find((item) => item.name === 'srcdoc') : undefined;
     if (inner?.raw.trim() && depth >= MAX_FRAMES) ambiguous = true;
     else if (inner?.raw.trim()) {
-      const page = extractHtmlScripts(decodeEntities(inner.raw), depth + 1, writtenMarkup);
+      const page = extractHtmlScripts(decodeEntities(inner.raw, fragment), depth + 1, mode);
       for (const chunk of page.chunks) chunks.push({ ...chunk, base: inner.base, end: inner.base + inner.raw.length, exact: false, label: `${chunk.label} in srcdoc`, ...(chunk.pair && { pair: `${inner.base}/${chunk.pair}` }) });
       if (page.ambiguous) ambiguous = true;
       if (collectExternal) externalScripts.push(...page.externalScripts);
       for (const element of page.elements ?? []) elements.push({ ...element, base: open, end: at });
     }
+    if (textToEnd) break;
     if (elements.length < MAX_ELEMENTS) {
       if (tagName === 'meta' && (value('http-equiv') ?? '').trim().toLowerCase() === 'refresh') {
         const target = /^\s*([\d.]*)\s*[;,]?\s*(?:url\s*=\s*)?["']?\s*(.*?)["']?\s*$/i.exec((value('content') ?? '').slice(0, 2048).trim());
@@ -325,11 +345,16 @@ function scan(text, depth, clip, writtenMarkup) {
     const isJavaScript = isJavaScriptType(value('type') ?? '');
     const svgSource = foreign.at(-1) === 'svg' ? value('href') ?? value('xlink:href') : undefined;
     const src = svgSource ?? value('src');
-    if (collectExternal && src?.trim() && isJavaScript) externalScripts.push(src);
-    if (selfClosing && foreign.length) {
+    const external = collectExternal && src?.trim() && isJavaScript;
+    if (!fragment && external) externalScripts.push(src);
+    const foreignSelfClosing = selfClosing && foreign.length;
+    if (foreignSelfClosing) {
       // In an SVG this script has no body; elsewhere the slash means nothing. Each reading takes one.
       clipped = true;
-      if (!clip) continue;
+      if (!clip || fragment) {
+        if (fragment && depth > 0 && external) externalScripts.push(src);
+        continue;
+      }
     }
     const plain = scriptEnd(at)?.index ?? text.length;
     let end = plain;
@@ -341,6 +366,8 @@ function scan(text, depth, clip, writtenMarkup) {
       if (escapedEnd !== plain) clipped = true;
     }
     end = within(end);
+    // Direct fragment scripts are inert. A nested srcdoc runs complete external script elements.
+    if (fragment && depth > 0 && external && !endless && end < limit && tagEnd(end)?.index < limit) externalScripts.push(src);
     const body = text.slice(at, end);
     if (isJavaScript && body.trim()) {
       const svg = foreign.length ? svgCode(body) : undefined;

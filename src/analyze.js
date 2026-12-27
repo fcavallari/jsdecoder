@@ -257,14 +257,14 @@ export function analyzeSync(given, options = {}, captureDecryptionContext = fals
   const externalScripts = new Set([...input.externalScripts, ...(printedPage?.externalScripts ?? [])]);
   let remainingScriptChars = MAX_RESOLVED_SCRIPT_CHARS;
   let remainingWrittenMarkupChars = MAX_WRITTEN_MARKUP_CHARS;
-  const writtenScriptTargets = (parts, length) => {
+  const writtenScriptTargets = (parts, length, mode) => {
     if (length > remainingWrittenMarkupChars) {
       totals.exhausted = true;
       return [];
     }
     remainingWrittenMarkupChars -= length;
     const html = parts.join('');
-    return html.includes('<') ? extractWrittenScriptTargets(html) : [];
+    return html.includes('<') ? extractWrittenScriptTargets(html, mode) : [];
   };
   let outputIndex = 0;
   for (const item of [...printedScripts, ...(options.observed ?? [])]) {
