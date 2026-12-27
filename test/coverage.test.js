@@ -541,6 +541,56 @@ test('DOM insertion coverage expands literal spreads in variadic calls', () => {
   ]);
 });
 
+test('HTML createElementNS contributes script and iframe destinations and preserves source order', () => {
+  const report = analyze(`
+    const namespace = 'http://www.w3.org/1999/' + 'xhtml';
+    const script = document['createElement' + 'NS'](namespace, 'script');
+    script.src = './superseded.js';
+    script.src = './current.js';
+    document.head.append(script);
+
+    let frame;
+    frame = window.document.createElementNS(namespace, 'iframe');
+    frame.srcdoc = '<script src="./superseded-frame.js"></script>';
+    frame.setAttribute('srcdoc', '<script src="./frame.js"></script>');
+    document.body.append(...[frame]);
+  `);
+  assert.deepEqual(report.input.externalScripts, ['./current.js', './frame.js']);
+  assert.equal(report.input.unresolvedDOMScripts, undefined);
+  assert.equal(report.verdict.confidence, 'medium');
+});
+
+test('createElementNS coverage requires the HTML namespace, exact names and recognizable DOM identity', () => {
+  const report = analyze(`
+    const html = 'http://www.w3.org/1999/xhtml';
+    const svg = document.createElementNS('http://www.w3.org/2000/svg', 'script');
+    svg.src = './svg.js';
+    document.head.append(svg);
+    const unknown = document.createElementNS(runtimeNamespace, 'script');
+    unknown.src = './unknown.js';
+    document.head.append(unknown);
+    const empty = document.createElementNS('', 'script');
+    empty.src = './empty.js';
+    document.head.append(empty);
+    const upper = document.createElementNS(html, 'SCRIPT');
+    upper.src = './upper.js';
+    document.head.append(upper);
+    const prefixed = document.createElementNS(html, 'h:iframe');
+    prefixed.srcdoc = '<script src="./prefixed.js"></script>';
+    document.body.append(prefixed);
+    const detached = document.createElementNS(html, 'script');
+    detached.src = './detached.js';
+    function shadow(document) {
+      const fake = document.createElementNS(html, 'iframe');
+      fake.srcdoc = '<script src="./fake.js"></script>';
+      globalThis.document.body.append(fake);
+    }
+  `);
+  assert.deepEqual(report.input.externalScripts, []);
+  assert.equal(report.input.unresolvedDOMScripts, undefined);
+  assert.equal(report.verdict.confidence, 'high');
+});
+
 test('DOM insertion coverage uses positional arguments after expanding literal spreads', () => {
   const report = analyze(`
     const script = document.createElement('script');
