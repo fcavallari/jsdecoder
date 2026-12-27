@@ -183,6 +183,11 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
     if (target !== undefined) externalScriptTargets.add(target);
     return target;
   };
+  const recordDOMScript = (expression) => {
+    const target = scriptSpecifier(expression);
+    if (target === undefined) unresolvedDOMScripts = true;
+    else if (target) externalScriptTargets.add(target);
+  };
   const stats = { calls: 0, opaqueCalls: 0, tableCalls: 0, unreadDynamicCode: false, identifiers: new Set(), hexIdentifiers: new Set() };
   const bindings = new WeakMap();
   const assignments = [];
@@ -210,6 +215,8 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
 
   // With the chain of enclosing nodes, a second name for the document counts too: var d = document, or
   // the parameter of a function called on the spot with it, which is how packed loaders receive it.
+  const svgScriptTag = Symbol('SVG script');
+  const xlinkNamespace = 'http://www.w3.org/1999/xlink';
   const isElementCreationMethod = (method) => method === 'createElement' || method === 'createElementNS';
   const creationTag = (node, ancestors, readArgument = evaluator.string) => {
     const method = node?.type === 'CallExpression' ? property(node.callee) : undefined;
@@ -218,7 +225,10 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
     const [first, second] = node.arguments;
     // Unlike createElement in HTML, createElementNS preserves the supplied name.
     if (method === 'createElementNS') {
-      return readArgument(first) === 'http://www.w3.org/1999/xhtml' ? readArgument(second) : undefined;
+      const namespace = readArgument(first);
+      if (namespace === 'http://www.w3.org/1999/xhtml') return readArgument(second);
+      if (namespace === 'http://www.w3.org/2000/svg' && readArgument(second) === 'script') return svgScriptTag;
+      return undefined;
     }
     // Immediately invoked functions can receive the tag name as a parameter.
     const tag = readArgument(first) ?? (ancestors && boundText(first, ancestors));
@@ -237,13 +247,13 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
   };
   const coverageElementTag = (node) => creationTag(node, undefined,
     (tag) => evaluator.string(tag) ?? evaluator.string(directArgument(tag)));
-  const trackedTag = (tag) => tag === 'script' || tag === 'iframe';
+  const trackedTag = (tag) => tag === 'script' || tag === svgScriptTag || tag === 'iframe';
   const elementIdentity = (node, expectedTag, ancestors) => {
     const element = definitionMatching(node, (source) => {
       const tag = coverageElementTag(source);
       return expectedTag ? tag === expectedTag : trackedTag(tag);
     }, (reference) => lateScriptUses.get(reference) ?? directArgument(reference) ?? evaluator.definitionAt(reference));
-    if (element || expectedTag === 'iframe') return element;
+    if (element || (expectedTag && expectedTag !== 'script')) return element;
     return certainlyAssignedScript(node, ancestors);
   };
   const scriptIdentity = (node, ancestors) => elementIdentity(node, 'script', ancestors);
@@ -291,6 +301,58 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
     const script = scriptIdentity(receiver, ancestors);
     if (script) elementRecord(script).sourceOrderUncertain = true;
   };
+  const recordSvgAttribute = (node, method, ancestors) => {
+    const namespaced = method.endsWith('NS');
+    const setting = method.startsWith('set');
+    const nameIndex = namespaced ? 1 : 0;
+    if (node.arguments.length < nameIndex + (setting ? 2 : 1)) return;
+    const key = evaluator.string(node.arguments[nameIndex]);
+    if (key !== undefined && key !== 'href' && !/^[A-Za-z_][\w.-]*:href$/.test(key)) return;
+    const rawNamespace = namespaced ? evaluator.value(node.arguments[0]) : null;
+    const namespace = rawNamespace === '' ? null : rawNamespace ?? null;
+    if (namespaced && !setting && key !== undefined && key !== 'href') return;
+    if (namespaced && namespace === null && key !== undefined && key !== 'href') return;
+    if (namespace === xlinkNamespace && /^(?:xml|xmlns):/.test(key)) return;
+    const element = elementIdentity(node.callee.object, svgScriptTag, ancestors);
+    if (!element) return;
+    const record = elementRecord(element);
+    if (key === undefined || !isPrimitive(namespace)) {
+      record.sourceOrderUncertain = true;
+      return;
+    }
+    if (namespace !== null && namespace !== xlinkNamespace) {
+      // A foreign attribute can intercept a later write by qualified name.
+      if (setting) record.competingSourceName = true;
+      return;
+    }
+    record.sources.push({
+      key, namespace, byName: !namespaced, value: setting ? node.arguments[nameIndex + 1] : null,
+      start: node.start, block: statementBlock(ancestors),
+    });
+  };
+  const svgSourceValues = (sources, firstInsertion, ordered) => {
+    if (!ordered) {
+      const xlinkNames = new Set(sources.filter(({ namespace, value }) => namespace === xlinkNamespace && value).map(({ key }) => key));
+      return sources.filter(({ namespace, key }) => namespace === xlinkNamespace || key === 'href' || xlinkNames.has(key))
+        .map(({ value }) => value);
+    }
+    const local = new Map();
+    let xlink;
+    // A present href shadows XLink, including empty and unresolved values.
+    const effectiveValue = () => (local.get('href') ?? xlink)?.value;
+    const values = new Set();
+    for (const { key, namespace, byName, value, start } of sources) {
+      if (start >= firstInsertion) values.add(effectiveValue());
+      const ordinary = local.get(key);
+      // Operations by qualified name select the first matching attribute regardless of namespace.
+      if (namespace === xlinkNamespace || (byName && xlink?.key === key && (!ordinary || xlink.start < ordinary.start))) {
+        xlink = value ? { key: xlink?.key ?? key, start: xlink?.start ?? start, value } : undefined;
+      } else if (value) local.set(key, { start: ordinary?.start ?? start, value });
+      else local.delete(key);
+    }
+    values.add(effectiveValue());
+    return values;
+  };
   const resolveCompoundSourceChanges = (changes, ordered) => {
     // The src getter returns an empty string when the attribute is absent. For a present
     // attribute it can resolve against a document base that the analyzer does not know.
@@ -318,39 +380,47 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
     return writes;
   };
   const staticCollectionIndex = (node) => {
-    if (node.type !== 'MemberExpression' || !node.computed) return false;
-    const key = evaluator.value(node.property);
+    const key = evaluator.value(node);
     return (typeof key === 'number' || typeof key === 'string') && /^(?:0|[1-9]\d*)$/.test(key);
   };
   const documentElement = (node) => {
     let element;
-    let needsCollection = false;
+    let collectionAccess;
     // Spend the same depth budget on both lexical aliases and DOM lookup steps.
     for (let depth = 0; node && depth < 16; depth++) {
       if (node.type === 'ChainExpression' || node.type === 'Identifier') {
         node = node.type === 'ChainExpression' ? node.expression : evaluator.definitionAt(node);
         continue;
       }
-      if (!needsCollection && ['head', 'body', 'documentElement', 'currentScript'].includes(property(node)) &&
+      if (!collectionAccess && ['head', 'body', 'documentElement', 'currentScript'].includes(property(node)) &&
           documentObject(node.object)) return element ?? node;
-      if (!needsCollection && staticCollectionIndex(node)) {
+      if (!collectionAccess && node.type === 'MemberExpression' && node.computed && staticCollectionIndex(node.property)) {
         element ??= node;
         node = node.object;
-        needsCollection = true;
+        collectionAccess = 'item';
         continue;
       }
       if (node.type !== 'CallExpression' || !node.arguments.length) return undefined;
       const method = property(node.callee);
       const receiver = node.callee.object;
+      if (!collectionAccess && (method === 'item' || method === 'namedItem')) {
+        const key = node.arguments[0];
+        if (!(method === 'item' ? staticCollectionIndex(key) : evaluator.string(key))) return undefined;
+        element ??= node;
+        node = receiver;
+        collectionAccess = method;
+        continue;
+      }
       const onDocument = documentObject(receiver);
-      const lookup = needsCollection
-        ? ['getElementsByTagName', 'getElementsByClassName', 'querySelectorAll'].includes(method)
+      const lookup = collectionAccess
+        ? method === 'getElementsByTagName' || method === 'getElementsByClassName' ||
+          (method === 'querySelectorAll' && collectionAccess === 'item')
         : method === 'querySelector' || (onDocument && method === 'getElementById');
       if (!lookup) return undefined;
       element ??= node;
       if (onDocument) return element;
       node = receiver;
-      needsCollection = false;
+      collectionAccess = undefined;
     }
     return undefined;
   };
@@ -861,6 +931,9 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
         if (recordExternalScript(node.arguments[0]) === undefined) unresolvedWorkerScripts = true;
       }
       if (isElementCreationMethod(method)) recordElementCreation(node, ancestors);
+      if (['setAttribute', 'removeAttribute', 'setAttributeNS', 'removeAttributeNS'].includes(method)) {
+        recordSvgAttribute(node, method, ancestors);
+      }
       if (method === 'setAttribute' && node.arguments.length >= 2) {
         const key = evaluator.string(node.arguments[0])?.toLowerCase();
         recordElementProperty(callee.object, key, key === undefined ? undefined : node.arguments[1], node, ancestors);
@@ -973,11 +1046,19 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
   for (const [element, record] of domElements) {
     const { insertions, sources, types, handoffs, creationBlock, competingSourceName, sourceOrderUncertain } = record;
     if (!insertions.length || !sources.length) continue;
-    const isIframe = coverageElementTag(element) === 'iframe';
-    // A removal by name can select a same-named attribute from another namespace.
-    let sourceChanges = competingSourceName ? sources.filter(({ value }) => value !== removeSourceByName) : sources;
+    const tag = coverageElementTag(element);
     const firstInsertion = creationBlock && insertions.every(({ block }) => block === creationBlock)
       ? insertions.reduce((first, { start }) => Math.min(first, start), Infinity) : undefined;
+    if (tag === svgScriptTag) {
+      const ordered = firstInsertion !== undefined && !handoffs.length && !sourceOrderUncertain &&
+        !(competingSourceName && sources.some(({ byName }) => byName)) &&
+        sources.every(({ block }) => block === creationBlock);
+      for (const value of svgSourceValues(sources, firstInsertion, ordered)) if (value) recordDOMScript(value);
+      continue;
+    }
+    const isIframe = tag === 'iframe';
+    // A removal by name can select a same-named attribute from another namespace.
+    let sourceChanges = competingSourceName ? sources.filter(({ value }) => value !== removeSourceByName) : sources;
     if (firstInsertion !== undefined) {
       // Only discard sources if the last type is known to be inert and still applies at insertion and later writes.
       if (types.length && !handoffs.length && types.every(({ block, start }) => block === creationBlock && start < firstInsertion)) {
@@ -1007,9 +1088,7 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
         if (html) recordMarkupScripts([html], html.length);
         continue;
       }
-      const target = scriptSpecifier(value);
-      if (target === undefined) unresolvedDOMScripts = true;
-      else if (target) externalScriptTargets.add(target);
+      recordDOMScript(value);
     }
   }
 
