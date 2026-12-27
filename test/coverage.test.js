@@ -471,6 +471,128 @@ test('DOM script coverage keeps the last straight-line src write before insertio
   assert.equal(report.verdict.confidence, 'medium');
 });
 
+test('DOM script coverage follows a single late assignment within its declaration block', () => {
+  const report = analyze(`
+    let script;
+    script = document.createElement('script');
+    const alias = script;
+    script.src = './superseded.js';
+    alias.src = './current.js';
+    document.head.append(script);
+
+    var data;
+    data = document.createElement('script');
+    data.type = 'application/json';
+    data.src = runtimePath;
+    document.head.append(data);
+  `);
+  assert.deepEqual(report.input.externalScripts, ['./current.js']);
+  assert.equal(report.input.unresolvedDOMScripts, undefined);
+});
+
+test('DOM script coverage preserves late-created sources when another block can use the element', () => {
+  const report = analyze(`
+    let script;
+    script = document.createElement('script');
+    script.src = './first.js';
+    (() => { document.head.append(script); })();
+    script.src = './second.js';
+    document.head.append(script);
+
+    let data;
+    data = document.createElement('script');
+    data.type = 'application/json';
+    (() => { data.type = 'module'; })();
+    data.src = './enabled.js';
+    document.head.append(data);
+  `);
+  assert.deepEqual(report.input.externalScripts, ['./first.js', './second.js', './enabled.js']);
+});
+
+test('DOM script coverage follows element and tag parameters of direct IIFEs', () => {
+  const report = analyze(`
+    ((element) => {
+      element.src = './superseded.js';
+      element.src = './element.js';
+      document.head.append(element);
+    })(document.createElement('script'));
+
+    const outer = document.createElement('script');
+    (function (element) {
+      element.src = './outer.js';
+      document.head.append(element);
+    })(outer);
+
+    (function (tag) {
+      const script = document.createElement(tag);
+      script.src = './tag.js';
+      document.head.append(script);
+    })('SCRIPT');
+
+    ((element) => {
+      element.src = runtimePath;
+      document.head.append(element);
+    })(document.createElement('script'));
+  `);
+  assert.deepEqual(report.input.externalScripts, ['./element.js', './outer.js', './tag.js']);
+  assert.equal(report.input.unresolvedDOMScripts, true);
+});
+
+test('DOM script identity requires definite late writes and stable lexical IIFE parameters', () => {
+  const report = analyze(`
+    let conditional;
+    if (enabled) conditional = document.createElement('script');
+    conditional.src = './conditional.js';
+    document.head.append(conditional);
+
+    let replaced;
+    replaced = document.createElement('script');
+    ({ replaced } = mocks);
+    replaced.src = './replaced.js';
+    document.head.append(replaced);
+
+    let late;
+    late.src = './early.js';
+    late = document.createElement('script');
+    document.head.append(late);
+
+    ((element) => {
+      element = fakeElement;
+      element.src = './changed-element.js';
+      document.head.append(element);
+    })(document.createElement('script'));
+
+    ((element) => {
+      function shadow(element) {
+        element.src = './shadow.js';
+        document.head.append(element);
+      }
+    })(document.createElement('script'));
+
+    ((tag) => {
+      tag = 'div';
+      const element = document.createElement(tag);
+      element.src = './changed-tag.js';
+      document.head.append(element);
+    })('script');
+
+    (function (tag) {
+      arguments[0] = 'div';
+      const element = document.createElement(tag);
+      element.src = './arguments.js';
+      document.head.append(element);
+    })('script');
+
+    ((tag) => {
+      const element = document.createElement(tag);
+      element.src = './spread.js';
+      document.head.append(element);
+    })(...[], 'script');
+  `);
+  assert.deepEqual(report.input.externalScripts, []);
+  assert.equal(report.input.unresolvedDOMScripts, undefined);
+});
+
 test('DOM script coverage ignores a src removed before insertion', () => {
   const report = analyze(`
     const script = document.createElement('script');
