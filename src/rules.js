@@ -210,14 +210,15 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
 
   // With the chain of enclosing nodes, a second name for the document counts too: var d = document, or
   // the parameter of a function called on the spot with it, which is how packed loaders receive it.
-  const scriptCreation = (node, ancestors, readTag = evaluator.string) => {
+  const creationTag = (node, ancestors, readTag = evaluator.string) => {
     if (node?.type !== 'CallExpression' || property(node.callee) !== 'createElement' ||
-        !(documentObject(node.callee.object) || (ancestors && boundDocument(node.callee.object, ancestors)))) return false;
+        !(documentObject(node.callee.object) || (ancestors && boundDocument(node.callee.object, ancestors)))) return undefined;
     // Immediately invoked functions can receive the tag name as a parameter.
     const tag = readTag(node.arguments[0]) ?? (ancestors && boundText(node.arguments[0], ancestors));
-    return tag?.toLowerCase() === 'script';
+    return tag?.toLowerCase();
   };
-  const domScripts = new Map();
+  const scriptCreation = (node, ancestors) => creationTag(node, ancestors) === 'script';
+  const domElements = new Map();
   const removeSourceByName = Symbol('removeSourceByName');
   const directIifeBindings = new Map();
   const iifesUsingArguments = new WeakSet();
@@ -227,14 +228,21 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
     if (node?.type !== 'Identifier' || !bindingKey.isBound(node)) return undefined;
     return directIifeBindings.get(bindingKey(node));
   };
-  const coverageScriptCreation = (node) => scriptCreation(node, undefined,
+  const coverageElementTag = (node) => creationTag(node, undefined,
     (tag) => evaluator.string(tag) ?? evaluator.string(directArgument(tag)));
-  const scriptIdentity = (node, ancestors) => definitionMatching(node, coverageScriptCreation,
-    (reference) => lateScriptUses.get(reference) ?? directArgument(reference) ?? evaluator.definitionAt(reference)) ??
-    certainlyAssignedScript(node, ancestors);
-  const scriptRecord = (script) => {
-    if (!domScripts.has(script)) domScripts.set(script, { insertions: [], sources: [], types: [], handoffs: [] });
-    return domScripts.get(script);
+  const trackedTag = (tag) => tag === 'script' || tag === 'iframe';
+  const elementIdentity = (node, expectedTag, ancestors) => {
+    const element = definitionMatching(node, (source) => {
+      const tag = coverageElementTag(source);
+      return expectedTag ? tag === expectedTag : trackedTag(tag);
+    }, (reference) => lateScriptUses.get(reference) ?? directArgument(reference) ?? evaluator.definitionAt(reference));
+    if (element || expectedTag === 'iframe') return element;
+    return certainlyAssignedScript(node, ancestors);
+  };
+  const scriptIdentity = (node, ancestors) => elementIdentity(node, 'script', ancestors);
+  const elementRecord = (element) => {
+    if (!domElements.has(element)) domElements.set(element, { insertions: [], sources: [], types: [], handoffs: [] });
+    return domElements.get(element);
   };
   const statementBlock = (ancestors) => {
     const block = ancestors.at(-3);
@@ -253,28 +261,28 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
     }
     return sequence;
   };
-  const recordScriptCreation = (node, ancestors) => {
+  const recordElementCreation = (node, ancestors) => {
     const declaration = ancestors.at(-2);
     const declarationBlock = declaration?.type === 'VariableDeclarator' && declaration.init === node ? ancestors.at(-4) : undefined;
     const block = scriptCreationBlocks.get(node) ?? declarationBlock;
-    if (['Program', 'BlockStatement'].includes(block?.type) && coverageScriptCreation(node)) {
-      scriptRecord(node).creationBlock = block;
+    if (['Program', 'BlockStatement'].includes(block?.type) && trackedTag(coverageElementTag(node))) {
+      elementRecord(node).creationBlock = block;
     }
   };
-  const recordScriptProperty = (receiver, key, value, node, ancestors, operator = '=') => {
-    if (key !== 'src' && key !== 'type' && key !== undefined) return;
-    const script = scriptIdentity(receiver, ancestors);
-    if (!script) return;
-    const record = scriptRecord(script);
+  const recordElementProperty = (receiver, key, value, node, ancestors, operator = '=') => {
+    if (key !== 'src' && key !== 'type' && key !== 'srcdoc' && key !== undefined) return;
+    const element = elementIdentity(receiver, key === 'srcdoc' ? 'iframe' : 'script', ancestors);
+    if (!element) return;
+    const record = elementRecord(element);
     if (key === undefined) record.sourceOrderUncertain = true;
     // A null AST value represents removal rather than an unreadable source expression.
     const change = { value, start: node.start, block: statementBlock(ancestors) };
-    if (key === 'src') record.sources.push({ ...change, operator });
+    if (key === 'src' || key === 'srcdoc') record.sources.push({ ...change, operator });
     else record.types.push(change);
   };
   const markUncertainScriptSource = (receiver, ancestors) => {
     const script = scriptIdentity(receiver, ancestors);
-    if (script) scriptRecord(script).sourceOrderUncertain = true;
+    if (script) elementRecord(script).sourceOrderUncertain = true;
   };
   const resolveCompoundSourceChanges = (changes, ordered) => {
     // The src getter returns an empty string when the attribute is absent. For a present
@@ -320,7 +328,7 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
     const child = documentElement(target.object);
     return child && property(child) !== 'documentElement';
   });
-  const scriptInsertionArguments = (node, method) => {
+  const insertionArguments = (node, method) => {
     const receiver = node.callee.object;
     if (method === 'insertAdjacentElement') {
       const element = insertionElement(receiver);
@@ -346,14 +354,14 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
     }
     return undefined;
   };
-  const recordScriptArguments = (node, method, ancestors) => {
+  const recordElementArguments = (node, method, ancestors) => {
     // An empty list is a known call that cannot insert a script. Unknown calls may hand it off.
-    const inserted = scriptInsertionArguments(node, method);
+    const inserted = insertionArguments(node, method);
     for (const argument of inserted ?? node.arguments) {
       if (!inserted && argument.type !== 'Identifier') continue;
-      const script = scriptIdentity(argument, ancestors);
-      if (script) {
-        const record = scriptRecord(script);
+      const element = elementIdentity(argument, undefined, ancestors);
+      if (element) {
+        const record = elementRecord(element);
         (inserted ? record.insertions : record.handoffs).push({ start: node.start, block: statementBlock(ancestors) });
       }
     }
@@ -518,6 +526,9 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
     return false;
   };
   const markup = (node) => MARKUP_THAT_RUNS.test(stringPieces(node).join(''));
+  const recordMarkupScripts = (parts, length) => {
+    for (const target of options.writtenScriptTargets?.(parts, length) ?? []) externalScriptTargets.add(target);
+  };
   const recordWrittenScripts = (method, args) => {
     if (!args.length || !options.writtenScriptTargets) return;
     const parts = [];
@@ -533,7 +544,7 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
       parts.push('\n');
       length++;
     }
-    for (const target of options.writtenScriptTargets(parts, length)) externalScriptTargets.add(target);
+    recordMarkupScripts(parts, length);
   };
 
   // Whether an expression looks at where the visitor came from: document.referrer itself, a variable
@@ -645,7 +656,7 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
         if (!assignment) return;
         if (scopeOf(ancestors, true) !== assignment.block) {
           // A use outside the tracked block may mutate or insert the element.
-          scriptRecord(assignment.node.right).handoffs.push({ start: node.start });
+          elementRecord(assignment.node.right).handoffs.push({ start: node.start });
         } else if (node.start >= assignment.node.end) lateScriptUses.set(node, assignment.node.right);
       },
     });
@@ -675,7 +686,7 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
       if (isNewBrowser(node, 'WebSocket')) add('websocket', node);
       if (isNew(node, 'RTCPeerConnection')) add('webrtc', node);
       recordSink(node);
-      recordScriptArguments(node, undefined, ancestors);
+      recordElementArguments(node, undefined, ancestors);
       if (node.arguments.length && evaluator.isWorkerConstructor(node.callee)) {
         const target = recordExternalScript(node.arguments[0]);
         if (target === undefined) unresolvedWorkerScripts = true;
@@ -787,17 +798,19 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
       if (method === 'register' && node.arguments.length && evaluator.isServiceWorkerContainer(callee.object)) {
         if (recordExternalScript(node.arguments[0]) === undefined) unresolvedWorkerScripts = true;
       }
-      if (method === 'createElement') recordScriptCreation(node, ancestors);
+      if (method === 'createElement') recordElementCreation(node, ancestors);
       if (method === 'setAttribute' && node.arguments.length >= 2) {
         const key = evaluator.string(node.arguments[0])?.toLowerCase();
-        recordScriptProperty(callee.object, key, key === undefined ? undefined : node.arguments[1], node, ancestors);
+        recordElementProperty(callee.object, key, key === undefined ? undefined : node.arguments[1], node, ancestors);
         if (key === 'src') scriptAddress(callee.object, node.arguments[1], node, ancestors);
       }
       if (method === 'removeAttribute' || method === 'toggleAttribute') {
         const key = evaluator.string(node.arguments[0])?.toLowerCase();
         const removesSource = key === 'src' && (method === 'removeAttribute' || evaluator.value(node.arguments[1]) === false);
-        if (key === undefined || key === 'type' || removesSource) {
-          recordScriptProperty(callee.object, key, removesSource ? removeSourceByName : undefined, node, ancestors);
+        if (key === 'srcdoc' && method === 'removeAttribute') {
+          recordElementProperty(callee.object, key, removeSourceByName, node, ancestors);
+        } else if (key === undefined || key === 'type' || removesSource) {
+          recordElementProperty(callee.object, key, removesSource ? removeSourceByName : undefined, node, ancestors);
         } else if (key === 'src') {
           markUncertainScriptSource(callee.object, ancestors);
         }
@@ -808,21 +821,22 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
         const noNamespace = namespace === null || namespace === undefined || namespace === '';
         const key = evaluator.string(node.arguments[1]);
         if (noNamespace && key === 'src') {
-          recordScriptProperty(callee.object, key, method === 'setAttributeNS' ? node.arguments[2] : null, node, ancestors);
+          recordElementProperty(callee.object, key, method === 'setAttributeNS' ? node.arguments[2] : null, node, ancestors);
           if (method === 'setAttributeNS') scriptAddress(callee.object, node.arguments[2], node, ancestors);
         } else if ((noNamespace || !isPrimitive(namespace)) && (key === undefined || key === 'type')) {
           const value = noNamespace && key === 'type' && method === 'setAttributeNS' ? node.arguments[2] : undefined;
-          recordScriptProperty(callee.object, key, value, node, ancestors);
+          recordElementProperty(callee.object, key, value, node, ancestors);
         }
-        if (!noNamespace && method === 'setAttributeNS' && (key === undefined || key === 'src')) {
-          const script = scriptIdentity(callee.object, ancestors);
-          if (script) scriptRecord(script).competingSourceName = true;
+        if (!noNamespace && method === 'setAttributeNS' && (key === undefined || key === 'src' || key === 'srcdoc')) {
+          const tag = key === 'srcdoc' ? 'iframe' : key === 'src' ? 'script' : undefined;
+          const element = elementIdentity(callee.object, tag, ancestors);
+          if (element) elementRecord(element).competingSourceName = true;
         }
         if (!isPrimitive(namespace) && method === 'removeAttributeNS' && (key === undefined || key === 'src')) {
           markUncertainScriptSource(callee.object, ancestors);
         }
       }
-      recordScriptArguments(node, method, ancestors);
+      recordElementArguments(node, method, ancestors);
       if (evaluator.isImportScripts(callee)) {
         for (const argument of node.arguments) {
           if (recordExternalScript(argument) === undefined) unresolvedImportScripts = true;
@@ -869,11 +883,11 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
     AssignmentExpression(node, _state, ancestors) {
       const key = property(node.left);
       if (key === 'src') {
-        recordScriptProperty(node.left.object, key, node.right, node, ancestors, node.operator);
+        recordElementProperty(node.left.object, key, node.right, node, ancestors, node.operator);
       } else if (node.left.type === 'MemberExpression' && key === undefined) {
-        recordScriptProperty(node.left.object, key, undefined, node, ancestors);
-      } else if (node.operator === '=') recordScriptProperty(node.left.object, key, node.right, node, ancestors);
-      else if (key === 'type') recordScriptProperty(node.left.object, key, undefined, node, ancestors);
+        recordElementProperty(node.left.object, key, undefined, node, ancestors);
+      } else if (node.operator === '=') recordElementProperty(node.left.object, key, node.right, node, ancestors);
+      else if (key === 'type') recordElementProperty(node.left.object, key, undefined, node, ancestors);
       if (key === 'nonce' && property(node.right) === 'nonce' && scriptReceiver(node.left.object, ancestors)) add('script-nonce-reuse', node);
       if (key === 'onmessage' && websocketReceiver(node.left.object, ancestors)) {
         socketMessage ??= node;
@@ -889,13 +903,15 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
     UpdateExpression(node, _state, ancestors) {
       if (node.argument.type !== 'MemberExpression') return;
       const key = property(node.argument);
-      if (key === undefined || key === 'type') recordScriptProperty(node.argument.object, key, undefined, node, ancestors);
+      if (key === undefined || key === 'type') recordElementProperty(node.argument.object, key, undefined, node, ancestors);
       else if (key === 'src') markUncertainScriptSource(node.argument.object, ancestors);
     },
   });
 
-  for (const { insertions, sources, types, handoffs, creationBlock, competingSourceName, sourceOrderUncertain } of domScripts.values()) {
+  for (const [element, record] of domElements) {
+    const { insertions, sources, types, handoffs, creationBlock, competingSourceName, sourceOrderUncertain } = record;
     if (!insertions.length || !sources.length) continue;
+    const isIframe = coverageElementTag(element) === 'iframe';
     // A removal by name can select a same-named attribute from another namespace.
     let sourceChanges = competingSourceName ? sources.filter(({ value }) => value !== removeSourceByName) : sources;
     const firstInsertion = creationBlock && insertions.every(({ block }) => block === creationBlock)
@@ -915,13 +931,20 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
     }
     // Only a definite write can supersede an earlier candidate before the first insertion.
     let lastBeforeInsertion = -1;
-    if (firstInsertion !== undefined && handoffs.every(({ block, start }) => block === creationBlock && start > firstInsertion)) {
+    // A qualified-name srcdoc write may target another namespace and leave the earlier page active.
+    if (firstInsertion !== undefined && !(isIframe && competingSourceName) &&
+        handoffs.every(({ block, start }) => block === creationBlock && start > firstInsertion)) {
       for (const { block, start, possible } of sourceChanges) {
         if (!possible && block === creationBlock && start < firstInsertion) lastBeforeInsertion = Math.max(lastBeforeInsertion, start);
       }
     }
     for (const { value, start, block } of sourceChanges) {
       if (value === null || value === removeSourceByName || (block === creationBlock && start < lastBeforeInsertion)) continue;
+      if (isIframe) {
+        const html = evaluator.string(value);
+        if (html) recordMarkupScripts([html], html.length);
+        continue;
+      }
       const target = scriptSpecifier(value);
       if (target === undefined) unresolvedDOMScripts = true;
       else if (target) externalScriptTargets.add(target);

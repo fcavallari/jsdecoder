@@ -254,6 +254,18 @@ test('CLI combines DOM script and Service Worker destinations in coverage', () =
   assert.ok(report.coverage.reasons.includes('unresolved_dom_script'));
 });
 
+test('CLI reports external scripts in a static srcdoc on an inserted iframe', () => {
+  const result = invoke(['analyze', '-', '--json'], `const frame = document.createElement('iframe');
+    frame.setAttribute('srcdoc', '<script src="./frame.js"></script>');
+    document.body.append(frame);`);
+  assert.equal(result.status, 0, result.stderr);
+  const report = JSON.parse(result.stdout);
+  assert.deepEqual(report.input.externalScripts, ['./frame.js']);
+  assert.equal(report.verdict.confidence, 'medium');
+  assert.equal(report.coverage.state, 'partial');
+  assert.ok(report.coverage.reasons.includes('external_scripts_not_analyzed'));
+});
+
 test('CLI reports external scripts from a single document.writeln call', () => {
   const result = invoke(['analyze', '-', '--json'], `document.writeln('<scr', 'ipt src="./widget.js"></script>');`);
   assert.equal(result.status, 0, result.stderr);
