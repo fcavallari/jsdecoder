@@ -264,6 +264,21 @@ test('CLI reports external scripts from a single document.writeln call', () => {
   assert.ok(report.coverage.reasons.includes('external_scripts_not_analyzed'));
 });
 
+test('CLI keeps a DOM destination unresolved when a compound type write may enable the script', () => {
+  const source = `const script = document.createElement('script');
+    script.type = 'application/';
+    script.type += 'javascript';
+    script.src = runtimePath;
+    document.head.append(script);`;
+  const result = invoke(['analyze', '-', '--json'], source);
+  assert.equal(result.status, 0, result.stderr);
+  const report = JSON.parse(result.stdout);
+  assert.equal(report.input.unresolvedDOMScripts, true);
+  assert.equal(report.verdict.confidence, 'medium');
+  assert.equal(report.coverage.state, 'partial');
+  assert.ok(report.coverage.reasons.includes('unresolved_dom_script'));
+});
+
 test('CLI reports an unknown script destination from a DOM sibling insertion', () => {
   const source = `const script = document.createElement('script');
     script.src = runtimePath;

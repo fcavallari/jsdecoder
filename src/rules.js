@@ -672,12 +672,23 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
       }
       if (method === 'createElement') recordScriptCreation(node, ancestors);
       if (method === 'setAttribute' && node.arguments.length >= 2) {
-        recordScriptProperty(callee.object, evaluator.string(node.arguments[0])?.toLowerCase(), node.arguments[1], node, ancestors);
+        const key = evaluator.string(node.arguments[0])?.toLowerCase();
+        recordScriptProperty(callee.object, key ?? 'type', key === undefined ? undefined : node.arguments[1], node, ancestors);
       }
       if (method === 'removeAttribute' || method === 'toggleAttribute') {
         const key = evaluator.string(node.arguments[0])?.toLowerCase();
-        if (key === 'type' || (key === 'src' && method === 'removeAttribute')) {
-          recordScriptProperty(callee.object, key, key === 'src' ? null : undefined, node, ancestors);
+        if (key === undefined || key === 'type' || (key === 'src' && method === 'removeAttribute')) {
+          recordScriptProperty(callee.object, key ?? 'type', key === 'src' ? null : undefined, node, ancestors);
+        }
+      }
+      if ((method === 'setAttributeNS' && node.arguments.length >= 3) ||
+          (method === 'removeAttributeNS' && node.arguments.length >= 2)) {
+        const namespace = evaluator.value(node.arguments[0]);
+        const noNamespace = namespace === null || namespace === undefined || namespace === '';
+        const key = evaluator.string(node.arguments[1]);
+        if ((noNamespace || !isPrimitive(namespace)) && (key === undefined || key === 'type')) {
+          const value = noNamespace && key === 'type' && method === 'setAttributeNS' ? node.arguments[2] : undefined;
+          recordScriptProperty(callee.object, 'type', value, node, ancestors);
         }
       }
       recordScriptArguments(node, method, ancestors);
@@ -726,7 +737,10 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
     },
     AssignmentExpression(node, _state, ancestors) {
       const key = property(node.left);
-      if (node.operator === '=') recordScriptProperty(node.left.object, key, node.right, node, ancestors);
+      if (node.left.type === 'MemberExpression' && key === undefined) {
+        recordScriptProperty(node.left.object, 'type', undefined, node, ancestors);
+      } else if (node.operator === '=') recordScriptProperty(node.left.object, key, node.right, node, ancestors);
+      else if (key === 'type') recordScriptProperty(node.left.object, key, undefined, node, ancestors);
       if (key === 'nonce' && property(node.right) === 'nonce' && scriptReceiver(node.left.object, ancestors)) add('script-nonce-reuse', node);
       if (key === 'onmessage' && websocketReceiver(node.left.object, ancestors)) {
         socketMessage ??= node;
@@ -743,20 +757,25 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
         if (hiddenAddress(node.right)) add('hidden-redirect', node);
       }
     },
+    UpdateExpression(node, _state, ancestors) {
+      if (node.argument.type !== 'MemberExpression') return;
+      const key = property(node.argument);
+      if (key === undefined || key === 'type') recordScriptProperty(node.argument.object, 'type', undefined, node, ancestors);
+    },
   });
 
   for (const { insertions, sources, types, handoffs, creationBlock } of domScripts.values()) {
     if (!insertions.length || !sources.length) continue;
-    // Only rule out an inert type when it is set in the same straight-line block before every insertion.
-    const type = types.length === 1 ? types[0] : undefined;
-    if (type?.block && insertions.every((insertion) => insertion.block === type.block && insertion.start > type.start)) {
-      const value = evaluator.string(type.value);
-      if (value !== undefined && !isJavaScriptType(value)) continue;
-    }
     // A fresh element can only load the last src set before its first insertion in this block.
     let lastBeforeInsertion = -1;
     if (creationBlock && insertions.every(({ block }) => block === creationBlock)) {
       const firstInsertion = insertions.reduce((first, { start }) => Math.min(first, start), Infinity);
+      // Only discard sources if the last type is known to be inert and still applies at insertion and later writes.
+      if (types.length && !handoffs.length && types.every(({ block, start }) => block === creationBlock && start < firstInsertion)) {
+        const lastType = types.reduce((last, change) => change.start > last.start ? change : last);
+        const type = evaluator.value(lastType.value);
+        if (isPrimitive(type) && !isJavaScriptType(String(type))) continue;
+      }
       // Another call receiving the element may have inserted it earlier.
       if (handoffs.every(({ block, start }) => block === creationBlock && start > firstInsertion)) {
         for (const { block, start } of sources) {
