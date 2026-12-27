@@ -483,6 +483,74 @@ test('DOM script coverage ignores a src removed before insertion', () => {
   assert.equal(report.verdict.confidence, 'high');
 });
 
+test('DOM script coverage reads src set in the null or empty namespace', () => {
+  const report = analyze(`
+    const script = document.createElement('script');
+    script.src = './superseded.js';
+    script.setAttributeNS(null, 's' + 'rc', './current.js');
+    document.head.append(script);
+
+    const another = document.createElement('script');
+    another.setAttributeNS('', 'src', './another.js');
+    another.setAttributeNS('urn:example', 'src', './namespaced.js');
+    another.setAttributeNS(null, 'SRC', './uppercase.js');
+    another.toggleAttribute('src', true);
+    document.head.append(another);
+  `);
+  assert.deepEqual(report.input.externalScripts, ['./current.js', './another.js']);
+  assert.equal(report.input.unresolvedDOMScripts, undefined);
+  assert.equal(report.verdict.confidence, 'medium');
+});
+
+test('DOM script coverage omits src removed by a namespace call or forced toggle before insertion', () => {
+  const report = analyze(`
+    const first = document.createElement('script');
+    first.src = './unused.js';
+    first.removeAttributeNS('', 'src');
+    document.head.append(first);
+
+    const second = document.createElement('script');
+    second.src = runtimePath;
+    const force = !true;
+    second.toggleAttribute('SRC', force);
+    document.head.append(second);
+
+    const third = document.createElement('script');
+    third.src = './retained.js';
+    third.removeAttributeNS('urn:example', 'src');
+    third.removeAttributeNS(null, 'SRC');
+    document.head.append(third);
+  `);
+  assert.deepEqual(report.input.externalScripts, ['./retained.js']);
+  assert.equal(report.input.unresolvedDOMScripts, undefined);
+});
+
+test('DOM script coverage preserves src removed after insertion by a namespace call or forced toggle', () => {
+  const report = analyze(`
+    const first = document.createElement('script');
+    first.setAttributeNS('', 'src', './loaded.js');
+    document.head.append(first);
+    first.removeAttributeNS(null, 'src');
+
+    const second = document.createElement('script');
+    second.src = './also-loaded.js';
+    document.head.append(second);
+    second.toggleAttribute('src', false);
+  `);
+  assert.deepEqual(report.input.externalScripts, ['./loaded.js', './also-loaded.js']);
+});
+
+test('DOM script coverage retains src when a forced toggle may remove a different namespace', () => {
+  const report = analyze(`
+    const script = document.createElement('script');
+    script.setAttributeNS('urn:example', 'src', './namespaced.js');
+    script.src = './retained.js';
+    script.toggleAttribute('src', false);
+    document.head.append(script);
+  `);
+  assert.deepEqual(report.input.externalScripts, ['./retained.js']);
+});
+
 test('DOM script coverage retains possible loads around conditional and repeated insertion', () => {
   const report = analyze(`
     const conditional = document.createElement('script');
