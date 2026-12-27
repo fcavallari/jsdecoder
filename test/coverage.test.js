@@ -459,6 +459,61 @@ test('iframe srcdoc coverage preserves candidates when another namespace can abs
   assert.deepEqual(report.input.externalScripts, ['./kept-after-write.js', './possible-write.js', './kept-after-removal.js']);
 });
 
+test('scoped DOM lookups contribute script destinations through stable aliases and static indices', () => {
+  for (const receiver of [
+    "head.querySelector('meta')",
+    "document.querySelector('head').querySelector('meta')",
+    "head.querySelectorAll('meta')[0]",
+    "head.getElementsByTagName('meta')[0]",
+    "head.getElementsByClassName('anchor')[index]",
+    'anchors[index]',
+  ]) {
+    const report = analyze(`
+      const script = document.createElement('script');
+      script.src = './widget.js';
+      const head = document.head;
+      const index = 1 - 1;
+      const anchors = head.querySelectorAll('meta');
+      ${receiver}.after(script);
+    `);
+    assert.deepEqual(report.input.externalScripts, ['./widget.js'], receiver);
+    assert.equal(report.verdict.confidence, 'medium', receiver);
+  }
+});
+
+test('scoped DOM lookups recognize iframe srcdoc and preserve source ordering', () => {
+  const report = analyze(`
+    const frame = document.createElement('iframe');
+    frame.srcdoc = '<script src="./old.js"></script>';
+    frame.srcdoc = '<script src="./frame.js"></script>';
+    const main = document.body.querySelector('main');
+    main.querySelectorAll('.target')[0].append(frame);
+  `);
+  assert.deepEqual(report.input.externalScripts, ['./frame.js']);
+  assert.equal(report.verdict.confidence, 'medium');
+});
+
+test('scoped DOM lookups require document-backed roots and supported, bounded lookups', () => {
+  const deepLookup = "document.head" + ".querySelector('div')".repeat(24);
+  const report = analyze(`
+    const script = document.createElement('script');
+    script.src = './unused.js';
+    const detached = document.createElement('div');
+    detached.querySelector('meta').after(script);
+    function shadow(document) {
+      document.head.querySelector('meta').after(script);
+    }
+    document.head.getElementById('anchor').after(script);
+    document.head.querySelector().after(script);
+    document.head.getElementsByTagName()[0].after(script);
+    document.head.querySelectorAll('meta')[runtimeIndex].after(script);
+    document.head.querySelectorAll('meta')['01'].after(script);
+    ${deepLookup}.append(script);
+  `);
+  assert.deepEqual(report.input.externalScripts, []);
+  assert.equal(report.verdict.confidence, 'high');
+});
+
 for (const insertion of [
   "document.head.replaceChildren(' ', script)",
   "document.head.replaceChild(script, document.querySelector('meta'))",

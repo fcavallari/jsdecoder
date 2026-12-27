@@ -310,17 +310,43 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
     }
     return writes;
   };
-  const documentLookup = (node, methods) => node?.type === 'CallExpression' &&
-    methods.includes(property(node.callee)) && documentObject(node.callee.object);
-  const collectionElement = (node) => {
-    if (node?.type !== 'MemberExpression' || !node.computed ||
-        !documentLookup(node.object, ['getElementsByTagName', 'getElementsByClassName', 'querySelectorAll'])) return false;
+  const staticCollectionIndex = (node) => {
+    if (node.type !== 'MemberExpression' || !node.computed) return false;
     const key = evaluator.value(node.property);
     return (typeof key === 'number' || typeof key === 'string') && /^(?:0|[1-9]\d*)$/.test(key);
   };
-  const documentElement = (node) => definitionMatching(node, (target) =>
-    (['head', 'body', 'documentElement', 'currentScript'].includes(property(target)) && documentObject(target.object)) ||
-    documentLookup(target, ['querySelector', 'getElementById']) || collectionElement(target));
+  const documentElement = (node) => {
+    let element;
+    let needsCollection = false;
+    // Spend the same depth budget on both lexical aliases and DOM lookup steps.
+    for (let depth = 0; node && depth < 16; depth++) {
+      if (node.type === 'ChainExpression' || node.type === 'Identifier') {
+        node = node.type === 'ChainExpression' ? node.expression : evaluator.definitionAt(node);
+        continue;
+      }
+      if (!needsCollection && ['head', 'body', 'documentElement', 'currentScript'].includes(property(node)) &&
+          documentObject(node.object)) return element ?? node;
+      if (!needsCollection && staticCollectionIndex(node)) {
+        element ??= node;
+        node = node.object;
+        needsCollection = true;
+        continue;
+      }
+      if (node.type !== 'CallExpression' || !node.arguments.length) return undefined;
+      const method = property(node.callee);
+      const receiver = node.callee.object;
+      const onDocument = documentObject(receiver);
+      const lookup = needsCollection
+        ? ['getElementsByTagName', 'getElementsByClassName', 'querySelectorAll'].includes(method)
+        : method === 'querySelector' || (onDocument && method === 'getElementById');
+      if (!lookup) return undefined;
+      element ??= node;
+      if (onDocument) return element;
+      node = receiver;
+      needsCollection = false;
+    }
+    return undefined;
+  };
   const insertionTarget = (node) => definitionMatching(node, (target) => documentObject(target) ||
     (['parentNode', 'parentElement'].includes(property(target)) && documentElement(target.object))) || documentElement(node);
   const insertionElement = (node) => documentElement(node) || definitionMatching(node, (target) => {
