@@ -514,6 +514,72 @@ test('scoped DOM lookups require document-backed roots and supported, bounded lo
   assert.equal(report.verdict.confidence, 'high');
 });
 
+test('DOM insertion coverage expands literal spreads in variadic calls', () => {
+  const report = analyze(`
+    const script = document.createElement('script');
+    script.src = './first.js';
+    document.head.append(...[script]);
+    script.src = './second.js';
+    document.head.append(script);
+
+    const extra = document.createElement('script');
+    extra.src = './sibling.js';
+    document.currentScript.after(' ', ...[...[], extra]);
+
+    const frame = document.createElement('iframe');
+    frame.srcdoc = '<script src="./frame.js"></script>';
+    document.body.replaceChildren(...[frame]);
+
+    const passed = document.createElement('script');
+    passed.src = './possibly-loaded.js';
+    mount(...[passed]);
+    passed.src = './confirmed.js';
+    document.head.append(passed);
+  `);
+  assert.deepEqual(report.input.externalScripts, [
+    './first.js', './second.js', './sibling.js', './frame.js', './possibly-loaded.js', './confirmed.js',
+  ]);
+});
+
+test('DOM insertion coverage uses positional arguments after expanding literal spreads', () => {
+  const report = analyze(`
+    const script = document.createElement('script');
+    script.src = './script.js';
+    document.head.insertBefore(...[], script, null);
+
+    const frame = document.createElement('iframe');
+    frame.srcdoc = '<script src="./frame.js"></script>';
+    document.body.insertAdjacentElement(...['before' + 'end', frame]);
+
+    const reference = document.createElement('script');
+    reference.src = './reference.js';
+    document.head.replaceChild(...[document.createElement('meta'), reference]);
+
+    const knownFirst = document.createElement('script');
+    knownFirst.src = './known-first.js';
+    document.head.insertBefore(...[knownFirst], ...runtimeRefs);
+  `);
+  assert.deepEqual(report.input.externalScripts, ['./script.js', './frame.js', './known-first.js']);
+});
+
+test('DOM literal spreads do not assume insertion from unknown positions or detached receivers', () => {
+  const report = analyze(`
+    const script = document.createElement('script');
+    script.src = './unused.js';
+    const detached = document.createElement('div');
+    detached.append(...[script]);
+    function shadow(document) { document.head.append(...[script]); }
+    document.head.insertBefore(...runtimeNodes, script, null);
+    document.head.insertBefore(...[script, 42]);
+    document.head.replaceChild(...[script, , document.createElement('meta')]);
+    document.head.insertAdjacentElement(...[runtimePosition, script]);
+    const list = [script];
+    document.head.append(...list);
+  `);
+  assert.deepEqual(report.input.externalScripts, []);
+  assert.equal(report.verdict.confidence, 'high');
+});
+
 for (const insertion of [
   "document.head.replaceChildren(' ', script)",
   "document.head.replaceChild(script, document.querySelector('meta'))",
