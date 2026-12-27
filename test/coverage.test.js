@@ -390,28 +390,57 @@ test('document writes report external scripts from strings resolved within one c
   assert.match(report.verdict.reasons.join(), /External script contents were not analyzed/);
 });
 
+test('document writes expand nested literal spreads and preserve sparse array positions', () => {
+  const report = analyze(`
+    document.write(...['<script src="./literal.js"></script>']);
+    const doc = window.document;
+    doc.writeln('<scr', ...['ipt src="./nested.js"', ...['></script>']]);
+    doc.write(...['<script src="./', , null, '.js"></script>']);
+    doc.write(...['<iframe srcdoc="&lt;script src=&quot;./frame.js&quot;&gt;&lt;/script&gt;"></iframe>']);
+  `);
+  assert.deepEqual(report.input.externalScripts, ['./literal.js', './nested.js', './undefinednull.js', './frame.js']);
+  assert.equal(report.input.unresolvedDocumentWrite, undefined);
+  assert.equal(report.verdict.confidence, 'medium');
+});
+
 test('document write coverage excludes shadowed receivers and arguments outside one resolved call', () => {
   const report = analyze(`
-    function fake(document) { document.write('<script src="./local.js"></script>'); }
+    function fake(document) { document.write(...runtimeParts, '<script src="./local.js"></script>'); }
+    document.write(...[]);
+    document.writeln(...[...[]]);
     document.write('<!-- <script src="./comment.js"></script> -->');
     document.writeln('<script type="application/json" src="./settings.json"></script>');
     document.write('<script src="./incomplete.js');
     document.write('<noscript><script src="./noscript.js"></script></noscript>');
-    document.write('<script src="', runtimePath, '"></script>');
     document.write('<scr');
     document.write('ipt src="./split.js"></script>');
     document.body.innerHTML = '<script src="./inner.js"></script>';
   `);
   assert.deepEqual(report.input.externalScripts, []);
   assert.equal(report.input.unresolvedDOMScripts, undefined);
+  assert.equal(report.input.unresolvedDocumentWrite, undefined);
   assert.equal(report.verdict.confidence, 'high');
+});
+
+test('document write coverage flags calls whose arguments cannot be assembled', () => {
+  for (const source of [
+    `document.write('<script src="./', runtimePath, '"></script>');`,
+    `document.writeln(...runtimeParts, '<script src="./candidate.js"></script>');`,
+    `document.write(...[${Array(256).fill("' '").join(',')}]);`,
+    `eval(${JSON.stringify('document.write(runtimeMarkup);')});`,
+  ]) {
+    const report = analyze(source);
+    assert.deepEqual(report.input.externalScripts, []);
+    assert.equal(report.input.unresolvedDocumentWrite, true);
+    assert.equal(report.verdict.confidence, 'medium');
+  }
 });
 
 test('document write coverage bounds the total markup scanned', () => {
   const report = analyze(`
     const padding = ' '.repeat(400000);
     document.write(padding, '<script src="./first.js"></script>');
-    document.write(padding, '<script src="./second.js"></script>');
+    document.write(...[padding, '<script src="./second.js"></script>']);
     document.write(padding, '<script src="./too-late.js"></script>');
   `);
   assert.deepEqual(report.input.externalScripts, ['./first.js', './second.js']);
