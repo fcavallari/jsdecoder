@@ -354,16 +354,38 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
     const child = documentElement(target.object);
     return child && property(child) !== 'documentElement';
   });
-  const insertionArguments = (node, method) => {
+  const expandLiteralSpreads = (args) => {
+    if (!args.some((argument) => argument.type === 'SpreadElement')) return args;
+    const expanded = [];
+    let remaining = 256;
+    const append = (items, depth) => {
+      for (const item of items) {
+        const array = item?.type === 'SpreadElement' ? item.argument : undefined;
+        if (array?.type === 'ArrayExpression' && depth < 8 && array.elements.length < remaining) {
+          remaining -= array.elements.length + 1;
+          append(array.elements, depth + 1);
+        } else {
+          // Keep holes as positional placeholders and unresolved spreads as unknown-length arguments.
+          expanded.push(item);
+        }
+      }
+    };
+    append(args, 0);
+    return expanded;
+  };
+  const hasUnknownSpread = (args, count) => args.slice(0, count).some((arg) => arg?.type === 'SpreadElement');
+  const insertionArguments = (node, method, args) => {
     const receiver = node.callee.object;
     if (method === 'insertAdjacentElement') {
       const element = insertionElement(receiver);
       if (!element) return undefined;
-      const position = evaluator.string(node.arguments[0])?.toLowerCase();
+      if (hasUnknownSpread(args, 2)) return undefined;
+      if (args.length < 2) return [];
+      const position = evaluator.string(args[0])?.toLowerCase();
       if (position === undefined) return undefined;
-      if (position === 'afterbegin' || position === 'beforeend') return node.arguments.slice(1, 2);
+      if (position === 'afterbegin' || position === 'beforeend') return args.slice(1, 2);
       if ((position === 'beforebegin' || position === 'afterend') && property(element) !== 'documentElement') {
-        return node.arguments.slice(1, 2);
+        return args.slice(1, 2);
       }
       return [];
     }
@@ -371,20 +393,27 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
       const element = insertionElement(receiver);
       if (!element) return undefined;
       if (property(element) === 'documentElement' && method !== 'replaceWith') return [];
-      return node.arguments;
+      return args;
     }
-    if (['append', 'prepend', 'replaceChildren'].includes(method) && insertionTarget(receiver)) return node.arguments;
+    if (['append', 'prepend', 'replaceChildren'].includes(method) && insertionTarget(receiver)) return args;
     if (['appendChild', 'insertBefore', 'replaceChild'].includes(method) && insertionTarget(receiver)) {
-      if (method === 'replaceChild' && (node.arguments.length < 2 || isPrimitive(evaluator.value(node.arguments[1])))) return [];
-      return node.arguments.slice(0, 1);
+      const required = method === 'appendChild' ? 1 : 2;
+      if (hasUnknownSpread(args, 1)) return undefined;
+      if (args.length < required) return [];
+      if (required === 2) {
+        const reference = args[1] === null ? undefined : evaluator.value(args[1]);
+        if (isPrimitive(reference) && (method === 'replaceChild' || (reference !== null && reference !== undefined))) return [];
+      }
+      return args.slice(0, 1);
     }
     return undefined;
   };
   const recordElementArguments = (node, method, ancestors) => {
     // An empty list is a known call that cannot insert a script. Unknown calls may hand it off.
-    const inserted = insertionArguments(node, method);
-    for (const argument of inserted ?? node.arguments) {
-      if (!inserted && argument.type !== 'Identifier') continue;
+    const args = expandLiteralSpreads(node.arguments);
+    const inserted = insertionArguments(node, method, args);
+    for (const argument of inserted ?? args) {
+      if (!argument || (!inserted && argument.type !== 'Identifier')) continue;
       const element = elementIdentity(argument, undefined, ancestors);
       if (element) {
         const record = elementRecord(element);
