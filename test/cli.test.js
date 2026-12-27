@@ -266,6 +266,22 @@ test('CLI reports external scripts in a static srcdoc on an inserted iframe', ()
   assert.ok(report.coverage.reasons.includes('external_scripts_not_analyzed'));
 });
 
+test('CLI reports an unresolved iframe srcdoc independently of unresolved script destinations', () => {
+  const result = invoke(['analyze', '-', '--json'], `const frame = document.createElement('iframe');
+    frame.setAttributeNS('', 'srcdoc', runtimeMarkup);
+    document.body.append(frame);`);
+  assert.equal(result.status, 0, result.stderr);
+  const report = JSON.parse(result.stdout);
+  assert.equal(report.metadata.parsed, true);
+  assert.deepEqual(report.input.externalScripts, []);
+  assert.equal(report.input.unresolvedIframeSrcdoc, true);
+  assert.equal(report.input.unresolvedDOMScripts, undefined);
+  assert.equal(report.verdict.confidence, 'medium');
+  assert.match(report.verdict.reasons.join(), /iframe srcdoc.*could not be resolved/i);
+  assert.equal(report.coverage.state, 'partial');
+  assert.deepEqual(report.coverage.reasons, ['unresolved_iframe_srcdoc', 'limited_confidence']);
+});
+
 test('CLI reports external scripts from a single document.writeln call', () => {
   const result = invoke(['analyze', '-', '--json'], `document.writeln('<scr', 'ipt src="./widget.js"></script>');`);
   assert.equal(result.status, 0, result.stderr);

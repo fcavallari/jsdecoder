@@ -416,6 +416,78 @@ test('iframe srcdoc coverage keeps writes that can apply at insertion', () => {
   `);
   assert.deepEqual(report.input.externalScripts, ['./current.js', './later.js']);
   assert.equal(report.input.unresolvedDOMScripts, undefined);
+  assert.equal(report.input.unresolvedIframeSrcdoc, true);
+});
+
+test('iframe srcdoc coverage tracks namespace-specific writes and removals with null or empty namespace', () => {
+  for (const namespace of ['null', "''"]) {
+    const report = analyze(`
+      const written = document.createElement('iframe');
+      written.srcdoc = runtimeMarkup;
+      written.setAttributeNS(${namespace}, 'srcdoc', '<script src="./current.js"></script>');
+      written.removeAttributeNS('urn:example', 'srcdoc');
+      document.body.append(written);
+
+      const removed = document.createElement('iframe');
+      removed.srcdoc = '<script src="./removed.js"></script>';
+      removed.setAttributeNS('urn:example', 'srcdoc', runtimeMarkup);
+      removed.removeAttributeNS(${namespace}, 'srcdoc');
+      document.body.append(removed);
+
+      const foreign = document.createElement('iframe');
+      foreign.setAttributeNS('urn:example', 'srcdoc', '<script src="./foreign.js"></script>');
+      document.body.append(foreign);
+    `);
+    assert.deepEqual(report.input.externalScripts, ['./current.js']);
+    assert.equal(report.input.unresolvedIframeSrcdoc, undefined);
+  }
+});
+
+test('iframe srcdoc coverage respects false toggles and proven overwrites before insertion', () => {
+  const report = analyze(`
+    const removed = document.createElement('iframe');
+    removed.srcdoc = '<script src="./removed.js"></script>';
+    removed.toggleAttribute('SRCDOC', false);
+    document.body.append(removed);
+
+    const removedUnknown = document.createElement('iframe');
+    removedUnknown.setAttribute('srcdoc', runtimeMarkup);
+    removedUnknown.toggleAttribute('srcdoc', false);
+    document.body.append(removedUnknown);
+
+    const overwritten = document.createElement('iframe');
+    overwritten.srcdoc = runtimeMarkup;
+    overwritten.srcdoc = '<p>Preview</p>';
+    document.body.append(overwritten);
+
+    const scalar = document.createElement('iframe');
+    scalar.srcdoc = false;
+    document.body.append(scalar);
+
+    const detached = document.createElement('iframe');
+    detached.srcdoc = runtimeMarkup;
+  `);
+  assert.deepEqual(report.input.externalScripts, []);
+  assert.equal(report.input.unresolvedIframeSrcdoc, undefined);
+  assert.equal(report.verdict.confidence, 'high');
+});
+
+test('iframe srcdoc coverage retains HTML that may apply before a removal', () => {
+  const report = analyze(`
+    const passed = document.createElement('iframe');
+    passed.srcdoc = runtimeMarkup;
+    mount(passed);
+    passed.removeAttributeNS(null, 'srcdoc');
+    document.body.append(passed);
+
+    const competing = document.createElement('iframe');
+    competing.setAttributeNS('urn:example', 'srcdoc', 'other namespace');
+    competing.srcdoc = '<script src="./possible.js"></script>';
+    competing.toggleAttribute('srcdoc', false);
+    document.body.append(competing);
+  `);
+  assert.deepEqual(report.input.externalScripts, ['./possible.js']);
+  assert.equal(report.input.unresolvedIframeSrcdoc, true);
 });
 
 test('iframe srcdoc coverage requires a real iframe and recognizable insertion', () => {

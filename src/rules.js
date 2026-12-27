@@ -152,6 +152,7 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
   let unresolvedImportScripts = false;
   let unresolvedWorkerScripts = false;
   let unresolvedDOMScripts = false;
+  let unresolvedIframeSrcdoc = false;
   const definitionMatching = (node, matches, readDefinition = evaluator.definitionAt) => {
     for (let depth = 0; node && depth < 16; depth++) {
       if (matches(node)) return node;
@@ -294,7 +295,10 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
     if (key === undefined) record.sourceOrderUncertain = true;
     // A null AST value represents removal rather than an unreadable source expression.
     const change = { value, start: node.start, block: statementBlock(ancestors) };
-    if (key === 'src' || key === 'srcdoc') record.sources.push({ ...change, operator });
+    if (key === 'srcdoc') {
+      const byName = node.type === 'CallExpression' && property(node.callee) === 'setAttribute';
+      record.sources.push({ ...change, operator, byName });
+    } else if (key === 'src') record.sources.push({ ...change, operator });
     else record.types.push(change);
   };
   const markUncertainScriptSource = (receiver, ancestors) => {
@@ -941,10 +945,9 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
       }
       if (method === 'removeAttribute' || method === 'toggleAttribute') {
         const key = evaluator.string(node.arguments[0])?.toLowerCase();
-        const removesSource = key === 'src' && (method === 'removeAttribute' || evaluator.value(node.arguments[1]) === false);
-        if (key === 'srcdoc' && method === 'removeAttribute') {
-          recordElementProperty(callee.object, key, removeSourceByName, node, ancestors);
-        } else if (key === undefined || key === 'type' || removesSource) {
+        const removesSource = (key === 'src' || key === 'srcdoc') &&
+          (method === 'removeAttribute' || evaluator.value(node.arguments[1]) === false);
+        if (key === undefined || key === 'type' || removesSource) {
           recordElementProperty(callee.object, key, removesSource ? removeSourceByName : undefined, node, ancestors);
         } else if (key === 'src') {
           markUncertainScriptSource(callee.object, ancestors);
@@ -955,9 +958,9 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
         const namespace = evaluator.value(node.arguments[0]);
         const noNamespace = namespace === null || namespace === undefined || namespace === '';
         const key = evaluator.string(node.arguments[1]);
-        if (noNamespace && key === 'src') {
+        if (noNamespace && (key === 'src' || key === 'srcdoc')) {
           recordElementProperty(callee.object, key, method === 'setAttributeNS' ? node.arguments[2] : null, node, ancestors);
-          if (method === 'setAttributeNS') scriptAddress(callee.object, node.arguments[2], node, ancestors);
+          if (key === 'src' && method === 'setAttributeNS') scriptAddress(callee.object, node.arguments[2], node, ancestors);
         } else if ((noNamespace || !isPrimitive(namespace)) && (key === undefined || key === 'type')) {
           const value = noNamespace && key === 'type' && method === 'setAttributeNS' ? node.arguments[2] : undefined;
           recordElementProperty(callee.object, key, value, node, ancestors);
@@ -1074,18 +1077,23 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
     }
     // Only a definite write can supersede an earlier candidate before the first insertion.
     let lastBeforeInsertion = -1;
-    // A qualified-name srcdoc write may target another namespace and leave the earlier page active.
-    if (firstInsertion !== undefined && !(isIframe && competingSourceName) &&
-        handoffs.every(({ block, start }) => block === creationBlock && start > firstInsertion)) {
-      for (const { block, start, possible } of sourceChanges) {
-        if (!possible && block === creationBlock && start < firstInsertion) lastBeforeInsertion = Math.max(lastBeforeInsertion, start);
+    if (firstInsertion !== undefined && handoffs.every(({ block, start }) => block === creationBlock && start > firstInsertion)) {
+      for (const { block, start, possible, byName } of sourceChanges) {
+        // A write by qualified name can update a foreign attribute, leaving the earlier page active.
+        if (!possible && !(competingSourceName && byName) && block === creationBlock && start < firstInsertion) {
+          lastBeforeInsertion = Math.max(lastBeforeInsertion, start);
+        }
       }
     }
     for (const { value, start, block } of sourceChanges) {
       if (value === null || value === removeSourceByName || (block === creationBlock && start < lastBeforeInsertion)) continue;
       if (isIframe) {
-        const html = evaluator.string(value);
-        if (html) recordMarkupScripts([html], html.length);
+        const markup = evaluator.value(value);
+        if (!isPrimitive(markup)) unresolvedIframeSrcdoc = true;
+        else {
+          const html = String(markup);
+          if (html) recordMarkupScripts([html], html.length);
+        }
         continue;
       }
       recordDOMScript(value);
@@ -1114,5 +1122,5 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
     add('checkout-review', paymentNumber, 'Payment field labels and sensitive browser data in one script.');
   }
   const findings = [...found.values()];
-  return { findings, layers, externalScriptTargets, unresolvedDynamicImports, unresolvedImportScripts, unresolvedWorkerScripts, unresolvedDOMScripts, stats: { unresolvedCode: Boolean(stats.unresolvedCode), unreadDynamicCode: stats.unreadDynamicCode, calls: stats.calls, opaqueCalls: stats.opaqueCalls, tableCalls: stats.tableCalls, identifiers: stats.identifiers.size, hexIdentifiers: stats.hexIdentifiers.size } };
+  return { findings, layers, externalScriptTargets, unresolvedDynamicImports, unresolvedImportScripts, unresolvedWorkerScripts, unresolvedDOMScripts, unresolvedIframeSrcdoc, stats: { unresolvedCode: Boolean(stats.unresolvedCode), unreadDynamicCode: stats.unreadDynamicCode, calls: stats.calls, opaqueCalls: stats.opaqueCalls, tableCalls: stats.tableCalls, identifiers: stats.identifiers.size, hexIdentifiers: stats.hexIdentifiers.size } };
 }
