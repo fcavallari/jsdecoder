@@ -148,10 +148,10 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
   let unresolvedImportScripts = false;
   let unresolvedWorkerScripts = false;
   let unresolvedDOMScripts = false;
-  const definitionMatching = (node, matches) => {
+  const definitionMatching = (node, matches, readDefinition = evaluator.definitionAt) => {
     for (let depth = 0; node && depth < 16; depth++) {
       if (matches(node)) return node;
-      node = node.type === 'ChainExpression' ? node.expression : evaluator.definitionAt(node);
+      node = node.type === 'ChainExpression' ? node.expression : readDefinition(node);
     }
     return undefined;
   };
@@ -206,16 +206,27 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
 
   // With the chain of enclosing nodes, a second name for the document counts too: var d = document, or
   // the parameter of a function called on the spot with it, which is how packed loaders receive it.
-  const scriptCreation = (node, ancestors) => {
+  const scriptCreation = (node, ancestors, readTag = evaluator.string) => {
     if (node?.type !== 'CallExpression' || property(node.callee) !== 'createElement' ||
         !(documentObject(node.callee.object) || (ancestors && boundDocument(node.callee.object, ancestors)))) return false;
     // Immediately invoked functions can receive the tag name as a parameter.
-    const tag = evaluator.string(node.arguments[0]) ?? (ancestors && boundText(node.arguments[0], ancestors));
+    const tag = readTag(node.arguments[0]) ?? (ancestors && boundText(node.arguments[0], ancestors));
     return tag?.toLowerCase() === 'script';
   };
   const domScripts = new Map();
   const removeSourceByName = Symbol('removeSourceByName');
-  const scriptIdentity = (node) => definitionMatching(node, (source) => scriptCreation(source));
+  const directIifeBindings = new Map();
+  const iifesUsingArguments = new WeakSet();
+  const lateScriptUses = new WeakMap();
+  const scriptCreationBlocks = new WeakMap();
+  const directArgument = (node) => {
+    if (node?.type !== 'Identifier' || !bindingKey.isBound(node)) return undefined;
+    return directIifeBindings.get(bindingKey(node));
+  };
+  const coverageScriptCreation = (node) => scriptCreation(node, undefined,
+    (tag) => evaluator.string(tag) ?? evaluator.string(directArgument(tag)));
+  const scriptIdentity = (node) => definitionMatching(node, coverageScriptCreation,
+    (reference) => lateScriptUses.get(reference) ?? directArgument(reference) ?? evaluator.definitionAt(reference));
   const scriptRecord = (script) => {
     if (!domScripts.has(script)) domScripts.set(script, { insertions: [], sources: [], types: [], handoffs: [] });
     return domScripts.get(script);
@@ -227,9 +238,9 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
   };
   const recordScriptCreation = (node, ancestors) => {
     const declaration = ancestors.at(-2);
-    const block = ancestors.at(-4);
-    if (declaration?.type === 'VariableDeclarator' && declaration.init === node &&
-        ['Program', 'BlockStatement'].includes(block?.type) && scriptCreation(node)) {
+    const declarationBlock = declaration?.type === 'VariableDeclarator' && declaration.init === node ? ancestors.at(-4) : undefined;
+    const block = scriptCreationBlocks.get(node) ?? declarationBlock;
+    if (['Program', 'BlockStatement'].includes(block?.type) && coverageScriptCreation(node)) {
       scriptRecord(node).creationBlock = block;
     }
   };
@@ -418,17 +429,27 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
   const assignmentsTo = new Map();
   const assignmentsByScope = new Map();
   const functionBindings = new Set();
+  const lateScriptDeclarations = new Map();
+  const lateScriptAssignments = new Map();
   let aliasesDocument = false;
   // (function (d) { ... })(document): the parameter is the document inside the function.
   const bindParameters = (node, _state, ancestors) => {
     const call = ancestors.at(-2);
     const immediate = call?.type === 'CallExpression' && call.callee === node;
+    const direct = immediate && !call.optional && !node.async && !node.generator && !iifesUsingArguments.has(node) &&
+      call.arguments.every((argument) => argument.type !== 'SpreadElement');
     node.params.forEach((param, index) => {
       const argument = immediate ? call.arguments[index] : undefined;
       const isDocument = param.type === 'Identifier' && !functionBindings.has(bindingKey(param)) && documentObject(argument);
       const text = argument ? evaluator.string(argument) : undefined;
       if (isDocument) aliasesDocument = true;
       bind(node, param, isDocument || text !== undefined ? { document: isDocument, text } : false);
+      if (direct && argument && param.type === 'Identifier' && evaluator.bindingDefinitionCount(param) === 1) {
+        directIifeBindings.set(bindingKey(param), argument);
+        if (argument.type === 'CallExpression' && node.body.type === 'BlockStatement') {
+          scriptCreationBlocks.set(argument, node.body);
+        }
+      }
     });
   };
   const boundSocket = boundAs('websocket');
@@ -518,6 +539,12 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
   const fingerprint = (key, node) => { if (!fingerprints.has(key)) fingerprints.set(key, node); };
 
   ancestor(ast, {
+    Identifier(node, _state, ancestors) {
+      if (node.name !== 'arguments') return;
+      // In classic scripts, the arguments object can alias a function's parameters.
+      const fn = ancestors.findLast((parent) => isFunction(parent) && parent.type !== 'ArrowFunctionExpression');
+      if (fn) iifesUsingArguments.add(fn);
+    },
     VariableDeclarator(node, _state, ancestors) {
       const declaration = ancestors.at(-2);
       const chain = ancestors.slice(0, -1);
@@ -526,6 +553,10 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
       if (isDocument) aliasesDocument = true;
       bind(scopeOf(ancestors.slice(0, -2), declaration.kind !== 'var'), node.id,
         { websocket: isNewBrowser(node.init, 'WebSocket'), document: isDocument, get script() { return scriptCreation(node.init, chain); } });
+      const block = ancestors.at(-3);
+      if (!node.init && node.id.type === 'Identifier' && ['Program', 'BlockStatement'].includes(block?.type)) {
+        lateScriptDeclarations.set(bindingKey(node.id), { block, end: node.end });
+      }
     },
     AssignmentExpression(node, _state, ancestors) {
       markURLWrite(node.left);
@@ -534,6 +565,11 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
       assignments.push(assignment);
       if (!assignmentsTo.has(assignment.identifier)) assignmentsTo.set(assignment.identifier, []);
       assignmentsTo.get(assignment.identifier).push(assignment);
+      const block = statementBlock(ancestors);
+      if (block && node.operator === '=' && node.right.type === 'CallExpression' && property(node.right.callee) === 'createElement' &&
+          evaluator.bindingDefinitionCount(node.left) === 2) {
+        lateScriptAssignments.set(bindingKey(node.left), { node, block });
+      }
     },
     UpdateExpression(node) { markURLWrite(node.argument); },
     UnaryExpression(node) { if (node.operator === 'delete') markURLWrite(node.argument); },
@@ -562,8 +598,23 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
     const executionScope = scopeOf(assignment.ancestors, false);
     byExecutionScope.set(executionScope, Math.min(byExecutionScope.get(executionScope) ?? Infinity, assignment.start));
   }
-  if (aliasesDocument) {
-    ancestor(ast, { Identifier(node, _state, ancestors) { if (boundDocument(node, ancestors)) documentAliases.add(node); } });
+  for (const [key, { node, block }] of lateScriptAssignments) {
+    const declaration = lateScriptDeclarations.get(key);
+    if (declaration?.block === block && declaration.end < node.start) scriptCreationBlocks.set(node.right, block);
+    else lateScriptAssignments.delete(key);
+  }
+  if (aliasesDocument || lateScriptAssignments.size) {
+    ancestor(ast, {
+      Identifier(node, _state, ancestors) {
+        if (aliasesDocument && boundDocument(node, ancestors)) documentAliases.add(node);
+        const assignment = lateScriptAssignments.get(bindingKey(node));
+        if (!assignment) return;
+        if (scopeOf(ancestors, true) !== assignment.block) {
+          // A use outside the tracked block may mutate or insert the element.
+          scriptRecord(assignment.node.right).handoffs.push({ start: node.start });
+        } else if (node.start >= assignment.node.end) lateScriptUses.set(node, assignment.node.right);
+      },
+    });
   }
 
   const recordSink = (node) => {
