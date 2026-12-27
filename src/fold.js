@@ -13,7 +13,7 @@ import { findXorDecoders, decodeXorBase64url } from './xor-reader.js';
 
 export const UNKNOWN = Symbol('unknown');
 
-const MAX_STEPS = 400_000;
+const MAX_STEPS = 400_000; // on top of one step for each node of the script
 const MAX_DEPTH = 600;
 const MAX_STRING = 512 * 1024;
 const MAX_ARRAY = 50_000;
@@ -51,6 +51,19 @@ const characterFunction = (fn) => fn?.t === 'native' && (fn.name === 'String.fro
 const native = (name) => ({ t: 'native', name });
 const array = (items) => ({ t: 'array', items });
 const cap = (text) => (typeof text === 'string' && text.length > MAX_STRING ? UNKNOWN : text);
+
+/** The items of nested arrays, `depth` levels down; null when unknown, undefined when there are too many. */
+function flatten(items, depth, out = []) {
+  for (const item of items) {
+    // flat() drops the holes of [,1] but keeps a written undefined, and the model has one value for both.
+    if (item === undefined) return null;
+    if (depth >= 1 && isObject(item) && item.t === 'array') {
+      const inner = flatten(item.items, depth - 1, out);
+      if (!inner) return inner;
+    } else if (out.push(item) > MAX_ARRAY) return undefined;
+  }
+  return out;
+}
 
 function toStr(value) {
   if (value === UNKNOWN) return UNKNOWN;
@@ -197,7 +210,11 @@ export function createEvaluator(ast, source, { runsAgain = false } = {}) {
   // Every table below is keyed by binding, not by spelling: `E` in one function is not `E` in another.
   const bindingOf = bindingKeys(ast);
   const name = (node) => (node?.type === 'Identifier' ? bindingOf(node) : undefined);
+  // Results are remembered, so reading each node once is linear in the size of the script. Only work
+  // beyond that is limited: otherwise filler could use up the budget before the code that matters.
+  let maxSteps = MAX_STEPS;
   let steps = 0;
+  let searching = false; // while the rotation of a string array is being tried out
   let bytes = 0;
   const definitions = new Map(); // name -> { nodes: [value nodes], unstable: boolean }
   const destructuredAliases = new Map(); // binding -> property and its declaration, for browser loader recognition
@@ -247,6 +264,7 @@ export function createEvaluator(ast, source, { runsAgain = false } = {}) {
   };
 
   full(ast, (node) => {
+    maxSteps++;
     switch (node.type) {
       case 'CallExpression':
         if (node.callee.type === 'MemberExpression' && MUTATORS.has(staticKey(node.callee))) { const root = rootName(node.callee); if (root) impure.add(root); }
@@ -617,7 +635,8 @@ export function createEvaluator(ast, source, { runsAgain = false } = {}) {
       const plain = args.every(isPrimitive);
       switch (method) {
         case 'join': { const sep = args[0] === undefined ? ',' : toStr(args[0]); const parts = items.map((item) => (item == null ? '' : toStr(item))); return sep === UNKNOWN || parts.includes(UNKNOWN) ? UNKNOWN : cap(parts.join(sep)); }
-        case 'reverse': return array([...items].reverse());
+        // Really the same array turned in place, so == must not tell it apart from the original.
+        case 'reverse': return { ...array([...items].reverse()), inPlace: true };
         case 'slice': return plain ? array(items.slice(...args)) : UNKNOWN;
         case 'concat': {
           const total = args.reduce((sum, arg) => sum + (isObject(arg) && arg.t === 'array' ? arg.items.length : 1), items.length);
@@ -625,12 +644,14 @@ export function createEvaluator(ast, source, { runsAgain = false } = {}) {
           return array(items.concat(...args.map((arg) => (isObject(arg) && arg.t === 'array' ? arg.items : [arg]))));
         }
         case 'at': return plain ? items.at(args[0]) : UNKNOWN;
-        case 'indexOf': return plain ? items.indexOf(args[0]) : UNKNOWN;
-        case 'includes': return plain ? items.includes(args[0]) : UNKNOWN;
+        // indexOf skips the holes of [,1], which the model cannot tell from a written undefined.
+        case 'indexOf': return plain && !(args[0] === undefined && items.includes(undefined)) ? items.indexOf(...args) : UNKNOWN;
+        case 'includes': return plain ? items.includes(...args) : UNKNOWN;
         case 'flat': {
-          const total = items.reduce((sum, item) => sum + (isObject(item) && item.t === 'array' ? item.items.length : 1), 0);
-          if (total > MAX_ARRAY) { stats.exhausted = true; return UNKNOWN; }
-          return array(items.flatMap((item) => (isObject(item) && item.t === 'array' ? item.items : [item])));
+          if (!plain) return UNKNOWN;
+          const flattened = flatten(items, args[0] === undefined ? 1 : Math.trunc(Number(args[0])) || 0);
+          if (flattened === undefined) stats.exhausted = true;
+          return flattened ? array(flattened) : UNKNOWN;
         }
         case 'toString': return toStr(recv);
         case 'entries': case 'keys': case 'values': return { t: 'opaque', str: '[object Array Iterator]' };
@@ -640,7 +661,7 @@ export function createEvaluator(ast, source, { runsAgain = false } = {}) {
     if (!args.every(isPrimitive)) return UNKNOWN;
     if (typeof recv === 'number') {
       if (method === 'toString') { const radix = args[0] === undefined ? 10 : Number(args[0]); return Number.isInteger(radix) && radix >= 2 && radix <= 36 ? recv.toString(radix) : UNKNOWN; }
-      if (method === 'toFixed') return Number.isInteger(args[0] ?? 0) && (args[0] ?? 0) <= 20 ? recv.toFixed(args[0] ?? 0) : UNKNOWN;
+      if (method === 'toFixed') return Number.isInteger(args[0] ?? 0) && (args[0] ?? 0) >= 0 && (args[0] ?? 0) <= 20 ? recv.toFixed(args[0] ?? 0) : UNKNOWN;
       return recv;
     }
     if (typeof recv === 'boolean') return String(recv);
@@ -744,6 +765,14 @@ export function createEvaluator(ast, source, { runsAgain = false } = {}) {
     if (operator === '===' || operator === '!==') {
       if (isObject(left) || isObject(right)) return UNKNOWN;
       return operator === '===' ? left === right : left !== right;
+    }
+    if ((operator === '==' || operator === '!=') && isObject(left) && isObject(right)) {
+      // Two objects are equal only when they are the same one. Arrays made in two places are not; one
+      // model can stand for several real arrays, such as the results of f() == f().
+      if (left.t === 'native' && right.t === 'native') return (left.name === right.name) === (operator === '==');
+      if (left.t === 'method' && right.t === 'method' && left.name === right.name &&
+          typeof left.recv === typeof right.recv && left.recv.t === right.recv.t) return operator === '==';
+      return left.t === 'array' && right.t === 'array' && left !== right && !left.inPlace && !right.inPlace ? operator === '!=' : UNKNOWN;
     }
     const a = isObject(left) ? toStr(left) : left;
     const b = isObject(right) ? toStr(right) : right;
@@ -859,7 +888,12 @@ export function createEvaluator(ast, source, { runsAgain = false } = {}) {
         let value = evaluate(left, depth + 1);
         for (let index = chain.length - 1; index >= 0; index--) {
           const link = chain[index];
-          value = value === UNKNOWN ? UNKNOWN : binary(link.operator, value, evaluate(link.right, depth + 1));
+          if (value !== UNKNOWN) {
+            const right = evaluate(link.right, depth + 1);
+            // a == a is the one comparison of two objects that is certain to find the same one.
+            const same = isObject(value) && /^[!=]=$/.test(link.operator) && link.left.type === 'Identifier' && name(link.left) === name(link.right);
+            value = same ? link.operator === '==' : binary(link.operator, value, right);
+          }
           if (index > 0) memo.set(link, value);
         }
         return value;
@@ -951,7 +985,10 @@ export function createEvaluator(ast, source, { runsAgain = false } = {}) {
   function evaluate(node, depth = 0) {
     if (!node) return UNKNOWN;
     if (memo.has(node)) return memo.get(node);
-    if (++steps > MAX_STEPS || depth > MAX_DEPTH) { stats.exhausted = true; return UNKNOWN; }
+    // Plain text and the names of built-ins cost nothing to read, so they never run out. The rotation
+    // search is the exception: it forgets every result and starts over thousands of times.
+    if (!searching && (node.type === 'Literal' || (node.type === 'Identifier' && !definitions.has(name(node))))) return compute(node, depth);
+    if (++steps > (searching ? MAX_STEPS : maxSteps) || depth > MAX_DEPTH) { stats.exhausted = true; return UNKNOWN; }
     if (active.has(node)) return UNKNOWN;
     active.add(node);
     let value;
@@ -965,7 +1002,7 @@ export function createEvaluator(ast, source, { runsAgain = false } = {}) {
     active.delete(node);
     // The step budget counts expressions, not what they produce; large results are charged here.
     const size = typeof value === 'string' ? value.length : isObject(value) && value.t === 'array' ? value.items.length * 8 : 0;
-    if (size > 1024 && PRODUCERS.has(node.type) && (bytes += size) > MAX_BYTES) { stats.exhausted = true; steps = MAX_STEPS; value = UNKNOWN; }
+    if (size > 1024 && PRODUCERS.has(node.type) && (bytes += size) > MAX_BYTES) { stats.exhausted = true; steps = maxSteps; value = UNKNOWN; }
     memo.set(node, value);
     return value;
   }
@@ -1189,6 +1226,7 @@ export function createEvaluator(ast, source, { runsAgain = false } = {}) {
     steps = 0;
     bytes = 0;
     stats.exhausted = false;
+    searching = true;
     for (let rotation = 0; rotation < store.items.length && tries < MAX_ROTATION_TRIES && !stats.exhausted; rotation++, tries++) {
       store.rotation = rotation;
       store.unsolved = false;
@@ -1197,6 +1235,7 @@ export function createEvaluator(ast, source, { runsAgain = false } = {}) {
       store.unsolved = true;
       if (matched) { store.solved = true; store.unsolved = false; break; }
     }
+    searching = false;
     if (!store.solved) store.rotation = 0;
     memo.clear();
     ({ steps, bytes } = saved);
@@ -1267,7 +1306,7 @@ export function createEvaluator(ast, source, { runsAgain = false } = {}) {
     },
     isURLConstructor(node) { return isBrowserObject(node, (key) => key === 'URL'); },
     isImportScripts(node) { return isBrowserObject(node, (key) => key === 'importScripts', { destructure: true }); },
-    isBrowserGlobal(node, target) { return isBrowserObject(node, (key) => key === target); },
+    isBrowserGlobal(node, target) { return isBrowserObject(node, (key) => key === target, { destructure: true }); },
     /** Source expressions that still need inspecting after recognizing the intrinsic wrapper. */
     conversionInputs(node) { return node.type === 'CallExpression' && value(node) !== UNKNOWN ? conversionInputs.get(node) : undefined; },
     /** The string a node folds to, or undefined. */

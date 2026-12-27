@@ -203,7 +203,8 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
     return tag?.toLowerCase() === 'script';
   };
   const domScripts = new Map();
-  const scriptIdentity = (node) => definitionMatching(node, (source) => scriptCreation(source));
+  const scriptIdentity = (node, ancestors) => definitionMatching(node, (source) => scriptCreation(source)) ??
+    assignedScript(node, ancestors);
   const scriptRecord = (script) => {
     if (!domScripts.has(script)) domScripts.set(script, { insertions: [], sources: [], types: [], handoffs: [] });
     return domScripts.get(script);
@@ -223,7 +224,7 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
   };
   const recordScriptProperty = (receiver, key, value, node, ancestors) => {
     if (key !== 'src' && key !== 'type') return;
-    const script = scriptIdentity(receiver);
+    const script = scriptIdentity(receiver, ancestors);
     if (!script) return;
     const record = scriptRecord(script);
     // A null AST value represents removal rather than an unreadable source expression.
@@ -280,7 +281,7 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
     const inserted = scriptInsertionArguments(node, method);
     for (const argument of inserted ?? node.arguments) {
       if (!inserted && argument.type !== 'Identifier') continue;
-      const script = scriptIdentity(argument);
+      const script = scriptIdentity(argument, ancestors);
       if (script) {
         const record = scriptRecord(script);
         (inserted ? record.insertions : record.handoffs).push({ start: node.start, block: statementBlock(ancestors) });
@@ -292,7 +293,10 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
     const direct = nativeCallee(callee);
     const resolved = evaluator.nativeName(callee);
     if (resolved) return resolved;
-    return ['eval', 'Function', 'setTimeout', 'setInterval'].includes(direct) ? direct : undefined;
+    const sinks = ['eval', 'Function', 'setTimeout', 'setInterval'];
+    if (sinks.includes(direct)) return direct;
+    // const { eval: run } = window
+    return direct && bindingKey.isBound(callee) ? sinks.find((sink) => evaluator.isBrowserGlobal(callee, sink)) : undefined;
   };
 
   // A string operand makes the whole + chain a string even when the other side is unknown.
@@ -398,7 +402,7 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
   // point, in the same scope, is one.
   const assignedScript = (node, ancestors) => {
     const identifier = name(node);
-    if (!identifier) return false;
+    if (!identifier || !assignmentsTo.has(identifier)) return undefined;
     // Grouped by scope and in order of position, so that a name reused thousands of times stays cheap.
     if (!assignmentsByScope.has(identifier)) {
       const byScope = new Map();
@@ -414,7 +418,7 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
     let low = 0;
     let high = list.length; // how many of them start before this point
     while (low < high) { const middle = (low + high) >> 1; if (list[middle].start < node.start) low = middle + 1; else high = middle; }
-    return low > 0 && scriptCreation(list[low - 1].right, list[low - 1].ancestors);
+    return low > 0 && scriptCreation(list[low - 1].right, list[low - 1].ancestors) ? list[low - 1].right : undefined;
   };
   const websocketReceiver = (node, ancestors) => isNewBrowser(node, 'WebSocket') || boundSocket(node, ancestors);
   const scriptReceiver = (node, ancestors) => scriptCreation(node, ancestors) || boundScript(node, ancestors) || assignedScript(node, ancestors);
@@ -455,6 +459,13 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
   // A fixed remote address that is not written in the source as given: it took decoding to see it.
   const hiddenAddress = (node) => node?.type === 'Literal' && typeof node.value === 'string' &&
     /^(?:https?:)?\/\/[^/\s]/i.test(node.value) && Boolean(options.concealed?.(node.value));
+  /** script.src = address, or script.setAttribute('src', address). */
+  const scriptAddress = (receiver, address, node, ancestors) => {
+    if (!scriptReceiver(receiver, ancestors)) return;
+    if (address.type !== 'Literal') add(blobUrl(address) ? 'blob-code-execution' : 'script-injection', node);
+    // A fixed address is how ordinary loaders are written, unless it took decoding to see it.
+    else if (hiddenAddress(address)) add('hidden-script-source', node);
+  };
   const fingerprint = (key, node) => { if (!fingerprints.has(key)) fingerprints.set(key, node); };
 
   ancestor(ast, {
@@ -525,7 +536,7 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
         const target = recordExternalScript(scriptSpecifier(node.arguments[0]));
         if (target === undefined) unresolvedWorkerScripts = true;
       }
-      if ((isNew(node, 'Worker') || isNew(node, 'SharedWorker')) && blobUrl(node.arguments[0])) add('blob-code-execution', node);
+      if ((isNew(node, 'Worker') || isNew(node, 'SharedWorker') || evaluator.isWorkerConstructor(node.callee)) && blobUrl(node.arguments[0])) add('blob-code-execution', node);
       if (isNew(node, 'AudioContext') || isNew(node, 'OfflineAudioContext')) fingerprint('audio', node);
     },
     ImportExpression(node) {
@@ -631,7 +642,9 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
       }
       if (method === 'createElement') recordScriptCreation(node, ancestors);
       if (method === 'setAttribute' && node.arguments.length >= 2) {
-        recordScriptProperty(callee.object, evaluator.string(node.arguments[0])?.toLowerCase(), node.arguments[1], node, ancestors);
+        const key = evaluator.string(node.arguments[0])?.toLowerCase();
+        recordScriptProperty(callee.object, key, node.arguments[1], node, ancestors);
+        if (key === 'src') scriptAddress(callee.object, node.arguments[1], node, ancestors);
       }
       if (method === 'removeAttribute' || method === 'toggleAttribute') {
         const key = evaluator.string(node.arguments[0])?.toLowerCase();
@@ -691,11 +704,7 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
         socketMessage ??= node;
         if (directSink(handler(node.right))) add('remote-code-execution-chain', node);
       }
-      if (key === 'src' && scriptReceiver(node.left.object, ancestors)) {
-        if (node.right.type !== 'Literal') add(blobUrl(node.right) ? 'blob-code-execution' : 'script-injection', node);
-        // A fixed address is how ordinary loaders are written, unless it took decoding to see it.
-        else if (hiddenAddress(node.right)) add('hidden-script-source', node);
-      }
+      if (key === 'src') scriptAddress(node.left.object, node.right, node, ancestors);
       if ((key === 'innerHTML' || key === 'outerHTML' || key === 'srcdoc') && markup(node.right)) { add('dom-injection', node); targeted(node, ancestors); }
       if (isLocationWrite(node.left)) {
         targeted(node, ancestors);
