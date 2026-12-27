@@ -785,6 +785,63 @@ test('DOM collection item and namedItem lookups support chained script and ifram
   assert.equal(report.verdict.confidence, 'medium');
 });
 
+test('DOM insertion coverage recognizes children and document.scripts as collections', () => {
+  for (const receiver of [
+    'children[0]', 'children.item(0)', "children.namedItem('anchor')",
+    'scripts[0]', 'scripts.item(0)', "scripts.namedItem('anchor')",
+  ]) {
+    const report = analyze(`
+      const script = document.createElement('script');
+      script.src = './widget.js';
+      const children = document.head.querySelector('div')['chil' + 'dren'];
+      const doc = window.document;
+      const scripts = doc.scripts;
+      ${receiver}.after(script);
+    `);
+    assert.deepEqual(report.input.externalScripts, ['./widget.js'], receiver);
+    assert.equal(report.verdict.confidence, 'medium', receiver);
+  }
+});
+
+test('DOM insertion coverage follows first and last element children through chained lookups', () => {
+  const report = analyze(`
+    const script = document.createElement('script');
+    script.src = './nested.js';
+    const first = document.getElementById('anchor').firstElementChild;
+    first.children.item(0).lastElementChild.append(script);
+  `);
+  assert.deepEqual(report.input.externalScripts, ['./nested.js']);
+  assert.equal(report.verdict.confidence, 'medium');
+});
+
+test('DOM property lookups require bounded document-backed element and collection paths', () => {
+  const deepLookup = 'document.body' + '.firstElementChild'.repeat(17);
+  const report = analyze(`
+    const script = document.createElement('script');
+    script.src = './unused.js';
+    const detached = document.createElement('div');
+    detached.children.item(0).after(script);
+    detached.firstElementChild.append(script);
+    detached.lastElementChild.append(script);
+    document.body.children.item(runtimeIndex).append(script);
+    document.body.children.namedItem(runtimeName).append(script);
+    document.scripts[runtimeIndex].after(script);
+    document.body.scripts.item(0).after(script);
+    document.scripts.firstElementChild.after(script);
+    document.children[0].after(script);
+    document.firstElementChild.after(script);
+    document.body.firstChild.after(script);
+    ${deepLookup}.append(script);
+    function shadow(document) {
+      document.scripts.item(0).after(script);
+      document.body.children[0].after(script);
+    }
+  `);
+  assert.deepEqual(report.input.externalScripts, []);
+  assert.equal(report.input.unresolvedDOMScripts, undefined);
+  assert.equal(report.verdict.confidence, 'high');
+});
+
 test('DOM collection accessors require supported collection and static lookup keys', () => {
   const report = analyze(`
     const script = document.createElement('script');
