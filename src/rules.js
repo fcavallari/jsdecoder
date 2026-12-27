@@ -210,11 +210,18 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
 
   // With the chain of enclosing nodes, a second name for the document counts too: var d = document, or
   // the parameter of a function called on the spot with it, which is how packed loaders receive it.
-  const creationTag = (node, ancestors, readTag = evaluator.string) => {
-    if (node?.type !== 'CallExpression' || property(node.callee) !== 'createElement' ||
+  const isElementCreationMethod = (method) => method === 'createElement' || method === 'createElementNS';
+  const creationTag = (node, ancestors, readArgument = evaluator.string) => {
+    const method = node?.type === 'CallExpression' ? property(node.callee) : undefined;
+    if (!isElementCreationMethod(method) ||
         !(documentObject(node.callee.object) || (ancestors && boundDocument(node.callee.object, ancestors)))) return undefined;
+    const [first, second] = node.arguments;
+    // Unlike createElement in HTML, createElementNS preserves the supplied name.
+    if (method === 'createElementNS') {
+      return readArgument(first) === 'http://www.w3.org/1999/xhtml' ? readArgument(second) : undefined;
+    }
     // Immediately invoked functions can receive the tag name as a parameter.
-    const tag = readTag(node.arguments[0]) ?? (ancestors && boundText(node.arguments[0], ancestors));
+    const tag = readArgument(first) ?? (ancestors && boundText(first, ancestors));
     return tag?.toLowerCase();
   };
   const scriptCreation = (node, ancestors) => creationTag(node, ancestors) === 'script';
@@ -666,7 +673,7 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
       if (!assignmentsTo.has(assignment.identifier)) assignmentsTo.set(assignment.identifier, []);
       assignmentsTo.get(assignment.identifier).push(assignment);
       const block = statementBlock(ancestors);
-      if (block && node.operator === '=' && node.right.type === 'CallExpression' && property(node.right.callee) === 'createElement' &&
+      if (block && node.operator === '=' && node.right.type === 'CallExpression' && isElementCreationMethod(property(node.right.callee)) &&
           evaluator.bindingDefinitionCount(node.left) === 2) {
         lateScriptAssignments.set(bindingKey(node.left), { node, block });
       }
@@ -853,7 +860,7 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
       if (method === 'register' && node.arguments.length && evaluator.isServiceWorkerContainer(callee.object)) {
         if (recordExternalScript(node.arguments[0]) === undefined) unresolvedWorkerScripts = true;
       }
-      if (method === 'createElement') recordElementCreation(node, ancestors);
+      if (isElementCreationMethod(method)) recordElementCreation(node, ancestors);
       if (method === 'setAttribute' && node.arguments.length >= 2) {
         const key = evaluator.string(node.arguments[0])?.toLowerCase();
         recordElementProperty(callee.object, key, key === undefined ? undefined : node.arguments[1], node, ancestors);
