@@ -560,7 +560,7 @@ test('HTML createElementNS contributes script and iframe destinations and preser
   assert.equal(report.verdict.confidence, 'medium');
 });
 
-test('createElementNS coverage requires the HTML namespace, exact names and recognizable DOM identity', () => {
+test('createElementNS coverage requires supported namespaces, exact names and recognizable DOM identity', () => {
   const report = analyze(`
     const html = 'http://www.w3.org/1999/xhtml';
     const svg = document.createElementNS('http://www.w3.org/2000/svg', 'script');
@@ -584,6 +584,151 @@ test('createElementNS coverage requires the HTML namespace, exact names and reco
       const fake = document.createElementNS(html, 'iframe');
       fake.srcdoc = '<script src="./fake.js"></script>';
       globalThis.document.body.append(fake);
+    }
+  `);
+  assert.deepEqual(report.input.externalScripts, []);
+  assert.equal(report.input.unresolvedDOMScripts, undefined);
+  assert.equal(report.verdict.confidence, 'high');
+});
+
+test('SVG script coverage honors href precedence, overwrites and namespace-aware removal', () => {
+  const report = analyze(`
+    const svg = 'http://www.w3.org/2000/svg';
+    const xlink = 'http://www.w3.org/1999/xlink';
+    const root = document.querySelector('svg');
+
+    const current = document.createElementNS(svg, 'script');
+    current.setAttribute('href', './superseded.js');
+    current.setAttributeNS(null, 'href', './current.js');
+    current.setAttributeNS(xlink, 'xlink:href', './shadowed.js');
+    root.append(current);
+
+    const fallback = document.createElementNS(svg, 'script');
+    fallback.setAttributeNS(xlink, 'xlink:href', './superseded-fallback.js');
+    fallback.setAttributeNS(xlink, 'xlink:href', './fallback.js');
+    fallback.setAttribute('href', './removed.js');
+    fallback.removeAttribute('href');
+    root.append(fallback);
+
+    const empty = document.createElementNS(svg, 'script');
+    empty.setAttribute('href', '');
+    empty.setAttributeNS(xlink, 'xlink:href', './shadowed-by-empty.js');
+    root.append(empty);
+
+    const removed = document.createElementNS(svg, 'script');
+    removed.setAttributeNS(xlink, 'xlink:href', './removed-xlink.js');
+    removed.removeAttributeNS(xlink, 'href');
+    root.append(removed);
+  `);
+  assert.deepEqual(report.input.externalScripts, ['./current.js', './fallback.js']);
+  assert.equal(report.input.unresolvedDOMScripts, undefined);
+  assert.equal(report.verdict.confidence, 'medium');
+});
+
+test('SVG script coverage requires an eligible element and a supported source attribute', () => {
+  const report = analyze(`
+    const svg = 'http://www.w3.org/2000/svg';
+    const root = document.querySelector('svg');
+    const script = document.createElementNS(svg, 'script');
+    script.setAttribute('HREF', './upper-attr.js');
+    script.setAttribute('xlink:href', './unnamespaced.js');
+    script.setAttributeNS('urn:other', 'other:href', './other-attr.js');
+    root.append(script);
+
+    const html = document.createElement('script');
+    html.setAttribute('href', './html.js');
+    const custom = document.createElement('svg:script');
+    custom.setAttribute('href', './custom.js');
+    root.append(html, custom);
+
+    const upper = document.createElementNS(svg, 'SCRIPT');
+    upper.setAttribute('href', './upper-tag.js');
+    root.append(upper);
+    const prefixed = document.createElementNS(svg, 's:script');
+    prefixed.setAttribute('href', './prefixed.js');
+    root.append(prefixed);
+    const detached = document.createElementNS(svg, 'script');
+    detached.setAttribute('href', runtimePath);
+  `);
+  assert.deepEqual(report.input.externalScripts, []);
+  assert.equal(report.input.unresolvedDOMScripts, undefined);
+  assert.equal(report.verdict.confidence, 'high');
+});
+
+test('SVG script coverage distinguishes qualified-name mutations from namespace-specific ones', () => {
+  const report = analyze(`
+    const svg = 'http://www.w3.org/2000/svg';
+    const xlink = 'http://www.w3.org/1999/xlink';
+    const root = document.querySelector('svg');
+
+    const current = document.createElementNS(svg, 'script');
+    current.setAttributeNS(xlink, 'href', './shadowed.js');
+    current.setAttributeNS(null, 'href', './primary.js');
+    root.append(current);
+    current.setAttributeNS(null, 'href', './later.js');
+
+    const updated = document.createElementNS(svg, 'script');
+    updated.setAttributeNS(xlink, 'legacy:href', './old.js');
+    updated.setAttribute('legacy:href', './updated.js');
+    root.append(updated);
+
+    const removed = document.createElementNS(svg, 'script');
+    removed.setAttributeNS(xlink, 'xlink:href', './removed.js');
+    removed.removeAttribute('xlink:href');
+    root.append(removed);
+
+    const firstMatch = document.createElementNS(svg, 'script');
+    firstMatch.setAttribute('xlink:href', './inert.js');
+    firstMatch.setAttributeNS(xlink, 'xlink:href', './unchanged.js');
+    firstMatch.setAttribute('xlink:href', './still-inert.js');
+    root.append(firstMatch);
+  `);
+  assert.deepEqual(report.input.externalScripts, ['./primary.js', './later.js', './updated.js', './unchanged.js']);
+});
+
+test('SVG script coverage retains candidate destinations when attribute order is uncertain', () => {
+  const report = analyze(`
+    const script = document.createElementNS('http://www.w3.org/2000/svg', 'script');
+    script.setAttributeNS('http://www.w3.org/1999/xlink', 'xlink:href', './fallback.js');
+    script.setAttribute('href', './primary.js');
+    script.removeAttribute(runtimeName);
+    document.querySelector('svg').append(script);
+  `);
+  assert.deepEqual(report.input.externalScripts, ['./fallback.js', './primary.js']);
+});
+
+test('DOM collection item and namedItem lookups support chained script and iframe insertion', () => {
+  const report = analyze(`
+    const script = document.createElement('script');
+    script.src = './from-item.js';
+    const nodes = document.body.querySelectorAll('section');
+    nodes.item(1 + 1).getElementsByTagName('div').item(0).append(script);
+
+    const frame = document.createElement('iframe');
+    frame.srcdoc = '<script src="./from-named-item.js"></script>';
+    const entries = document.getElementsByClassName('target');
+    entries.namedItem('an' + 'chor').before(frame);
+  `);
+  assert.deepEqual(report.input.externalScripts, ['./from-item.js', './from-named-item.js']);
+  assert.equal(report.verdict.confidence, 'medium');
+});
+
+test('DOM collection accessors require supported collection and static lookup keys', () => {
+  const report = analyze(`
+    const script = document.createElement('script');
+    script.src = './unused.js';
+    const nodes = document.querySelectorAll('div');
+    nodes.namedItem('entry').append(script);
+    nodes.item(runtimeIndex).append(script);
+    nodes.item(-1).append(script);
+    nodes.item().append(script);
+    const entries = document.getElementsByTagName('div');
+    entries.namedItem(runtimeName).append(script);
+    entries.namedItem('').append(script);
+    const detached = document.createElement('div');
+    detached.getElementsByTagName('span').item(0).append(script);
+    function shadow(document) {
+      document.getElementsByTagName('div').namedItem('entry').append(script);
     }
   `);
   assert.deepEqual(report.input.externalScripts, []);

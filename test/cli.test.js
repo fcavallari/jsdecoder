@@ -305,6 +305,21 @@ test('CLI reports an unknown source for a script created in the HTML namespace',
   assert.ok(report.coverage.reasons.includes('unresolved_dom_script'));
 });
 
+test('CLI reports an unresolved SVG href reached through a DOM collection item', () => {
+  const source = `const script = document.createElementNS('http://www.w3.org/2000/svg', 'script');
+    script.setAttributeNS('http://www.w3.org/1999/xlink', 'xlink:href', './fallback.js');
+    script.setAttribute('href', runtimePath);
+    document.querySelectorAll('svg').item(0).append(script);`;
+  const result = invoke(['analyze', '-', '--json'], source);
+  assert.equal(result.status, 0, result.stderr);
+  const report = JSON.parse(result.stdout);
+  assert.deepEqual(report.input.externalScripts, []);
+  assert.equal(report.input.unresolvedDOMScripts, true);
+  assert.equal(report.verdict.confidence, 'medium');
+  assert.equal(report.coverage.state, 'partial');
+  assert.ok(report.coverage.reasons.includes('unresolved_dom_script'));
+});
+
 test('CLI reports an unknown DOM script destination inserted via a literal spread', () => {
   const source = `const script = document.createElement('script');
     script.src = runtimePath;
