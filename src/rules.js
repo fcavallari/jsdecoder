@@ -184,6 +184,9 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
     if (target !== undefined) externalScriptTargets.add(target);
     return target;
   };
+  const recordWorkerScript = (args) => {
+    if (args.length && recordExternalScript(args[0]) === undefined) unresolvedWorkerScripts = true;
+  };
   const recordDOMScript = (expression) => {
     const target = scriptSpecifier(expression);
     if (target === undefined) unresolvedDOMScripts = true;
@@ -544,9 +547,8 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
     }
     return undefined;
   };
-  const recordElementArguments = (node, method, ancestors) => {
+  const recordElementArguments = (node, method, args, ancestors) => {
     // An empty list is a known call that cannot insert a script. Unknown calls may hand it off.
-    const args = expandLiteralSpreads(node.arguments);
     const inserted = insertionArguments(node, method, args);
     for (const argument of inserted ?? args) {
       if (!argument || (!inserted && argument.type !== 'Identifier')) continue;
@@ -877,12 +879,12 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
       if (isNewBrowser(node, 'WebSocket')) add('websocket', node);
       if (isNew(node, 'RTCPeerConnection')) add('webrtc', node);
       recordSink(node);
-      recordElementArguments(node, undefined, ancestors);
-      if (node.arguments.length && evaluator.isWorkerConstructor(node.callee)) {
-        const target = recordExternalScript(node.arguments[0]);
-        if (target === undefined) unresolvedWorkerScripts = true;
-      }
-      if ((isNew(node, 'Worker') || isNew(node, 'SharedWorker') || evaluator.isWorkerConstructor(node.callee)) && blobUrl(node.arguments[0])) add('blob-code-execution', node);
+      const args = expandLiteralSpreads(node.arguments);
+      recordElementArguments(node, undefined, args, ancestors);
+      const browserWorker = evaluator.isWorkerConstructor(node.callee);
+      if (browserWorker) recordWorkerScript(args);
+      const source = (browserWorker ? args : node.arguments)[0];
+      if ((browserWorker || isNew(node, 'Worker') || isNew(node, 'SharedWorker')) && blobUrl(source)) add('blob-code-execution', node);
       if (isNew(node, 'AudioContext') || isNew(node, 'OfflineAudioContext')) fingerprint('audio', node);
     },
     ImportExpression(node) {
@@ -963,6 +965,7 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
       stats.calls++;
       const callee = node.callee;
       const method = property(callee);
+      const args = expandLiteralSpreads(node.arguments);
       if (callee.type === 'MemberExpression' && callee.computed && method === undefined &&
           !(callee.property.type === 'Literal' && typeof callee.property.value === 'number')) stats.opaqueCalls++;
       recordSink(node);
@@ -986,8 +989,8 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
         if (hiddenAddress(node.arguments[0])) add('hidden-redirect', node);
       }
       if (method === 'open' && globalObject(callee.object) && node.arguments.length) targeted(node, ancestors);
-      if (method === 'register' && node.arguments.length && evaluator.isServiceWorkerContainer(callee.object)) {
-        if (recordExternalScript(node.arguments[0]) === undefined) unresolvedWorkerScripts = true;
+      if (method === 'register' && args.length && evaluator.isServiceWorkerContainer(callee.object)) {
+        recordWorkerScript(args);
       }
       if (isElementCreationMethod(method)) recordElementCreation(node, ancestors);
       if (['setAttribute', 'removeAttribute', 'setAttributeNS', 'removeAttributeNS'].includes(method)) {
@@ -1034,12 +1037,12 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
           if (key === undefined || key === 'srcdoc') markUncertainSource(callee.object, 'iframe', ancestors);
         }
       }
-      recordElementArguments(node, method, ancestors);
+      recordElementArguments(node, method, args, ancestors);
       if (evaluator.isImportScripts(callee)) {
-        for (const argument of node.arguments) {
+        for (const argument of args) {
           if (recordExternalScript(argument) === undefined) unresolvedImportScripts = true;
         }
-        if (node.arguments.some((argument) => blobUrl(argument))) add('blob-code-execution', node);
+        if (args.some((argument) => blobUrl(argument))) add('blob-code-execution', node);
       }
       if (isClipboardRead(callee)) add('clipboard-access', node);
       if ((method === 'writeText' && clipboardObject(callee.object)) || (method === 'setData' && property(callee.object) === 'clipboardData')) {

@@ -226,6 +226,49 @@ test('browser Service Worker registration contributes known and unknown destinat
   assert.ok(report.verdict.reasons.some((reason) => /Service Worker destination could not be resolved/i.test(reason)));
 });
 
+test('worker loaders resolve the first argument after expanding literal array spreads', () => {
+  const report = analyze(`
+    const { Worker: Start } = globalThis;
+    new Start(...['./worker.js', { type: 'module' }]);
+    const shared = new URL('./shared.js', import.meta.url);
+    new SharedWorker(...[...[], shared], ...runtimeOptions);
+    navigator.serviceWorker.register(...[], ...['./service.js', { scope: './' }]);
+    function local(Worker, SharedWorker, navigator) {
+      new Worker(...['./local-worker.js']);
+      new SharedWorker(...['./local-shared.js']);
+      navigator.serviceWorker.register(...['./local-service.js']);
+    }
+  `);
+  assert.deepEqual(report.input.externalScripts, ['./worker.js', './shared.js', './service.js']);
+  assert.equal(report.input.unresolvedWorkerScripts, undefined);
+  assert.equal(report.verdict.confidence, 'medium');
+});
+
+test('worker loader spreads keep unknown first positions and array holes', () => {
+  for (const source of [
+    `new Worker(...runtimeArgs, './not-necessarily-first.js');`,
+    `new SharedWorker(...[, './not-first.js']);`,
+    `const args = ['./service.js']; navigator.serviceWorker.register(...args);`,
+  ]) {
+    const report = analyze(source);
+    assert.deepEqual(report.input.externalScripts, [], source);
+    assert.equal(report.input.unresolvedWorkerScripts, true, source);
+  }
+});
+
+test('empty literal spreads contribute no script arguments to browser loaders', () => {
+  const report = analyze(`
+    new Worker(...[]);
+    new SharedWorker(...[...[]]);
+    navigator.serviceWorker.register(...[]);
+    importScripts(...[...[]]);
+  `);
+  assert.deepEqual(report.input.externalScripts, []);
+  assert.equal(report.input.unresolvedWorkerScripts, undefined);
+  assert.equal(report.input.unresolvedImportScripts, undefined);
+  assert.equal(report.verdict.confidence, 'high');
+});
+
 test('stable one-level browser loader destructuring preserves destinations', () => {
   const report = analyze(`
     const root = globalThis;
@@ -1562,6 +1605,38 @@ test('importScripts lists known arguments and shares the external script collect
   ]);
   assert.equal(report.input.unresolvedImportScripts, true);
   assert.match(report.verdict.reasons.join(), /external script contents were not analyzed/i);
+});
+
+test('importScripts keeps all known destinations around unknown spreads and array holes', () => {
+  const report = analyze(`
+    const { importScripts: load } = self;
+    const target = new URL('./module.js', import.meta.url);
+    load('./first.js', ...['./nested.js', ...[target]], ...runtimeArgs, ...[, './after-hole.js']);
+    function local(importScripts) { importScripts(...['./local.js']); }
+  `);
+  assert.deepEqual(report.input.externalScripts, ['./first.js', './nested.js', './module.js', './after-hole.js']);
+  assert.equal(report.input.unresolvedImportScripts, true);
+});
+
+test('loader spreads that exceed the expansion budget remain unresolved', () => {
+  const items = Array(256).fill("'./beyond-budget.js'").join(',');
+  const report = analyze(`importScripts(...[${items}], './after.js');`);
+  assert.deepEqual(report.input.externalScripts, ['./after.js']);
+  assert.equal(report.input.unresolvedImportScripts, true);
+});
+
+test('native worker and importScripts blob findings include destinations passed by spread', () => {
+  const report = analyze(`
+    new Worker(...['blob:https://example.test/worker']);
+    importScripts(...['blob:https://example.test/helper']);
+    new Worker(...[, 'blob:https://example.test/not-the-first']);
+    function local(Worker, importScripts) {
+      new Worker(...['blob:https://example.test/local-worker']);
+      importScripts(...['blob:https://example.test/local-helper']);
+    }
+  `);
+  const finding = report.findings.find(({ id }) => id === 'blob-code-execution');
+  assert.equal(finding?.evidence.occurrences.length, 2);
 });
 
 test('importScripts checks the lexical callee for coverage and blob findings', () => {
