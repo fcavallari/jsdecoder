@@ -359,6 +359,120 @@ function expectNativeTransport(source, via, options = {}) {
     destinations.map((destination) => `browser storage → ${destination} (${via})`), source);
 }
 
+test('argument array pairs: stable aliases keep fetch and Beacon arguments in their original slots', () => {
+  const url = JSON.stringify(reportURL);
+  const init = `{method: 'POST', body: ${fixtureValue}}`;
+  const fetchArgs = `const values = [${url}, ${init}]; const alias = values;`;
+  for (const call of [
+    'fetch(...alias);',
+    'fetch.call(window, ...alias);',
+    'fetch.apply(window, alias);',
+    'fetch(...[...alias]);',
+    'const send = fetch.bind(window, ...alias); send();',
+    'const send = fetch.bind(window); send(...alias);',
+    '((params) => fetch(...params))(alias);',
+    '((params) => fetch.apply(window, params))(alias);',
+  ]) expectNativeTransport(fetchArgs + call, 'fetch');
+  expectNativeTransport(fetchArgs + 'const fetch = () => {}; fetch(...alias);', 'fetch',
+    { network: 0, destinations: [] });
+
+  const beaconArgs = `const values = [${url}, ${fixtureValue}]; const alias = values;`;
+  for (const call of [
+    'navigator.sendBeacon(...alias);',
+    'navigator.sendBeacon.apply(navigator, alias);',
+    'const send = navigator.sendBeacon.bind(navigator, ...alias); send();',
+    '((args) => navigator.sendBeacon(...args))(alias);',
+  ]) expectNativeTransport(beaconArgs + call, 'sendBeacon');
+  expectNativeTransport(beaconArgs + 'navigator.sendBeacon.apply({}, alias);', 'sendBeacon',
+    { network: 0, destinations: [] });
+});
+
+test('argument array pairs: mutation and escape invalidate arguments projected from the array', () => {
+  const url = JSON.stringify(reportURL);
+  const init = `{method: 'POST', body: ${fixtureValue}}`;
+  const makeFetch = (before) => `((args) => { ${before} fetch.apply(window, args); })([${url}, ${init}]);`;
+  expectNativeTransport(makeFetch(''), 'fetch');
+  for (const mutation of [
+    'args.pop();',
+    "args.splice(1, 1, {method: 'POST', body: 'ready'});",
+    'const alias = args; alias.shift();',
+    'args.length = 1;',
+    'inspect(args);',
+  ]) expectNativeTransport(makeFetch(mutation), 'fetch', { destinations: [] });
+
+  const makeBeacon = (before) => `const args = [${url}, ${fixtureValue}]; ${before}
+    navigator.sendBeacon.apply(navigator, args);`;
+  expectNativeTransport(makeBeacon(''), 'sendBeacon');
+  expectNativeTransport(makeBeacon('const alias = args; alias.pop();'), 'sendBeacon', { destinations: [] });
+  expectNativeTransport(makeBeacon("args[1] = 'ready';"), 'sendBeacon', { destinations: [] });
+
+  const constructor = (before) => `const args = [${url}, ${init}]; ${before}
+    fetch(new Request(...args));`;
+  expectNativeTransport(constructor(''), 'fetch');
+  expectNativeTransport(constructor('args.pop();'), 'fetch', { destinations: [] });
+  const setup = `const args = [${url}, ${init}];`;
+  expectNativeTransport(setup + 'let alias = args; if (flag) alias = other; alias.pop(); fetch(...args);', 'fetch',
+    { destinations: [] });
+  expectNativeTransport(setup + 'let alias = args; alias = []; alias.pop(); fetch(...args);', 'fetch');
+  expectNativeTransport(setup + 'let alias; inspect(alias = args); fetch(...args);', 'fetch',
+    { destinations: [] });
+  expectNativeTransport(`((args) => { fetch.apply(window, args); args.pop(); })([${url}, ${init}]);`, 'fetch');
+});
+
+test('argument array pairs: sparse slots and opaque spreads preserve positional uncertainty', () => {
+  const url = JSON.stringify(reportURL);
+  const init = `{method: 'POST', body: ${fixtureValue}}`;
+  const sparse = `const args = [${url}, , ${init}];`;
+  for (const call of ['fetch(...args);', 'fetch.apply(window, args);', 'fetch(new Request(...args));']) {
+    expectNativeTransport(sparse + call, 'fetch', { destinations: [] });
+  }
+  expectNativeTransport(`const args = [${url}, , ${fixtureValue}]; navigator.sendBeacon(...args);`, 'sendBeacon',
+    { destinations: [] });
+
+  const query = `${url} + '?label=' + ${fixtureValue}`;
+  expectNativeTransport(`const args = [${query}, ...runtimeArgs]; fetch(...args);`, 'fetch');
+  expectNativeTransport(`const args = [...runtimeArgs, ${query}, ${init}]; fetch(...args);`, 'fetch',
+    { destinations: [] });
+  expectNativeTransport(`const prefix = [${url}]; const args = [...prefix, ${init}];
+    fetch(new Request(...args));`, 'fetch');
+  const replacedIterator = `const args = [${url}, ${init}];
+    Array.prototype[Symbol.iterator] = function* () { yield ${url}; };`;
+  expectNativeTransport(replacedIterator + 'fetch(...args);', 'fetch', { destinations: [] });
+  expectNativeTransport(replacedIterator + 'fetch.apply(window, args);', 'fetch');
+});
+
+test('argument array pairs: bind captures slots and Request captures options at construction', () => {
+  const url = JSON.stringify(reportURL);
+  const sensitive = `{method: 'POST', body: ${fixtureValue}}`;
+  const clean = "{method: 'POST', body: 'ready'}";
+  const setup = (options) => `const init = ${options}; const args = [${url}, init];`;
+  const bind = 'const send = fetch.bind(window, ...args);';
+  expectNativeTransport(setup(sensitive) + bind + `args[1] = ${clean}; send();`, 'fetch');
+  expectNativeTransport(setup(clean) + bind + `args[1] = ${sensitive}; send();`, 'fetch',
+    { destinations: [] });
+  expectNativeTransport(setup(sensitive) + bind + "init.body = 'ready'; send();", 'fetch',
+    { destinations: [] });
+  expectNativeTransport(setup(sensitive) + bind + "init.method = 'HEAD'; send();", 'fetch',
+    { destinations: [] });
+  expectNativeTransport(setup(sensitive) + bind + "args[1].body = 'ready'; send();", 'fetch',
+    { destinations: [] });
+  expectNativeTransport(setup(sensitive) + bind + "const copy = [...args]; copy[1].body = 'ready'; send();", 'fetch',
+    { destinations: [] });
+  expectNativeTransport(setup(sensitive) + 'const send = fetch.bind(window, ...args, args.pop()); send();', 'fetch');
+  expectNativeTransport(setup(sensitive) + 'fetch.apply(window, args, args.pop());', 'fetch',
+    { destinations: [] });
+
+  const request = 'const req = new Request(...args);';
+  expectNativeTransport(setup(sensitive) + request + `args[1] = ${clean}; fetch(req);`, 'fetch');
+  expectNativeTransport(setup(sensitive) + request + "init.body = 'ready'; fetch(req);", 'fetch');
+  expectNativeTransport(setup(sensitive) + request + "args[1].body = 'ready'; fetch(req);", 'fetch');
+  expectNativeTransport(setup(sensitive) + request + "init.method = 'HEAD'; fetch(req);", 'fetch');
+  expectNativeTransport(setup(sensitive) + "init.method = 'HEAD';" + request + 'fetch(req);', 'fetch',
+    { destinations: [] });
+  expectNativeTransport(setup(sensitive) + 'class Request {} fetch(new Request(...args));', 'fetch',
+    { destinations: [] });
+});
+
 test('native call pairs: fetch recognizes call, literal apply, invoked bind and literal spreads', () => {
   const url = JSON.stringify(reportURL);
   const init = `{method: 'POST', body: ${fixtureValue}}`;

@@ -199,7 +199,7 @@ export function collectFlows(ast, evaluator, helpers, bindingOf) {
     property, documentObject, isLocationCall, isLocationWrite, isClipboardRead, isNewBrowser, prefix,
     resolveNetworkURL, urlConstruction, isDocumentElement,
   } = helpers;
-  const { invocations, optionsReads, requests } = collectNetworkCalls(ast, evaluator, helpers, bindingOf);
+  const { invocations, optionsReads, requests, argumentElement } = collectNetworkCalls(ast, evaluator, helpers, bindingOf);
   const keyOf = (node) => node?.type === 'Identifier' ? bindingOf(node) : undefined;
   const tainted = new Map(); // binding -> Set of kinds
   const keyParams = new Set(); // first parameter of key event listeners
@@ -245,9 +245,11 @@ export function collectFlows(ast, evaluator, helpers, bindingOf) {
     if (records.has(node)) return records.get(node);
     const aliases = new Set();
     let current = node;
-    while (current?.type === 'Identifier' && bindingOf.isBound(current) && !records.has(current) && !aliases.has(current)) {
+    while (current && !records.has(current) && !aliases.has(current)) {
+      const member = current.type === 'MemberExpression';
+      if (!member && (current.type !== 'Identifier' || !bindingOf.isBound(current))) break;
       aliases.add(current);
-      current = evaluator.definitionAt(current);
+      current = member ? argumentElement(current) : evaluator.definitionAt(current);
     }
     const origin = records.has(current) ? records.get(current) : current?.type === 'ObjectExpression' ? current : undefined;
     if (current) records.set(current, origin);
@@ -277,7 +279,7 @@ export function collectFlows(ast, evaluator, helpers, bindingOf) {
   const markReceiverUncertain = (member, ancestors) => {
     if (member?.type !== 'MemberExpression') return;
     let receiver = member.object;
-    while (receiver.type === 'MemberExpression') receiver = receiver.object;
+    while (receiver.type === 'MemberExpression' && !recordOrigin(receiver)) receiver = receiver.object;
     markUncertain(receiver);
     const site = ancestors.at(-1);
     const key = property(member);
@@ -654,7 +656,8 @@ export function collectFlows(ast, evaluator, helpers, bindingOf) {
       fetchSites.set(node, { ...placeOf(ancestors), end: node.end, node });
     }
     // A record must stay within member reads and aliases with a single stable definition.
-    if (node.type === 'Identifier' || node.type === 'ObjectExpression') {
+    if (node.type === 'Identifier' || node.type === 'ObjectExpression' ||
+        (node.type === 'MemberExpression' && argumentElement(node))) {
       const parent = ancestors.at(-2);
       const declarator = parent?.type === 'VariableDeclarator';
       const memberRead = isMemberRead(node, ancestors) || (declarator && parent.init === node && parent.id.type === 'ObjectPattern' &&

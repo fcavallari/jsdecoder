@@ -1,6 +1,7 @@
 import { fullAncestor } from 'acorn-walk';
 import { isPrimitive, UNKNOWN } from './fold.js';
 import { patternIdentifiers } from './scope.js';
+import { collectArgumentArrays } from './network-arguments.js';
 
 const FETCH = { kind: 'fetch' };
 const BEACON = { kind: 'sendBeacon' };
@@ -32,6 +33,7 @@ function knownPrefix(args) {
   const spread = args.findIndex((arg) => arg?.type === 'SpreadElement');
   return spread < 0 ? args : args.slice(0, spread);
 }
+const hasSpread = ({ arguments: args }) => args.some((arg) => arg.type === 'SpreadElement');
 
 /** Resolve only native invocations whose function and receiver can be traced. */
 export function collectNetworkCalls(ast, evaluator, { property, expandLiteralSpreads }, bindingOf) {
@@ -42,28 +44,41 @@ export function collectNetworkCalls(ast, evaluator, { property, expandLiteralSpr
   const localFunctions = new Set();
   const memberWrites = [];
   const possibleArgumentEscapes = [];
+  const immediateCalls = new WeakMap();
+  const immediateArguments = new WeakSet();
   const calls = [];
+  const constructors = [];
   const requests = new WeakMap();
   const optionsReads = new WeakSet();
   const slotWrites = new Map();
   const wrapperWrites = new Map();
   const prototypeWrites = new Map();
   const blockIndexes = new WeakMap();
+  let hasArrays = false;
+  let tracksArrayArguments = false;
+  let arrayAt = (node) => node?.type === 'ArrayExpression' ? node : undefined;
+  const expandArguments = (args) => expandLiteralSpreads(args, (spread) => arrayAt(spread.argument, spread));
   const remember = (map, key, item) => {
     if (!map.has(key)) map.set(key, []);
     map.get(key).push(item);
   };
 
   fullAncestor(ast, (node, _state, ancestors) => {
+    if (node.type === 'ArrayExpression') hasArrays = true;
     if (node.type === 'Identifier' || node.type === 'MemberExpression') sites.set(node, ancestors.findLast(isBlock));
     if (node.type === 'FunctionDeclaration' && node.id) localFunctions.add(keyOf(node.id));
     if (node.type === 'CallExpression') {
       calls.push(node);
       const target = node.callee;
       if (isImmediateFunction(target)) {
+        if (!target.async) immediateCalls.set(target, node);
         const args = knownPrefix(expandLiteralSpreads(node.arguments));
         target.params.forEach((param, index) => {
-          if (param.type === 'Identifier') parameters.set(keyOf(param), { value: args[index], block: target.body });
+          if (param.type === 'Identifier') {
+            const value = args[index];
+            parameters.set(keyOf(param), { value, block: target.body });
+            if (value) immediateArguments.add(value);
+          }
         });
       }
     }
@@ -83,7 +98,9 @@ export function collectNetworkCalls(ast, evaluator, { property, expandLiteralSpr
         }
       } else {
         for (const id of patternIdentifiers(node.id)) {
-          remember(localWrites, keyOf(id), { end: node.end, block, value: node.id === id ? node.init : undefined });
+          remember(localWrites, keyOf(id), {
+            end: node.end, block, value: node.id === id ? node.init : undefined, initial: true,
+          });
         }
       }
     }
@@ -92,12 +109,7 @@ export function collectNetworkCalls(ast, evaluator, { property, expandLiteralSpr
         : (node.type === 'ForInStatement' || node.type === 'ForOfStatement') ? node.left : undefined;
     if (node.type === 'ReturnStatement') possibleArgumentEscapes.push(node.argument);
     if (node.type === 'NewExpression') {
-      if (evaluator.isRequestConstructor(node.callee)) {
-        const args = expandLiteralSpreads(node.arguments).slice(0, 2);
-        const prefix = knownPrefix(args);
-        requests.set(node, { args: prefix, opaqueOptions: prefix.length !== args.length });
-        if (prefix[1]) optionsReads.add(prefix[1]);
-      }
+      if (evaluator.isRequestConstructor(node.callee)) constructors.push(node);
       for (const argument of node.arguments) possibleArgumentEscapes.push(argument);
     }
     if (!target) return;
@@ -226,7 +238,7 @@ export function collectNetworkCalls(ast, evaluator, { property, expandLiteralSpr
     if (node.type !== 'CallExpression' || property(node.callee) !== 'bind') return undefined;
     const target = callable(node.callee.object, depth + 1, ignoreWrapperWrites);
     if (!target || (!ignoreWrapperWrites && !wrapperAvailable(target.identity ?? target, 'bind', node.callee))) return undefined;
-    const expanded = expandLiteralSpreads(node.arguments);
+    const expanded = expandArguments(node.arguments);
     const receiver = expanded[0];
     // An opaque spread can fill the receiver position and also prepend arguments.
     const args = receiver?.type === 'SpreadElement' ? expanded : expanded.slice(1);
@@ -251,13 +263,53 @@ export function collectNetworkCalls(ast, evaluator, { property, expandLiteralSpr
     }
   }
 
+  if (hasArrays) {
+    // A verified native apply reads the argument array without passing the array itself to its target.
+    const applyReads = new WeakSet();
+    tracksArrayArguments = constructors.some(hasSpread);
+    for (const call of calls) {
+      const method = property(call.callee);
+      if (method !== 'apply' && !hasSpread(call)) continue;
+      const wrapped = WRAPPERS.has(method);
+      const target = callable(wrapped ? call.callee.object : call.callee);
+      if (!target || (wrapped && !wrapperAvailable(target.identity ?? target, method, call.callee))) continue;
+      tracksArrayArguments = true;
+      if (method === 'apply') {
+        const array = knownPrefix(expandLiteralSpreads(call.arguments))[1];
+        if (array) applyReads.add(array);
+      }
+    }
+    if (tracksArrayArguments) arrayAt = collectArgumentArrays(ast, {
+      definition: (node) => {
+        const local = localValue(node);
+        return local?.member === undefined ? local?.value : undefined;
+      },
+      initialValues: function* (node) {
+        const key = keyOf(node);
+        yield parameters.get(key)?.value;
+        for (const write of localWrites.get(key) ?? []) if (write.initial && write.value) yield write.value;
+      },
+      applyReads, immediateCalls, immediateArguments,
+      isArrayIterator: (node) => node.computed && property(node.object) === 'prototype' &&
+        evaluator.isBrowserGlobal(node.object.object, 'Array') && property(node.property) === 'iterator' &&
+        evaluator.isBrowserGlobal(node.property.object, 'Symbol'),
+    });
+  }
+
+  for (const node of constructors) {
+    const args = expandArguments(node.arguments).slice(0, 2);
+    const prefix = knownPrefix(args);
+    requests.set(node, { args: prefix, opaqueOptions: prefix.length !== args.length });
+    if (prefix[1]) optionsReads.add(prefix[1]);
+  }
+
   const invocations = new WeakMap();
   for (const call of calls) {
     const method = property(call.callee);
     const wrapped = method === 'call' || method === 'apply';
     const target = callable(wrapped ? call.callee.object : call.callee);
     if (!target || (wrapped && !wrapperAvailable(target.identity ?? target, method, call.callee))) continue;
-    let args = expandLiteralSpreads(call.arguments);
+    let args = expandArguments(call.arguments);
     let receiver = call.callee.object;
     if (wrapped && args[0]?.type !== 'SpreadElement') [receiver, ...args] = args;
     else if (wrapped) receiver = undefined;
@@ -290,6 +342,18 @@ export function collectNetworkCalls(ast, evaluator, { property, expandLiteralSpr
     return depth < MAX_ALIAS_DEPTH && stableParameter(binding) && !mutableParameters.has(binding)
       ? argumentValue(parameters.get(binding).value, depth + 1) : node;
   };
+  const arrayPrefixes = new WeakMap();
+  const argumentElement = (node) => {
+    if (!tracksArrayArguments || node.type !== 'MemberExpression' || !node.computed) return undefined;
+    const array = arrayAt(node.object, node);
+    if (!array) return undefined;
+    const value = evaluator.value(node.property);
+    if (typeof value !== 'number' && typeof value !== 'string') return undefined;
+    const key = String(value);
+    if (!/^(0|[1-9]\d*)$/.test(key) || Number(key) >= MAX_BOUND_ARGS) return undefined;
+    if (!arrayPrefixes.has(array)) arrayPrefixes.set(array, knownPrefix(expandArguments(array.elements)));
+    return arrayPrefixes.get(array)[Number(key)];
+  };
   for (const call of calls) {
     const invocation = invocations.get(call);
     if (!invocation) continue;
@@ -297,10 +361,11 @@ export function collectNetworkCalls(ast, evaluator, { property, expandLiteralSpr
     let { args } = invocation;
     let opaqueApply = false;
     if (applied) {
-      const array = argumentValue(args[0]);
-      if (array?.type === 'ArrayExpression') args = expandLiteralSpreads(array.elements);
+      const source = args[0];
+      const array = arrayAt(source, call);
+      if (array) args = expandArguments(array.elements);
       else {
-        opaqueApply = Boolean(array) && evaluator.value(array) != null;
+        opaqueApply = Boolean(source) && evaluator.value(source) != null;
         args = [];
       }
     }
@@ -310,5 +375,5 @@ export function collectNetworkCalls(ast, evaluator, { property, expandLiteralSpr
     invocations.set(call, { kind, args: effectiveArgs, opaqueOptions });
     if (kind === 'fetch' && effectiveArgs[1]) optionsReads.add(effectiveArgs[1]);
   }
-  return { invocations, optionsReads, requests };
+  return { invocations, optionsReads, requests, argumentElement };
 }
