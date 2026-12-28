@@ -443,8 +443,8 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
     const key = evaluator.value(node);
     return (typeof key === 'number' || typeof key === 'string') && /^(?:0|[1-9]\d*)$/.test(key);
   };
-  const htmlFragmentLookup = (method, argument) => {
-    const selector = evaluator.string(argument)?.trim();
+  const htmlFragmentLookup = (method, value) => {
+    const selector = value?.trim();
     if (!selector) return false;
     if (method === 'getElementById' || method === 'getElementsByClassName') return true;
     if (method === 'getElementsByTagName') return HTML_FRAGMENT_CONTAINERS.has(selector.toLowerCase());
@@ -452,8 +452,20 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
     const simple = /^(?:([a-z][\w-]*))?(?:[.#][\w-]+)*$/i.exec(selector);
     return Boolean(simple && (!simple[1] || HTML_FRAGMENT_CONTAINERS.has(simple[1].toLowerCase())));
   };
-  const documentElement = (node, fragment = false) => {
-    let element;
+  const relativeElement = (steps, rootDistance) => {
+    if (rootDistance === undefined) return 'element';
+    for (let index = steps.length - 1; index >= 0; index--) {
+      const step = steps[index];
+      if (step === 'descendant') return 'element';
+      if (step === 'child') rootDistance++;
+      else if (rootDistance === 0) return null; // The root has no element parent or sibling.
+      else if (step === 'parentElement') rootDistance--;
+    }
+    return rootDistance === 0 ? 'root' : 'element';
+  };
+  // null means a proven absent element; undefined leaves the call as a possible handoff.
+  const insertionElement = (node, fragment = false) => {
+    const steps = [];
     let collectionAccess;
     // Spend the same depth budget on both lexical aliases and DOM lookup steps.
     for (let depth = 0; node && depth < 16; depth++) {
@@ -464,17 +476,25 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
       if (node.type === 'MemberExpression') {
         const key = property(node);
         if (collectionAccess) {
-          if (key === 'scripts' && documentObject(node.object)) return fragment ? undefined : element;
+          if (key === 'scripts' && documentObject(node.object)) return fragment ? undefined : relativeElement(steps);
           if (key !== 'children') return undefined;
+          steps.push('child');
           collectionAccess = undefined;
         } else {
           if (['head', 'body', 'documentElement', 'currentScript'].includes(key) && documentObject(node.object)) {
-            return fragment && key === 'currentScript' ? undefined : element ?? node;
+            if (fragment && key === 'currentScript') return undefined;
+            const rootDistance = key === 'documentElement' ? 0 : key === 'currentScript' ? undefined : 1;
+            return relativeElement(steps, rootDistance);
           }
-          if (node.computed && staticCollectionIndex(node.property)) collectionAccess = 'item';
-          else if (key !== 'firstElementChild' && key !== 'lastElementChild') return undefined;
+          if (node.computed && staticCollectionIndex(node.property)) {
+            collectionAccess = 'item';
+          } else if (key === 'firstElementChild' || key === 'lastElementChild') {
+            steps.push('child');
+          } else if ((!fragment && ['nextElementSibling', 'previousElementSibling', 'parentElement'].includes(key)) ||
+                     (fragment && key === 'parentElement' && !steps.length)) {
+            steps.push(key);
+          } else return undefined;
         }
-        element ??= node;
         node = node.object;
         continue;
       }
@@ -484,7 +504,6 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
       if (!collectionAccess && (method === 'item' || method === 'namedItem')) {
         const key = node.arguments[0];
         if (!(method === 'item' ? staticCollectionIndex(key) : evaluator.string(key))) return undefined;
-        element ??= node;
         node = receiver;
         collectionAccess = method;
         continue;
@@ -494,21 +513,27 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
         ? method === 'getElementsByTagName' || method === 'getElementsByClassName' ||
           (method === 'querySelectorAll' && collectionAccess === 'item')
         : method === 'querySelector' || (onDocument && method === 'getElementById');
-      if (!lookup || (fragment && !htmlFragmentLookup(method, node.arguments[0]))) return undefined;
-      element ??= node;
-      if (onDocument) return element;
+      if (!lookup) return undefined;
+      const query = method === 'querySelector' || method === 'querySelectorAll';
+      const selector = fragment || query || method === 'getElementsByTagName' ? evaluator.string(node.arguments[0]) : undefined;
+      const tag = method === 'getElementsByTagName' ? selector?.toLowerCase() :
+        query ? /^(html|head|body)(?:[.#][\w-]+)*$/i.exec(selector?.trim())?.[1].toLowerCase() : undefined;
+      if (tag === 'html') return onDocument ? relativeElement(steps, 0) : undefined;
+      if (fragment && !htmlFragmentLookup(method, selector)) return undefined;
+      if (onDocument && (tag === 'head' || tag === 'body')) return relativeElement(steps, 1);
+      if (onDocument) return relativeElement(steps);
+      steps.push('descendant');
       node = receiver;
       collectionAccess = undefined;
     }
     return undefined;
   };
-  const insertionTarget = (node) => definitionMatching(node, (target) => documentObject(target) ||
-    (['parentNode', 'parentElement'].includes(property(target)) && documentElement(target.object))) || documentElement(node);
-  const insertionElement = (node, fragment = false) => documentElement(node, fragment) || definitionMatching(node, (target) => {
-    if (property(target) !== 'parentElement') return false;
-    const child = documentElement(target.object, fragment);
-    return child && property(child) !== 'documentElement';
-  });
+  const insertionTarget = (node) => {
+    const element = insertionElement(node);
+    if (element !== undefined) return element;
+    return definitionMatching(node, (target) => documentObject(target) ||
+      (property(target) === 'parentNode' && insertionElement(target.object)));
+  };
   const expandLiteralSpreads = (args) => {
     if (!args.some((argument) => argument.type === 'SpreadElement')) return args;
     const expanded = [];
@@ -533,25 +558,30 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
     const receiver = node.callee.object;
     if (method === 'insertAdjacentElement') {
       const element = insertionElement(receiver);
+      if (element === null) return [];
       if (!element) return undefined;
       if (hasUnknownSpread(args, 2)) return undefined;
       if (args.length < 2) return [];
       const position = evaluator.string(args[0])?.toLowerCase();
       if (position === undefined) return undefined;
       if (position === 'afterbegin' || position === 'beforeend') return args.slice(1, 2);
-      if ((position === 'beforebegin' || position === 'afterend') && property(element) !== 'documentElement') {
+      if ((position === 'beforebegin' || position === 'afterend') && element !== 'root') {
         return args.slice(1, 2);
       }
       return [];
     }
     if (['before', 'after', 'replaceWith'].includes(method)) {
       const element = insertionElement(receiver);
+      if (element === null || (element === 'root' && method !== 'replaceWith')) return [];
       if (!element) return undefined;
-      if (property(element) === 'documentElement' && method !== 'replaceWith') return [];
       return args;
     }
-    if (['append', 'prepend', 'replaceChildren'].includes(method) && insertionTarget(receiver)) return args;
-    if (['appendChild', 'insertBefore', 'replaceChild'].includes(method) && insertionTarget(receiver)) {
+    const variadic = ['append', 'prepend', 'replaceChildren'].includes(method);
+    if (variadic || ['appendChild', 'insertBefore', 'replaceChild'].includes(method)) {
+      const target = insertionTarget(receiver);
+      if (target === null) return [];
+      if (!target) return undefined;
+      if (variadic) return args;
       const required = method === 'appendChild' ? 1 : 2;
       if (hasUnknownSpread(args, 1)) return undefined;
       if (args.length < required) return [];
@@ -1014,7 +1044,7 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
           const element = insertionElement(callee.object, true);
           const inside = position === 'afterbegin' || position === 'beforeend';
           const beside = position === 'beforebegin' || position === 'afterend';
-          if (element && (inside || (beside && property(element) !== 'documentElement'))) recordFragmentScripts(args[1]);
+          if (element && (inside || (beside && element !== 'root'))) recordFragmentScripts(args[1]);
         }
       }
       if (isLocationCall(callee)) {
@@ -1136,7 +1166,7 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
       if ((key === 'innerHTML' || key === 'outerHTML' || key === 'srcdoc') && markup(node.right)) { add('dom-injection', node); targeted(node, ancestors); }
       if ((key === 'innerHTML' || key === 'outerHTML') && node.operator === '=') {
         const element = insertionElement(node.left.object, true);
-        if (element && (key === 'innerHTML' || property(element) !== 'documentElement')) recordFragmentScripts(node.right);
+        if (element && (key === 'innerHTML' || element !== 'root')) recordFragmentScripts(node.right);
       }
       if (isLocationWrite(node.left)) {
         targeted(node, ancestors);
