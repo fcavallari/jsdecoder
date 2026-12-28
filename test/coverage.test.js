@@ -802,6 +802,133 @@ test('DOM inline module coverage respects effective type and src precedence', ()
   assert.equal(report.deobfuscated.layers.length, 1);
 });
 
+test('native document fragments use the effective script and iframe state at connection', () => {
+  const report = analyze(`
+    const fragment = document.createDocumentFragment();
+    const alias = fragment;
+    const external = document.createElement('script');
+    external.src = './old.js';
+    alias.appendChild(external);
+    external.src = './current.js';
+    const inline = document.createElement('script');
+    inline.type = 'application/json';
+    inline.text = "import('./old-inline.js')";
+    alias.append(document.createElement('div'), inline);
+    inline.type = 'module';
+    inline.textContent = "export * from './inline.js'";
+    const frame = document.createElement('iframe');
+    frame.srcdoc = '<script src="./old-frame.js"></script>';
+    alias.prepend(frame);
+    frame.srcdoc = '<script src="./frame.js"></script>';
+    document.head.appendChild(alias);
+  `);
+  assert.deepEqual(report.input.externalScripts, ['./current.js', './frame.js', './inline.js']);
+  assert.equal(report.deobfuscated.layers.length, 1);
+  assert.equal(report.input.unresolvedDOMInlineScripts, undefined);
+});
+
+test('fragment transfer respects direct removals, detached fragments and reuse after transfer', () => {
+  const report = analyze(`
+    const fragment = document.createDocumentFragment();
+    const removed = document.createElement('script');
+    removed.src = './removed.js';
+    fragment.appendChild(removed);
+    fragment.removeChild(removed);
+    const cleared = document.createElement('script');
+    cleared.text = "import('./cleared.js')";
+    fragment.append(cleared);
+    fragment.replaceChildren();
+    const first = document.createElement('script');
+    first.text = "import('./first.js')";
+    fragment.append(first);
+    document.body.append(fragment);
+    first.text = "import('./later.js')";
+    document.body.append(fragment);
+    const second = document.createElement('script');
+    second.src = './second.js';
+    fragment.append(second);
+    document.body.append(fragment);
+    const detached = document.createDocumentFragment();
+    removed.src = './detached.js';
+    detached.append(removed);
+  `);
+  assert.deepEqual(report.input.externalScripts, ['./second.js', './first.js']);
+  assert.equal(report.deobfuscated.layers.length, 1);
+});
+
+test('fragment coverage requires a native fragment and same-block direct children and connection', () => {
+  const report = analyze(`
+    function shadow(document) {
+      const fragment = document.createDocumentFragment();
+      const script = window.document.createElement('script');
+      script.src = './shadowed.js';
+      fragment.append(script);
+      window.document.body.append(fragment);
+    }
+    const fragment = document.createDocumentFragment();
+    const script = document.createElement('script');
+    script.src = './different-block.js';
+    if (enabled) { fragment.append(script); }
+    document.body.append(fragment);
+    const host = document.createDocumentFragment();
+    const iframe = document.createElement('iframe');
+    iframe.srcdoc = runtimeMarkup;
+    host.append(iframe);
+    document.body.insertAdjacentElement('beforeend', host);
+    const escaped = document.createDocumentFragment();
+    const other = document.createElement('script');
+    other.src = './escaped.js';
+    escaped.append(other);
+    let alias = escaped;
+    alias.replaceChildren();
+    alias = null;
+    document.body.append(escaped);
+  `);
+  assert.deepEqual(report.input.externalScripts, []);
+  assert.equal(report.input.unresolvedIframeSrcdoc, undefined);
+  assert.equal(report.verdict.confidence, 'high');
+});
+
+test('fragment coverage discards unproven contents after indirect or out-of-block access', () => {
+  for (const [prefix, before, after] of [
+    ['', 'const holder = { fragment }; holder.fragment.replaceChildren();', ''],
+    ['', 'const holder = [fragment]; holder[0].replaceChildren();', ''],
+    ['', 'const holder = [...[fragment]]; holder[0].replaceChildren();', ''],
+    ['', 'clear();', 'function clear() { fragment.replaceChildren(); }'],
+    ['function clear() { fragment.replaceChildren(); }', 'clear();', ''],
+    ['function detach() { script.remove(); }', 'detach();', ''],
+    ['', 'detach();', 'function detach() { script.remove(); }'],
+    ['', 'detach();', "function detach() { document.createElement('div').append(script); }"],
+    ['', 'fragment.textContent++;', ''],
+  ]) {
+    const report = analyze(`
+      ${prefix}
+      const fragment = document.createDocumentFragment();
+      const script = document.createElement('script');
+      script.src = './unused.js';
+      fragment.append(script);
+      ${before}
+      document.head.append(fragment);
+      ${after}
+    `);
+    assert.deepEqual(report.input.externalScripts, [], before);
+  }
+});
+
+test('an unproven fragment transfer preserves earlier candidate sources at a later direct insertion', () => {
+  const report = analyze(`
+    const fragment = document.createDocumentFragment();
+    const script = document.createElement('script');
+    script.src = './first.js';
+    fragment.append(script);
+    document.head.append(fragment);
+    script.src = './second.js';
+    document.head.append(script);
+    function clear() { fragment.replaceChildren(); }
+  `);
+  assert.deepEqual(report.input.externalScripts, ['./first.js', './second.js']);
+});
+
 test('inserted iframes contribute external scripts from static srcdoc writes', () => {
   const report = analyze(`
     const frame = document.createElement('iframe');

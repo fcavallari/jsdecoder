@@ -503,6 +503,26 @@ test('CLI flags indeterminate inline module text alongside recovered dependencie
   assert.deepEqual(report.coverage.reasons, ['external_scripts_not_analyzed', 'unresolved_dom_inline_script', 'limited_confidence']);
 });
 
+test('CLI reports unresolved inline text and srcdoc after native fragment transfer', () => {
+  const source = `const fragment = document.createDocumentFragment();
+    const script = document.createElement('script');
+    script.text = runtimeCode;
+    const frame = document.createElement('iframe');
+    frame.srcdoc = runtimeMarkup;
+    fragment.append(script, frame);
+    document.body.replaceChildren(fragment);`;
+  const result = invoke(['analyze', '-', '--json'], source);
+  assert.equal(result.status, 0, result.stderr);
+  const report = JSON.parse(result.stdout);
+  assert.deepEqual(report.input.externalScripts, []);
+  assert.equal(report.input.unresolvedDOMInlineScripts, true);
+  assert.equal(report.input.unresolvedIframeSrcdoc, true);
+  assert.equal(report.verdict.confidence, 'medium');
+  assert.equal(report.coverage.state, 'partial');
+  assert.ok(report.coverage.reasons.includes('unresolved_dom_inline_script'));
+  assert.ok(report.coverage.reasons.includes('unresolved_iframe_srcdoc'));
+});
+
 test('CLI reports an unknown DOM script destination inserted via a literal spread', () => {
   const source = `const script = document.createElement('script');
     script.src = runtimePath;
