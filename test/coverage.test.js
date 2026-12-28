@@ -660,6 +660,91 @@ test('fragment srcdoc coverage shares the document write markup budget', () => {
   assert.match(report.verdict.reasons.join(), /analysis budget ran out/i);
 });
 
+test('DOM inline classic scripts analyze the effective text write with its own origin', () => {
+  const source = `const script = document.createElement('script');
+script.text = "import('./old.js')";
+script.textContent = "import('./current.js')";
+document.head.append(script);
+script.text = "import('./later.js')";
+const second = document.createElement('script');
+second.text = "import('./current.js')";
+document.head.append(second);
+if (moveAgain) document.body.append(script);`;
+  const report = analyze(source);
+  assert.deepEqual(report.input.externalScripts, ['./current.js']);
+  const [layer] = report.deobfuscated.layers;
+  assert.equal(report.deobfuscated.layers.length, 1);
+  assert.deepEqual(layer.origins.map(({ via, line }) => [via, line]), [['script.textContent', 3], ['script.text', 7]]);
+  assert.match(source.slice(layer.origins[0].start, layer.origins[0].end), /^script\.textContent/);
+});
+
+test('DOM inline scripts respect the effective classic type and presence of src at insertion', () => {
+  const report = analyze(`
+    const blocked = document.createElement('script');
+    blocked.text = "import('./blocked.js')";
+    blocked.src = '';
+    document.head.append(blocked);
+    const external = document.createElement('script');
+    external.text = runtimeText;
+    external.src = './external.js';
+    document.head.append(external);
+    const module = document.createElement('script');
+    module.type = 'module';
+    module.text = runtimeText;
+    document.head.append(module);
+    const inert = document.createElement('script');
+    inert.type = 'application/json';
+    inert.text = runtimeText;
+    document.head.append(inert);
+    const enabled = document.createElement('script');
+    enabled.type = 'application/json';
+    enabled.setAttribute('src', '');
+    enabled.text = "import('./enabled.js')";
+    enabled.removeAttribute('src');
+    enabled.removeAttributeNS(null, 'type');
+    document.head.append(enabled);
+    const cleared = document.createElement('script');
+    cleared.text = runtimeText;
+    cleared.textContent = null;
+    document.head.append(cleared);
+    const detached = document.createElement('script');
+    detached.text = runtimeText;
+  `);
+  assert.deepEqual(report.input.externalScripts, ['./external.js', './enabled.js']);
+  assert.equal(report.input.unresolvedDOMInlineScripts, undefined);
+  assert.equal(report.deobfuscated.layers.length, 1);
+});
+
+test('DOM inline scripts with uncertain writes do not analyze stale text', () => {
+  for (const change of [
+    'script.text++', 'configure(script)', 'if (enabled) script.textContent = runtimeText',
+    'if (enabled) document.body.append(script)',
+  ]) {
+    const report = analyze(`
+      const script = document.createElement('script');
+      script.text = "import('./stale.js')";
+      ${change};
+      document.head.append(script);
+    `);
+    assert.deepEqual(report.input.externalScripts, [], change);
+    assert.equal(report.deobfuscated.layers.length, 0, change);
+    assert.equal(report.input.unresolvedDOMInlineScripts, true, change);
+  }
+});
+
+test('DOM inline layers use classic script grammar and stay distinct from other layers', () => {
+  const body = "import './module-only.js';";
+  const dom = `const script = document.createElement('script'); script.text = ${JSON.stringify(body)}; document.head.append(script);`;
+  const classic = analyze(dom);
+  assert.deepEqual(classic.input.externalScripts, []);
+  assert.equal(classic.deobfuscated.layers.length, 1);
+  assert.equal(classic.verdict.confidence, 'medium');
+
+  const mixed = analyze(`${dom} eval(${JSON.stringify(body)});`);
+  assert.deepEqual(mixed.input.externalScripts, ['./module-only.js']);
+  assert.equal(mixed.deobfuscated.layers.length, 2);
+});
+
 test('inserted iframes contribute external scripts from static srcdoc writes', () => {
   const report = analyze(`
     const frame = document.createElement('iframe');

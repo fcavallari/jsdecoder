@@ -472,6 +472,22 @@ test('CLI reports unresolved SVG scripts and srcdoc through relative DOM lookups
   assert.ok(report.coverage.reasons.includes('unresolved_iframe_srcdoc'));
 });
 
+test('CLI flags indeterminate text in a recognized inline classic script', () => {
+  const source = `const script = document.createElement('script');
+    script.text = "import('./old.js')";
+    script.textContent = runtimeScript;
+    document.head.append(script);`;
+  const result = invoke(['analyze', '-', '--json'], source);
+  assert.equal(result.status, 0, result.stderr);
+  const report = JSON.parse(result.stdout);
+  assert.deepEqual(report.input.externalScripts, []);
+  assert.equal(report.input.unresolvedDOMInlineScripts, true);
+  assert.equal(report.input.unresolvedDOMScripts, undefined);
+  assert.equal(report.verdict.confidence, 'medium');
+  assert.equal(report.coverage.state, 'partial');
+  assert.ok(report.coverage.reasons.includes('unresolved_dom_inline_script'));
+});
+
 test('CLI reports an unknown DOM script destination inserted via a literal spread', () => {
   const source = `const script = document.createElement('script');
     script.src = runtimePath;

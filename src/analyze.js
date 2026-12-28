@@ -184,6 +184,7 @@ export function analyzeSync(given, options = {}, captureDecryptionContext = fals
   const rewritten = [];
   const totals = { calls: 0, opaqueCalls: 0, tableCalls: 0, identifiers: 0, hexIdentifiers: 0, unresolvedLookups: 0, exhausted: false, changes: 0 };
   const layersByCode = new Map();
+  const classicLayersByCode = new Map();
   let layerBytes = 0;
   let foldedLayerBytes = 0;
   let layerOrigins = 0;
@@ -222,8 +223,9 @@ export function analyzeSync(given, options = {}, captureDecryptionContext = fals
   const sourceOrigin = (via, anchor, exact, site) => ({
     via, ...anchor, start: at(anchor.start), end: at(anchor.end), ...(!exact && { approximate: true, site }),
   });
-  const queueLayer = (code, depth, anchor, origin) => {
-    let entry = layersByCode.get(code);
+  const queueLayer = (code, depth, anchor, origin, classic = false) => {
+    const byCode = classic ? classicLayersByCode : layersByCode;
+    let entry = byCode.get(code);
     if (!entry) {
       if (depth > MAX_LAYER_DEPTH || layers.length >= MAX_LAYERS || layerBytes + code.length > MAX_LAYER_BYTES) {
         totals.skippedLayers = true;
@@ -231,10 +233,10 @@ export function analyzeSync(given, options = {}, captureDecryptionContext = fals
       }
       const layer = { id: layers.length + 1, depth, via: origin.via, line: anchor.line, code, originalCode: code, origins: [] };
       entry = { layer, keys: new Set() };
-      layersByCode.set(code, entry);
+      byCode.set(code, entry);
       layers.push(layer);
       layerBytes += code.length;
-      queue.push({ code, depth, base: anchor.start, end: anchor.end, layer });
+      queue.push({ code, depth, base: anchor.start, end: anchor.end, layer, classic });
     }
     const key = JSON.stringify(origin);
     if (entry.keys.has(key)) return true;
@@ -277,7 +279,8 @@ export function analyzeSync(given, options = {}, captureDecryptionContext = fals
     const chunk = queue[next];
     const isLayer = chunk.depth > 0;
     // A JJEncode blob spells its payload from a fixed table, so the payload is read off and analysed as a layer.
-    if (JJENCODE_START.test(chunk.code)) {
+    const recoverJJEncode = () => {
+      if (!JJENCODE_START.test(chunk.code)) return;
       const payload = decodeJJEncode(chunk.code);
       if (!payload?.trim()) totals.encodedUnread = 'JJEncode';
       else {
@@ -288,10 +291,12 @@ export function analyzeSync(given, options = {}, captureDecryptionContext = fals
           totals.unwrapped ??= { line: anchor.line, snippet: chunk.code.trim().slice(0, 160) };
         }
       }
-    }
+    };
+    if (!chunk.classic) recoverJJEncode();
     let ast;
     try {
-      ast = !isLayer && input.kind === 'javascript' && wholeAst ? wholeAst
+      ast = chunk.classic ? parseScript(chunk.code, false)
+        : !isLayer && input.kind === 'javascript' && wholeAst ? wholeAst
         : !isLayer && input.kind === 'javascript' && wholeError ? (() => { throw wholeError; })()
           : parseProgram(chunk.code, isLayer || Boolean(chunk.body));
     } catch (error) {
@@ -316,6 +321,7 @@ export function analyzeSync(given, options = {}, captureDecryptionContext = fals
       if (!isLayer) rewritten.push({ chunk, code: chunk.code, parsed: false });
       continue;
     }
+    if (chunk.classic) recoverJJEncode();
 
     // Static module dependencies are declared at the top level and their specifiers are literals.
     for (const node of ast.body) {
@@ -324,7 +330,7 @@ export function analyzeSync(given, options = {}, captureDecryptionContext = fals
       }
     }
 
-    const lax = isLayer || Boolean(chunk.body);
+    const lax = !chunk.classic && (isLayer || Boolean(chunk.body));
     const parseRewrite = (code, tree) => {
       try {
         return tree.sourceType === 'script' ? parseScript(code, lax) : parseModule(code, lax);
@@ -371,15 +377,15 @@ export function analyzeSync(given, options = {}, captureDecryptionContext = fals
           mergeExfiltration(exfiltration, finding.evidence.occurrences, identify, chunk.base);
         } else if (!known?.has(finding.id)) mergeFinding(finding, chunk.layer);
       }
-      for (const { code: payload, node, via } of result.layers) {
+      for (const { code: payload, node, via, classic } of result.layers) {
         // This is how encoders fetch a global, not a payload worth showing.
-        if (/^\s*return\s*[\w$./]+\s*;?\s*$/.test(payload)) continue;
+        if (!classic && /^\s*return\s*[\w$./]+\s*;?\s*$/.test(payload)) continue;
         const anchor = locate(node);
         const site = { pass, start: node.start, end: node.end };
         const origin = isLayer ? {
           via, parentLayer: chunk.layer.id, ...(original ? { start: site.start, end: site.end } : { approximate: true, site }),
         } : sourceOrigin(via, anchor, exact, { script: chunk.script, ...site });
-        queueLayer(payload, chunk.depth + 1, anchor, origin);
+        queueLayer(payload, chunk.depth + 1, anchor, origin, classic);
       }
       const folded = rewrite(tree, code, evaluator);
       const foldedTree = folded.changes ? parseRewrite(folded.code, tree) : tree;
@@ -401,6 +407,7 @@ export function analyzeSync(given, options = {}, captureDecryptionContext = fals
       let unresolvedWorkerScripts = result.unresolvedWorkerScripts;
       let unresolvedWorkletModules = result.unresolvedWorkletModules;
       let unresolvedDOMScripts = result.unresolvedDOMScripts;
+      let unresolvedDOMInlineScripts = result.unresolvedDOMInlineScripts;
       let unresolvedIframeSrcdoc = result.unresolvedIframeSrcdoc;
       let unresolvedDocumentWrite = result.unresolvedDocumentWrite;
       // Control-flow flattening is undone in the folded text, which is then read again: the calls it
@@ -441,6 +448,7 @@ export function analyzeSync(given, options = {}, captureDecryptionContext = fals
           unresolvedWorkerScripts = again.result.unresolvedWorkerScripts;
           unresolvedWorkletModules = again.result.unresolvedWorkletModules;
           unresolvedDOMScripts = again.result.unresolvedDOMScripts;
+          unresolvedDOMInlineScripts = again.result.unresolvedDOMInlineScripts;
           unresolvedIframeSrcdoc = again.result.unresolvedIframeSrcdoc;
           unresolvedDocumentWrite = again.result.unresolvedDocumentWrite;
           // A sink only the later reading sees may be given code that could not be read.
@@ -458,6 +466,7 @@ export function analyzeSync(given, options = {}, captureDecryptionContext = fals
       totals.unresolvedWorkerScripts ||= unresolvedWorkerScripts;
       totals.unresolvedWorkletModules ||= unresolvedWorkletModules;
       totals.unresolvedDOMScripts ||= unresolvedDOMScripts;
+      totals.unresolvedDOMInlineScripts ||= unresolvedDOMInlineScripts;
       totals.unresolvedIframeSrcdoc ||= unresolvedIframeSrcdoc;
       totals.unresolvedDocumentWrite ||= unresolvedDocumentWrite;
       // A hostname-keyed XOR decoder cannot be read without the original site's hostname.
@@ -514,6 +523,7 @@ export function analyzeSync(given, options = {}, captureDecryptionContext = fals
   if (totals.unresolvedWorkerScripts) report.input.unresolvedWorkerScripts = true;
   if (totals.unresolvedWorkletModules) report.input.unresolvedWorkletModules = true;
   if (totals.unresolvedDOMScripts) report.input.unresolvedDOMScripts = true;
+  if (totals.unresolvedDOMInlineScripts) report.input.unresolvedDOMInlineScripts = true;
   if (totals.unresolvedIframeSrcdoc) report.input.unresolvedIframeSrcdoc = true;
   if (totals.unresolvedDocumentWrite) report.input.unresolvedDocumentWrite = true;
   if (stored) report.input.unwrapped = { rounds: stored.rounds, serialized: stored.serialized, cutAtStart: Boolean(input.cutAtStart), cutAtEnd: Boolean(input.cutAtEnd) };
@@ -529,6 +539,7 @@ export function analyzeSync(given, options = {}, captureDecryptionContext = fals
   if (totals.unresolvedWorkerScripts) reasons.push('At least one Worker, SharedWorker, or Service Worker destination could not be resolved statically.');
   if (totals.unresolvedWorkletModules) reasons.push('At least one Worklet module destination could not be resolved statically.');
   if (totals.unresolvedDOMScripts) reasons.push('At least one DOM script destination could not be resolved statically.');
+  if (totals.unresolvedDOMInlineScripts) reasons.push('At least one inline DOM script could not be resolved statically at insertion.');
   if (totals.unresolvedIframeSrcdoc) reasons.push('At least one iframe srcdoc value could not be resolved statically.');
   if (totals.unresolvedDocumentWrite) reasons.push('HTML passed to document.write() or document.writeln() could not be resolved statically in at least one call.');
   if (totals.externalScriptsTruncated) reasons.push('The resolved script specifier limit was reached. Some references could not be added to the external script list.');
@@ -581,7 +592,7 @@ export function analyzeSync(given, options = {}, captureDecryptionContext = fals
   }
   const partial = totals.exhausted || totals.invalidLayer || totals.unresolvedCode || totals.unresolvedDynamicImports ||
     totals.unresolvedImportScripts || totals.unresolvedWorkerScripts || totals.unresolvedWorkletModules ||
-    totals.unresolvedDOMScripts || totals.unresolvedIframeSrcdoc ||
+    totals.unresolvedDOMScripts || totals.unresolvedDOMInlineScripts || totals.unresolvedIframeSrcdoc ||
     totals.unresolvedDocumentWrite || totals.skippedLayers || totals.skippedLayerOrigins ||
     totals.skippedFoldedLayers || omittedExternalScripts || php || cut || ambiguous;
   report.verdict = { confidence: opaque || !parsed || (ambiguous && !merged.size) ? 'low' : partial ? 'medium' : 'high', reasons };
