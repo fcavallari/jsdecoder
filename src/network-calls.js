@@ -43,6 +43,8 @@ export function collectNetworkCalls(ast, evaluator, { property, expandLiteralSpr
   const memberWrites = [];
   const possibleArgumentEscapes = [];
   const calls = [];
+  const requests = new WeakMap();
+  const optionsReads = new WeakSet();
   const slotWrites = new Map();
   const wrapperWrites = new Map();
   const prototypeWrites = new Map();
@@ -89,7 +91,15 @@ export function collectNetworkCalls(ast, evaluator, { property, expandLiteralSpr
       : node.type === 'UpdateExpression' || (node.type === 'UnaryExpression' && node.operator === 'delete') ? node.argument
         : (node.type === 'ForInStatement' || node.type === 'ForOfStatement') ? node.left : undefined;
     if (node.type === 'ReturnStatement') possibleArgumentEscapes.push(node.argument);
-    if (node.type === 'NewExpression') for (const argument of node.arguments) possibleArgumentEscapes.push(argument);
+    if (node.type === 'NewExpression') {
+      if (evaluator.isRequestConstructor(node.callee)) {
+        const args = expandLiteralSpreads(node.arguments).slice(0, 2);
+        const prefix = knownPrefix(args);
+        requests.set(node, { args: prefix, opaqueOptions: prefix.length !== args.length });
+        if (prefix[1]) optionsReads.add(prefix[1]);
+      }
+      for (const argument of node.arguments) possibleArgumentEscapes.push(argument);
+    }
     if (!target) return;
     const write = {
       end: node.end, block: orderedWriteBlock(ancestors),
@@ -242,7 +252,6 @@ export function collectNetworkCalls(ast, evaluator, { property, expandLiteralSpr
   }
 
   const invocations = new WeakMap();
-  const optionsReads = new WeakSet();
   for (const call of calls) {
     const method = property(call.callee);
     const wrapped = method === 'call' || method === 'apply';
@@ -250,7 +259,8 @@ export function collectNetworkCalls(ast, evaluator, { property, expandLiteralSpr
     if (!target || (wrapped && !wrapperAvailable(target.identity ?? target, method, call.callee))) continue;
     let args = expandLiteralSpreads(call.arguments);
     let receiver = call.callee.object;
-    if (wrapped) [receiver, ...args] = knownPrefix(args);
+    if (wrapped && args[0]?.type !== 'SpreadElement') [receiver, ...args] = args;
+    else if (wrapped) receiver = undefined;
     if (target.identity) receiver = target.receiver;
     if (target.kind === 'sendBeacon' && realmOf(receiver) !== NAVIGATOR) continue;
     invocations.set(call, { kind: target.kind, args, boundArgs: target.args ?? [], applied: method === 'apply' });
@@ -285,13 +295,20 @@ export function collectNetworkCalls(ast, evaluator, { property, expandLiteralSpr
     if (!invocation) continue;
     const { kind, boundArgs, applied } = invocation;
     let { args } = invocation;
+    let opaqueApply = false;
     if (applied) {
       const array = argumentValue(args[0]);
-      args = array?.type === 'ArrayExpression' ? expandLiteralSpreads(array.elements) : [];
+      if (array?.type === 'ArrayExpression') args = expandLiteralSpreads(array.elements);
+      else {
+        opaqueApply = Boolean(array) && evaluator.value(array) != null;
+        args = [];
+      }
     }
-    const effectiveArgs = knownPrefix([...boundArgs, ...args]).map((arg) => argumentValue(arg));
-    invocations.set(call, { kind, args: effectiveArgs });
+    const supplied = [...boundArgs, ...args].slice(0, 2);
+    const effectiveArgs = knownPrefix(supplied).map((arg) => argumentValue(arg));
+    const opaqueOptions = effectiveArgs.length < 2 && (opaqueApply || effectiveArgs.length !== supplied.length);
+    invocations.set(call, { kind, args: effectiveArgs, opaqueOptions });
     if (kind === 'fetch' && effectiveArgs[1]) optionsReads.add(effectiveArgs[1]);
   }
-  return { invocations, optionsReads };
+  return { invocations, optionsReads, requests };
 }

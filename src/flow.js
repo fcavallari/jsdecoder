@@ -197,9 +197,9 @@ function requestAddresses() {
 export function collectFlows(ast, evaluator, helpers, bindingOf) {
   const {
     property, documentObject, isLocationCall, isLocationWrite, isClipboardRead, isNewBrowser, prefix,
-    resolveNetworkURL, isDocumentElement,
+    resolveNetworkURL, urlConstruction, isDocumentElement,
   } = helpers;
-  const { invocations, optionsReads } = collectNetworkCalls(ast, evaluator, helpers, bindingOf);
+  const { invocations, optionsReads, requests } = collectNetworkCalls(ast, evaluator, helpers, bindingOf);
   const keyOf = (node) => node?.type === 'Identifier' ? bindingOf(node) : undefined;
   const tainted = new Map(); // binding -> Set of kinds
   const keyParams = new Set(); // first parameter of key event listeners
@@ -230,6 +230,8 @@ export function collectFlows(ast, evaluator, helpers, bindingOf) {
   const flows = [];
   const records = new WeakMap();
   const uncertainRecords = new WeakSet();
+  const optionChanges = new WeakMap();
+  const fetchSites = new WeakMap();
   const literalKeys = new WeakMap();
   const destructuredLiteralKeys = new WeakMap();
   const patternKey = ({ computed, key }) => (computed ? evaluator.string(key) : key.name ?? String(key.value));
@@ -256,11 +258,36 @@ export function collectFlows(ast, evaluator, helpers, bindingOf) {
     const origin = recordOrigin(node);
     if (origin) uncertainRecords.add(origin);
   };
-  const markReceiverUncertain = (member) => {
+  const noteOptionChange = (node, ancestors, key, value, unknown = true) => {
+    const origin = recordOrigin(node);
+    if (!origin) return;
+    const changes = grouped(optionChanges, origin, () => []);
+    if (changes.length > MAX_RECORD_ENTRIES) return;
+    const { owner, loops } = placeOf(ancestors);
+    const operation = ancestors.at(-1);
+    let index = ancestors.length - 1;
+    while (ancestors[index - 1]?.type === 'SequenceExpression') index--;
+    const parent = ancestors[index - 1];
+    const argumentOf = ['CallExpression', 'NewExpression'].includes(parent?.type) &&
+      parent.arguments.includes(ancestors[index]) ? parent : undefined;
+    changes.push({
+      end: operation.end, owner, loops, argumentOf, block: statementList(alwaysRunsIn(ancestors)), key, value, unknown,
+    });
+  };
+  const markReceiverUncertain = (member, ancestors) => {
     if (member?.type !== 'MemberExpression') return;
     let receiver = member.object;
     while (receiver.type === 'MemberExpression') receiver = receiver.object;
     markUncertain(receiver);
+    const site = ancestors.at(-1);
+    const key = property(member);
+    const direct = member.object === receiver && (site.left === member || site.argument === member);
+    if (direct && key !== undefined && !['body', 'method', '__proto__'].includes(key)) return;
+    const selected = direct && (key === 'body' || key === 'method');
+    const assignment = site.type === 'AssignmentExpression' && site.operator === '=';
+    const removal = site.type === 'UnaryExpression' && site.operator === 'delete';
+    noteOptionChange(receiver, ancestors, selected ? key : undefined,
+      selected && assignment ? site.right : undefined, !selected || !(assignment || removal));
   };
   // Resolve only plain, unescaped records. Spreads are applied in source order, so later keys win.
   const readEntries = (node, depth, budget, literalSnapshot = false) => {
@@ -623,6 +650,9 @@ export function collectFlows(ast, evaluator, helpers, bindingOf) {
   };
 
   fullAncestor(ast, (node, _state, ancestors) => {
+    if (invocations.get(node)?.kind === 'fetch' || requests.has(node)) {
+      fetchSites.set(node, { ...placeOf(ancestors), end: node.end, node });
+    }
     // A record must stay within member reads and aliases with a single stable definition.
     if (node.type === 'Identifier' || node.type === 'ObjectExpression') {
       const parent = ancestors.at(-2);
@@ -632,20 +662,36 @@ export function collectFlows(ast, evaluator, helpers, bindingOf) {
       const localAlias = declarator && parent.init === node && ancestors.at(-4)?.type !== 'ExportNamedDeclaration' &&
         evaluator.definitionAt(parent.id, null) === node;
       const recordSpread = parent?.type === 'SpreadElement' && ancestors.at(-3)?.type === 'ObjectExpression';
-      const optionsRead = optionsReads.has(node) || (parent?.type === 'NewExpression' &&
-        parent.arguments[1] === node && parent.arguments[0].type !== 'SpreadElement' && evaluator.isRequestConstructor(parent.callee));
-      if (!memberRead && !localAlias && !recordSpread && !optionsRead && !(declarator && parent.id === node)) markUncertain(node);
+      const member = parent?.type === 'MemberExpression' && parent.object === node;
+      const optionsRead = optionsReads.has(node) || (parent?.type === 'SequenceExpression' &&
+        parent.expressions.at(-1) === node && optionsReads.has(parent));
+      if (!memberRead && !localAlias && !recordSpread && !optionsRead && !(declarator && parent.id === node)) {
+        markUncertain(node);
+        // Direct member operations are recorded at their enclosing write or call.
+        const accessParent = ancestors.at(-3);
+        const patternTarget = ['ArrayPattern', 'ObjectPattern', 'AssignmentPattern', 'RestElement'].includes(accessParent?.type) ||
+          (accessParent?.type === 'Property' && ancestors.at(-4)?.type === 'ObjectPattern');
+        if (!member || patternTarget) {
+          const key = patternTarget ? property(parent) : undefined;
+          noteOptionChange(node, ancestors, key === '__proto__' ? undefined : key);
+        }
+      }
+      if (recordSpread) fetchSites.set(parent, { ...placeOf(ancestors), end: parent.end });
     }
     if (node.type === 'ThisExpression') {
       const owner = ancestors.findLast((item) => item.type === 'FunctionExpression' || item.type === 'FunctionDeclaration');
       if (owner) listenerThis.set(node, owner);
     }
     if (node.type === 'ExportNamedDeclaration' && !node.source) {
-      for (const specifier of node.specifiers) markUncertain(specifier.local);
+      for (const specifier of node.specifiers) {
+        markUncertain(specifier.local);
+        noteOptionChange(specifier.local, ancestors);
+      }
     }
     if (node.type === 'CallExpression') {
       const { callee, arguments: args } = node;
-      if (callee.object?.type === 'MemberExpression') markReceiverUncertain(callee.object);
+      if (callee.object?.type === 'MemberExpression') markReceiverUncertain(callee.object, ancestors);
+      else if (callee.type === 'MemberExpression') noteOptionChange(callee.object, ancestors);
       const globalListener = name(callee) === 'addEventListener' && !bindingOf.isBound(callee);
       if (property(callee) === 'addEventListener' || globalListener) {
         const event = evaluator.string(args[0]);
@@ -705,11 +751,11 @@ export function collectFlows(ast, evaluator, helpers, bindingOf) {
     }
     const target = node.type === 'VariableDeclarator' ? node.id : node.type === 'AssignmentExpression' ? node.left : undefined;
     if (node.type === 'AssignmentExpression') {
-      markReceiverUncertain(node.left);
+      markReceiverUncertain(node.left, ancestors);
       recordMethodWrite(node.left);
     }
     if (node.type === 'UpdateExpression' || (node.type === 'UnaryExpression' && node.operator === 'delete')) {
-      markReceiverUncertain(node.argument);
+      markReceiverUncertain(node.argument, ancestors);
       recordMethodWrite(node.argument);
     }
     if (node.type === 'AssignmentExpression' || (node.type === 'VariableDeclarator' && node.init)) noteWrites(target);
@@ -720,7 +766,10 @@ export function collectFlows(ast, evaluator, helpers, bindingOf) {
     if (node.type === 'UpdateExpression') noteWrites(node.argument);
     if (node.type === 'ForInStatement' || node.type === 'ForOfStatement') {
       if (node.left.type === 'VariableDeclaration') for (const declaration of node.left.declarations) noteWrites(declaration.id);
-      else noteWrites(node.left);
+      else {
+        noteWrites(node.left);
+        markReceiverUncertain(node.left, ancestors);
+      }
     }
     const key = keyOf(target);
     const value = node.init ?? (node.operator === '=' ? node.right : undefined);
@@ -901,66 +950,129 @@ export function collectFlows(ast, evaluator, helpers, bindingOf) {
     return sent;
   };
 
-  const addBody = (body, kinds) => {
-    if (!body) return false;
-    taintOf(body, kinds);
-    const value = evaluator.value(body);
-    // A nullish RequestInit.body can inherit the body from a Request.
-    return value !== UNKNOWN && value != null;
-  };
-  const addFetchBody = (options, kinds) => {
-    if (!options) return false;
-    const entries = entriesOf(options);
-    if (entries) return addBody(entries.get('body'), kinds);
-    const literal = options.type === 'ObjectExpression' ? options : recordOrigin(options);
-    if (literal && (literal === options || !uncertainRecords.has(literal))) {
-      // Even with an unknown spread, a body assigned later takes precedence.
-      let opaqueOverride = false;
-      for (let index = literal.properties.length - 1; index >= 0; index--) {
-        const entry = literal.properties[index];
-        if (entry.type === 'SpreadElement') {
-          const spread = entriesOf(entry.argument);
-          if (spread?.has('body')) return addBody(spread.get('body'), kinds) && !opaqueOverride;
-          if (!spread) {
-            taintOf(entry.argument, kinds);
-            opaqueOverride = true;
-          }
-        } else {
-          const key = patternKey(entry);
-          if (key === 'body') return entry.kind === 'init' && addBody(entry.value, kinds) && !opaqueOverride;
-          if (key === undefined || key === '__proto__') {
-            taintOf(entry.value, kinds);
-            opaqueOverride = true;
-          }
-        }
+  const absentOption = { values: [], opaque: [], missing: true };
+  const opaqueOption = (source) => ({ ...absentOption, opaque: [source] });
+  const knownOption = (value) => value ? { ...absentOption, values: [value], missing: false } : absentOption;
+  const mergeOption = (a, b) => ({
+    values: [...a.values, ...b.values], opaque: [...a.opaque, ...b.opaque], missing: a.missing || b.missing,
+  });
+  const overlayOption = (a, b) => b.missing
+    ? { ...mergeOption(a, b), missing: a.missing } : b;
+
+  // Read the selected dictionary property at the constructor, call, or spread that consumes it.
+  const optionAt = (node, key, site, budget, depth = 0) => {
+    while (node?.type === 'SequenceExpression') node = node.expressions.at(-1);
+    if (!node) return absentOption;
+    const origin = recordOrigin(node);
+    if (!origin) return evaluator.value(node) == null ? absentOption : opaqueOption(node);
+    if (depth > MAX_RECORD_DEPTH || !site) return opaqueOption(node);
+    let selected = absentOption;
+    for (const entry of origin.properties) {
+      if (--budget.left < 0) return opaqueOption(node);
+      if (entry.type === 'SpreadElement') {
+        const copy = optionAt(entry.argument, key, fetchSites.get(entry), budget, depth + 1);
+        selected = overlayOption(selected, copy);
+      } else {
+        const member = patternKey(entry);
+        if (member === key) selected = entry.kind === 'init' ? knownOption(entry.value) : opaqueOption();
+        else if (member === undefined || member === '__proto__') selected = overlayOption(selected, opaqueOption(entry.value));
       }
-    } else {
-      const id = keyOf(options);
+    }
+    const changes = optionChanges.get(origin);
+    if (!changes) return selected;
+    if (changes.length > MAX_RECORD_ENTRIES) return mergeOption(selected, opaqueOption(node));
+    let escaped = false;
+    for (const change of changes) {
+      if (change.key !== undefined && change.key !== key) continue;
+      const sameOwner = site.owner === change.owner;
+      const sharedLoop = site.loops.some((loop) => change.loops.includes(loop));
+      if (sameOwner && !sharedLoop && change.end > site.end) continue;
+      const next = change.unknown ? opaqueOption(node) : knownOption(change.value);
+      // Unknown operations can change descriptors and prevent subsequent writes.
+      escaped ||= change.unknown && change.key === undefined;
+      const definite = !escaped && sameOwner && !sharedLoop && change.end <= site.end &&
+        (site.around.includes(change.block) || (site.node && site.node === change.argumentOf));
+      selected = definite ? next : mergeOption(selected, next);
+    }
+    return selected;
+  };
+
+  const valueAlternatives = (node, depth = 0) => {
+    while (node.type === 'SequenceExpression') node = node.expressions.at(-1);
+    if (depth >= MAX_RECORD_DEPTH || evaluator.value(node) !== UNKNOWN) return [node];
+    if (node.type === 'ConditionalExpression') {
+      return [...valueAlternatives(node.consequent, depth + 1), ...valueAlternatives(node.alternate, depth + 1)];
+    }
+    const source = evaluator.definitionAt(node);
+    return source ? valueAlternatives(source, depth + 1) : [node];
+  };
+  const stringResult = (node) => node?.type === 'TemplateLiteral' ||
+    (node?.type === 'BinaryExpression' && node.operator === '+' &&
+      [node.left, node.right].some((operand) => operand.type === 'TemplateLiteral' || typeof evaluator.value(operand) === 'string'));
+  const definitelyNonNull = (node, depth = 0) => {
+    if (depth >= MAX_RECORD_DEPTH) return false;
+    const value = evaluator.value(node);
+    if (value !== UNKNOWN) return value != null;
+    if (stringResult(node) || ['ObjectExpression', 'ArrayExpression', 'NewExpression'].includes(node.type)) return true;
+    const source = evaluator.definitionAt(node);
+    return Boolean(source && valueAlternatives(source).every((part) => definitelyNonNull(part, depth + 1)));
+  };
+  const fetchMethod = (selection, inherited) => {
+    const methods = new Set();
+    if (selection.missing) methods.add(inherited);
+    if (selection.opaque.length) methods.add(undefined);
+    for (const node of selection.values) for (const part of valueAlternatives(node)) {
+      const value = evaluator.value(part);
+      if (value === undefined) methods.add(inherited);
+      else if (typeof value === 'string') methods.add(['GET', 'HEAD'].includes(value.toUpperCase()) ? 'bodyless' : 'body-capable');
+      else methods.add(undefined);
+    }
+    return methods.size === 1 ? methods.values().next().value : undefined;
+  };
+  const fetchBody = (selection, inherited) => {
+    const kinds = new Set();
+    let mayInherit = selection.missing || selection.opaque.length > 0;
+    for (const node of selection.values) {
+      const values = valueAlternatives(node);
+      if (values.some((part) => evaluator.value(part) != null && !(part.type === 'UnaryExpression' && part.operator === 'void'))) {
+        taintOf(node, kinds);
+      }
+      mayInherit ||= !values.every((part) => definitelyNonNull(part));
+    }
+    for (const source of selection.opaque) {
+      const id = keyOf(source);
       if (parts.has(id)) {
         for (const kind of whole.get(id) ?? []) kinds.add(kind);
         for (const kind of parts.get(id).get('body') ?? []) kinds.add(kind);
-      } else taintOf(options, kinds);
+      } else taintOf(source, kinds);
     }
-    return false;
+    if (mayInherit) for (const kind of inherited.kinds) kinds.add(kind);
+    return { kinds, absent: mayInherit && inherited.absent };
   };
   const nativeRequest = (node) => {
     for (let depth = 0; node && depth < 16; depth++) {
-      if (node.type === 'NewExpression' && evaluator.isRequestConstructor(node.callee)) return node;
+      if (requests.has(node)) return node;
       node = node.type === 'ChainExpression' ? node.expression : evaluator.definitionAt(node);
     }
     return undefined;
   };
-  const fetchFlow = ([input, options]) => {
-    const kinds = new Set();
-    let replacesBody = addFetchBody(options, kinds);
-    for (let depth = 0; depth < 8; depth++) {
-      const request = nativeRequest(input);
-      if (!request) break;
-      [input, options] = request.arguments;
-      if (!replacesBody) replacesBody = addFetchBody(options, kinds);
-    }
-    taintOf(input, kinds);
-    return { kinds, to: destination(input) };
+  const emptyBody = { kinds: new Set(), absent: true };
+  const isFetchURL = (input) => input && valueAlternatives(input).every((value) =>
+    typeof evaluator.value(value) === 'string' || stringResult(value) ||
+    Boolean(urlConstruction(value)) || resolveNetworkURL(value) !== undefined);
+  const fetchState = ({ args: [input, options], opaqueOptions }, node, depth = 0) => {
+    const request = depth < 8 ? nativeRequest(input) : undefined;
+    const inherited = request ? fetchState(requests.get(request), request, depth + 1) : {
+      input, body: emptyBody, method: isFetchURL(input) ? 'bodyless' : undefined,
+    };
+    if (!inherited) return undefined;
+    const site = fetchSites.get(node);
+    const selection = (key) => opaqueOptions ? opaqueOption() : optionAt(options, key, site, { left: MAX_RECORD_ENTRIES });
+    const method = fetchMethod(selection('method'), inherited.method);
+    const body = fetchBody(selection('body'), inherited.body);
+    // A rejected Request construction cannot be made valid by a later fetch override.
+    if (method === 'bodyless' && !body.absent) return undefined;
+    return { input: inherited.input, method, body: method === 'bodyless' ? emptyBody : body };
   };
 
   fullAncestor(ast, (node, _state, ancestors) => {
@@ -971,8 +1083,8 @@ export function collectFlows(ast, evaluator, helpers, bindingOf) {
       const invocation = invocations.get(node);
       if (invocation?.kind === 'fetch') {
         flows.push({ id: 'network-request', node });
-        const { kinds, to } = fetchFlow(invocation.args);
-        report(node, kinds, to, 'fetch');
+        const state = fetchState(invocation, node);
+        if (state) report(node, taintOf(state.input, new Set(state.body.kinds)), destination(state.input), 'fetch');
       } else if (invocation?.kind === 'sendBeacon') {
         flows.push({ id: 'network-request', node });
         const [input, payload] = invocation.args;
