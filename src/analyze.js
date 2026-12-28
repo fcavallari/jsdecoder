@@ -399,6 +399,7 @@ export function analyzeSync(given, options = {}, captureDecryptionContext = fals
       let unresolvedDynamicImports = result.unresolvedDynamicImports;
       let unresolvedImportScripts = result.unresolvedImportScripts;
       let unresolvedWorkerScripts = result.unresolvedWorkerScripts;
+      let unresolvedWorkletModules = result.unresolvedWorkletModules;
       let unresolvedDOMScripts = result.unresolvedDOMScripts;
       let unresolvedIframeSrcdoc = result.unresolvedIframeSrcdoc;
       let unresolvedDocumentWrite = result.unresolvedDocumentWrite;
@@ -438,6 +439,7 @@ export function analyzeSync(given, options = {}, captureDecryptionContext = fals
           unresolvedDynamicImports = again.result.unresolvedDynamicImports;
           unresolvedImportScripts = again.result.unresolvedImportScripts;
           unresolvedWorkerScripts = again.result.unresolvedWorkerScripts;
+          unresolvedWorkletModules = again.result.unresolvedWorkletModules;
           unresolvedDOMScripts = again.result.unresolvedDOMScripts;
           unresolvedIframeSrcdoc = again.result.unresolvedIframeSrcdoc;
           unresolvedDocumentWrite = again.result.unresolvedDocumentWrite;
@@ -454,6 +456,7 @@ export function analyzeSync(given, options = {}, captureDecryptionContext = fals
       totals.unresolvedDynamicImports ||= unresolvedDynamicImports;
       totals.unresolvedImportScripts ||= unresolvedImportScripts;
       totals.unresolvedWorkerScripts ||= unresolvedWorkerScripts;
+      totals.unresolvedWorkletModules ||= unresolvedWorkletModules;
       totals.unresolvedDOMScripts ||= unresolvedDOMScripts;
       totals.unresolvedIframeSrcdoc ||= unresolvedIframeSrcdoc;
       totals.unresolvedDocumentWrite ||= unresolvedDocumentWrite;
@@ -509,6 +512,7 @@ export function analyzeSync(given, options = {}, captureDecryptionContext = fals
   if (totals.unresolvedDynamicImports) report.input.unresolvedDynamicImports = true;
   if (totals.unresolvedImportScripts) report.input.unresolvedImportScripts = true;
   if (totals.unresolvedWorkerScripts) report.input.unresolvedWorkerScripts = true;
+  if (totals.unresolvedWorkletModules) report.input.unresolvedWorkletModules = true;
   if (totals.unresolvedDOMScripts) report.input.unresolvedDOMScripts = true;
   if (totals.unresolvedIframeSrcdoc) report.input.unresolvedIframeSrcdoc = true;
   if (totals.unresolvedDocumentWrite) report.input.unresolvedDocumentWrite = true;
@@ -523,6 +527,7 @@ export function analyzeSync(given, options = {}, captureDecryptionContext = fals
   if (totals.unresolvedDynamicImports) reasons.push('At least one import() destination could not be resolved statically.');
   if (totals.unresolvedImportScripts) reasons.push('At least one importScripts() destination could not be resolved statically.');
   if (totals.unresolvedWorkerScripts) reasons.push('At least one Worker, SharedWorker, or Service Worker destination could not be resolved statically.');
+  if (totals.unresolvedWorkletModules) reasons.push('At least one Worklet module destination could not be resolved statically.');
   if (totals.unresolvedDOMScripts) reasons.push('At least one DOM script destination could not be resolved statically.');
   if (totals.unresolvedIframeSrcdoc) reasons.push('At least one iframe srcdoc value could not be resolved statically.');
   if (totals.unresolvedDocumentWrite) reasons.push('HTML passed to document.write() or document.writeln() could not be resolved statically in at least one call.');
@@ -575,7 +580,8 @@ export function analyzeSync(given, options = {}, captureDecryptionContext = fals
     if (input.cutAtEnd) reasons.push('The text ends inside a script, so the end of that script may be missing.');
   }
   const partial = totals.exhausted || totals.invalidLayer || totals.unresolvedCode || totals.unresolvedDynamicImports ||
-    totals.unresolvedImportScripts || totals.unresolvedWorkerScripts || totals.unresolvedDOMScripts || totals.unresolvedIframeSrcdoc ||
+    totals.unresolvedImportScripts || totals.unresolvedWorkerScripts || totals.unresolvedWorkletModules ||
+    totals.unresolvedDOMScripts || totals.unresolvedIframeSrcdoc ||
     totals.unresolvedDocumentWrite || totals.skippedLayers || totals.skippedLayerOrigins ||
     totals.skippedFoldedLayers || omittedExternalScripts || php || cut || ambiguous;
   report.verdict = { confidence: opaque || !parsed || (ambiguous && !merged.size) ? 'low' : partial ? 'medium' : 'high', reasons };

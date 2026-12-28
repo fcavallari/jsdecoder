@@ -154,6 +154,7 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
   let unresolvedDynamicImports = false;
   let unresolvedImportScripts = false;
   let unresolvedWorkerScripts = false;
+  let unresolvedWorkletModules = false;
   let unresolvedDOMScripts = false;
   let unresolvedIframeSrcdoc = false;
   let unresolvedDocumentWrite = false;
@@ -1024,6 +1025,9 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
       if (method === 'register' && args.length && evaluator.isServiceWorkerContainer(callee.object)) {
         recordWorkerScript(args);
       }
+      if (method === 'addModule' && args.length && evaluator.isWorklet(callee.object)) {
+        if (recordExternalScript(args[0]) === undefined) unresolvedWorkletModules = true;
+      }
       if (isElementCreationMethod(method)) recordElementCreation(node, ancestors);
       if (['setAttribute', 'removeAttribute', 'setAttributeNS', 'removeAttributeNS'].includes(method)) {
         recordSvgAttribute(node, method, ancestors);
@@ -1227,5 +1231,5 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
     add('checkout-review', paymentNumber, 'Payment field labels and sensitive browser data in one script.');
   }
   const findings = [...found.values()];
-  return { findings, layers, externalScriptTargets, unresolvedDynamicImports, unresolvedImportScripts, unresolvedWorkerScripts, unresolvedDOMScripts, unresolvedIframeSrcdoc, unresolvedDocumentWrite, stats: { unresolvedCode: Boolean(stats.unresolvedCode), unreadDynamicCode: stats.unreadDynamicCode, calls: stats.calls, opaqueCalls: stats.opaqueCalls, tableCalls: stats.tableCalls, identifiers: stats.identifiers.size, hexIdentifiers: stats.hexIdentifiers.size } };
+  return { findings, layers, externalScriptTargets, unresolvedDynamicImports, unresolvedImportScripts, unresolvedWorkerScripts, unresolvedWorkletModules, unresolvedDOMScripts, unresolvedIframeSrcdoc, unresolvedDocumentWrite, stats: { unresolvedCode: Boolean(stats.unresolvedCode), unreadDynamicCode: stats.unreadDynamicCode, calls: stats.calls, opaqueCalls: stats.opaqueCalls, tableCalls: stats.tableCalls, identifiers: stats.identifiers.size, hexIdentifiers: stats.hexIdentifiers.size } };
 }

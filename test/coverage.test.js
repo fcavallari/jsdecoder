@@ -226,6 +226,72 @@ test('browser Service Worker registration contributes known and unknown destinat
   assert.ok(report.verdict.reasons.some((reason) => /Service Worker destination could not be resolved/i.test(reason)));
 });
 
+test('native audio and paint Worklets contribute module destinations through stable receivers', () => {
+  const report = analyze(`
+    new AudioContext().audioWorklet.addModule('./audio.js');
+    const { OfflineAudioContext: Offline } = window;
+    const context = new Offline(1, 256, 44100);
+    const { ['audio' + 'Worklet']: audio } = context;
+    const offlineURL = new URL('./offline.js', import.meta.url);
+    audio.addModule(...[], ...[offlineURL], ...runtimeOptions);
+    const styles = globalThis.CSS;
+    const { paintWorklet: paint } = styles;
+    paint['add' + 'Module']('./paint.js');
+  `);
+  assert.deepEqual(report.input.externalScripts, ['./audio.js', './offline.js', './paint.js']);
+  assert.equal(report.input.unresolvedWorkletModules, undefined);
+  assert.equal(report.verdict.confidence, 'medium');
+});
+
+test('indeterminate Worklet module destinations are tracked separately from workers', () => {
+  for (const source of [
+    `new AudioContext().audioWorklet.addModule(runtimePath);`,
+    `new OfflineAudioContext(1, 256, 44100).audioWorklet.addModule(...paths, './not-necessarily-first.js');`,
+    `CSS.paintWorklet.addModule(...[, './not-first.js']);`,
+    `const url = new URL('./paint.js', import.meta.url); url.pathname = runtimePath; CSS.paintWorklet.addModule(url);`,
+    `eval(${JSON.stringify('CSS.paintWorklet.addModule(runtimePath);')});`,
+  ]) {
+    const report = analyze(source);
+    assert.deepEqual(report.input.externalScripts, [], source);
+    assert.equal(report.input.unresolvedWorkletModules, true, source);
+    assert.equal(report.input.unresolvedWorkerScripts, undefined, source);
+    assert.equal(report.verdict.confidence, 'medium', source);
+  }
+});
+
+test('Worklet coverage requires native receivers and a supplied module argument', () => {
+  const report = analyze(`
+    function local(AudioContext, OfflineAudioContext, CSS, window) {
+      new AudioContext().audioWorklet.addModule('./local-audio.js');
+      new OfflineAudioContext(1, 256, 44100).audioWorklet.addModule(runtimePath);
+      CSS.paintWorklet.addModule(runtimePath);
+      new window.AudioContext().audioWorklet.addModule(runtimePath);
+      window.CSS.paintWorklet.addModule('./local-paint.js');
+    }
+    function fakeGlobals(globalThis) { globalThis.CSS.paintWorklet.addModule(runtimePath); }
+    const mock = { audioWorklet: { addModule() {} }, paintWorklet: { addModule() {} } };
+    mock.audioWorklet.addModule(runtimePath);
+    mock.paintWorklet.addModule('./mock.js');
+    let changed = CSS.paintWorklet;
+    changed = mock.paintWorklet;
+    changed.addModule(runtimePath);
+    new AudioContext().audioWorklet.addModule();
+    CSS.paintWorklet.addModule(...[]);
+  `);
+  assert.deepEqual(report.input.externalScripts, []);
+  assert.equal(report.input.unresolvedWorkletModules, undefined);
+  assert.equal(report.verdict.confidence, 'high');
+
+  const replaced = analyze(`
+    globalThis.CSS = mock;
+    window.AudioContext = LocalContext;
+    CSS.paintWorklet.addModule(runtimePath);
+    new window.AudioContext().audioWorklet.addModule('./replacement.js');
+  `);
+  assert.deepEqual(replaced.input.externalScripts, []);
+  assert.equal(replaced.input.unresolvedWorkletModules, undefined);
+});
+
 test('worker loaders resolve the first argument after expanding literal array spreads', () => {
   const report = analyze(`
     const { Worker: Start } = globalThis;

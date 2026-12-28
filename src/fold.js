@@ -570,6 +570,17 @@ export function createEvaluator(ast, source, { runsAgain = false } = {}) {
     return false;
   }
   const isNavigator = (node) => isBrowserObject(node, (key) => key === 'navigator');
+  const isCSS = (node) => isBrowserObject(node, (key) => key === 'CSS' && !reassigned.has(key), { destructure: true });
+  function isAudioContext(node) {
+    for (let depth = 0; node && depth < 16; depth++) {
+      if (node.type === 'NewExpression') {
+        return isBrowserObject(node.callee, (key) =>
+          (key === 'AudioContext' || key === 'OfflineAudioContext') && !reassigned.has(key), { destructure: true });
+      }
+      node = node.type === 'ChainExpression' ? node.expression : definitionAt(node);
+    }
+    return false;
+  }
 
   /** What a name stands for, where `at` (when given) reads it. */
   function identifier(id, depth, at) {
@@ -1305,6 +1316,10 @@ export function createEvaluator(ast, source, { runsAgain = false } = {}) {
     isWorkerConstructor(node) { return isBrowserObject(node, (key) => key === 'Worker' || key === 'SharedWorker', { destructure: true }); },
     isServiceWorkerContainer(node) {
       return isBrowserObject(node, (key) => key === 'serviceWorker', { destructure: true, bare: false, receiver: isNavigator });
+    },
+    isWorklet(node) {
+      return isBrowserObject(node, (key) => key === 'audioWorklet', { destructure: true, bare: false, receiver: isAudioContext }) ||
+        isBrowserObject(node, (key) => key === 'paintWorklet', { destructure: true, bare: false, receiver: isCSS });
     },
     isURLConstructor(node) { return isBrowserObject(node, (key) => key === 'URL'); },
     isImportScripts(node) { return isBrowserObject(node, (key) => key === 'importScripts', { destructure: true }); },

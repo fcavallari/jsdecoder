@@ -238,6 +238,23 @@ test('CLI reports script load coverage from destructured aliases', () => {
   }
 });
 
+test('CLI reports known Worklet modules and their own unresolved coverage reason', () => {
+  const source = `const audio = new AudioContext().audioWorklet;
+    audio.addModule(...['./audio.js']);
+    CSS.paintWorklet.addModule(runtimePaint);`;
+  const result = invoke(['analyze', '-', '--json'], source);
+  assert.equal(result.status, 0, result.stderr);
+  const report = JSON.parse(result.stdout);
+  assert.equal(report.metadata.parsed, true);
+  assert.deepEqual(report.input.externalScripts, ['./audio.js']);
+  assert.equal(report.input.unresolvedWorkletModules, true);
+  assert.equal(report.input.unresolvedWorkerScripts, undefined);
+  assert.equal(report.verdict.confidence, 'medium');
+  assert.match(report.verdict.reasons.join(), /worklet module destination could not be resolved/i);
+  assert.equal(report.coverage.state, 'partial');
+  assert.deepEqual(report.coverage.reasons, ['external_scripts_not_analyzed', 'unresolved_worklet_module', 'limited_confidence']);
+});
+
 test('CLI reports known loader spread destinations and remaining unknown script arguments', () => {
   const source = `new Worker(...['./worker.js'], ...runtimeOptions);
     new SharedWorker(...['./shared.js']);
