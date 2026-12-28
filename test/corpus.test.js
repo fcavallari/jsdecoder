@@ -261,6 +261,153 @@ test('flow pairs: native keyboard event receivers are distinct from local emitte
     local.addEventListener('change', ({target: {value}}) => { ${postFixture('value')} });`);
 });
 
+function expectNativeTransport(source, via, options = {}) {
+  const { network = 1, destinations = [reportURL] } = options;
+  const { findings } = analyze(source);
+  const requests = findings.find(({ id }) => id === 'network-request')?.evidence.occurrences ?? [];
+  const flows = findings.find(({ id }) => id === 'data-exfiltration')?.evidence.occurrences ?? [];
+  assert.equal(requests.length, network, source);
+  assert.deepEqual(flows.map(({ detail }) => detail),
+    destinations.map((destination) => `browser storage → ${destination} (${via})`), source);
+}
+
+test('native call pairs: fetch recognizes call, literal apply, invoked bind and literal spreads', () => {
+  const url = JSON.stringify(reportURL);
+  const init = `{method: 'POST', body: ${fixtureValue}}`;
+  const args = `${url}, ${init}`;
+  for (const source of [
+    `fetch(${args});`,
+    `window.fetch.call(window, ${args});`,
+    `fetch.apply(window, [${args}]);`,
+    `fetch.apply(window, [...[${args}]]);`,
+    `const request = fetch.bind(window, ${url}); request(${init});`,
+    `fetch.bind(window, ${url})(${init});`,
+    `fetch(...[...[${args}]]);`,
+    `const request = true ? window.fetch : (() => {}); request(${args});`,
+    `const request = window.fetch || (() => {}); request(${args});`,
+  ]) expectNativeTransport(source, 'fetch');
+  for (const source of [
+    `const fetch = () => {}; fetch.call(window, ${args});`,
+    `const request = window.fetch; request.call = () => {}; request.call(window, ${args});`,
+    `const request = window.fetch; request.apply = () => {}; request.apply(window, [${args}]);`,
+    `const request = window.fetch; request.bind = () => () => {}; request.bind(window, ${url})(${init});`,
+    `fetch.bind(window, ${args});`,
+  ]) expectNativeTransport(source, 'fetch', { network: 0, destinations: [] });
+  expectNativeTransport(`const request = window.fetch; request.call = () => {}; request(${args});`, 'fetch');
+  expectNativeTransport(`fetch.apply(window, [${url}, , ${init}]);`, 'fetch', { destinations: [] });
+  expectNativeTransport('fetch(...runtimeArgs);', 'fetch', { destinations: [] });
+  expectNativeTransport('fetch.apply(window, runtimeArgs);', 'fetch', { destinations: [] });
+  expectNativeTransport(`const request = fetch.bind(...runtimeArgs); request(${args});`, 'fetch', { destinations: [] });
+});
+
+test('native call pairs: Beacon wrappers require a matching navigator receiver and an invocation', () => {
+  const url = JSON.stringify(reportURL);
+  const args = `${url}, ${fixtureValue}`;
+  for (const source of [
+    `navigator.sendBeacon(${args});`,
+    `navigator.sendBeacon.call(navigator, ${args});`,
+    `const nav = navigator; nav.sendBeacon.apply(nav, [${args}]);`,
+    `const nav = navigator; const request = nav.sendBeacon.bind(nav, ${url}); request(${fixtureValue});`,
+    `const request = navigator.sendBeacon; request.call(navigator, ${args});`,
+    `navigator.sendBeacon(...[${args}]);`,
+  ]) expectNativeTransport(source, 'sendBeacon');
+  for (const source of [
+    `navigator.sendBeacon.call({}, ${args});`,
+    `navigator.sendBeacon.apply(null, [${args}]);`,
+    `navigator.sendBeacon.bind({}, ${url})(${fixtureValue});`,
+    `navigator.sendBeacon.bind(navigator, ${args});`,
+    `const request = navigator.sendBeacon; request(${args});`,
+    `const nav = { sendBeacon() {} }; nav.sendBeacon.call(nav, ${args});`,
+  ]) expectNativeTransport(source, 'sendBeacon', { network: 0, destinations: [] });
+  expectNativeTransport('navigator.sendBeacon.apply(navigator, runtimeArgs);', 'sendBeacon', { destinations: [] });
+});
+
+test('native call pairs: effective fetch options survive wrapper arguments and partial binding', () => {
+  const url = JSON.stringify(reportURL);
+  const request = `const request = new Request(${url}, {method: 'POST', body: ${fixtureValue}});`;
+  const headers = `const options = {method: 'POST', headers: {'X-Fixture': ${fixtureValue}}, body: 'ready'};`;
+  for (const call of ['fetch(request);', 'fetch(...[request]);', 'fetch.call(window, request);']) {
+    expectNativeTransport(request + call, 'fetch');
+  }
+  for (const call of [
+    "fetch(request, {body: 'ready'});",
+    "fetch(request, ...[{body: 'ready'}]);",
+    "fetch.apply(window, [request, {body: 'ready'}]);",
+    "fetch.bind(window, request)({body: 'ready'});",
+  ]) expectNativeTransport(request + call, 'fetch', { destinations: [] });
+  for (const call of [
+    `fetch(${url}, options);`,
+    `fetch(${url}, ...[options]);`,
+    `fetch.call(window, ${url}, options);`,
+    `fetch.apply(window, [${url}, options]);`,
+    `fetch.bind(window, ${url}, options)();`,
+  ]) expectNativeTransport(headers + call, 'fetch', { destinations: [] });
+  expectNativeTransport(`const options = {body: 'ready'};
+    ((init) => { init.body = ${fixtureValue}; fetch(${url}, init); })(options);`, 'fetch');
+});
+
+test('native call pairs: direct IIFEs use lexical argument bindings and keep local controls separate', () => {
+  const url = JSON.stringify(reportURL);
+  const fetchArgs = `${url}, {method: 'POST', body: ${fixtureValue}}`;
+  for (const source of [
+    `((fetch) => fetch(${fetchArgs}))(window.fetch);`,
+    `((transport) => transport(${fetchArgs}))(window.fetch);`,
+    `const {fetch: invoke} = window; ((transport) => transport(${fetchArgs}))(invoke);`,
+    `function post() { invoke(${fetchArgs}); } const {fetch: invoke} = window; post();`,
+    `((transport) => { const alias = transport; alias(${fetchArgs}); })(window.fetch);`,
+    `((transport, url, options) => transport(url, options))(window.fetch, ${fetchArgs});`,
+    `((args) => fetch.apply(window, args))([${fetchArgs}]);`,
+    `((init) => fetch.bind(window, ${url}, init)())({method: 'POST', body: ${fixtureValue}});`,
+    `((transport) => { transport(${fetchArgs}); transport = () => {}; transport(${fetchArgs}); })(window.fetch);`,
+    `((transport) => { transport = window.fetch; transport(${fetchArgs}); })(() => {});`,
+  ]) expectNativeTransport(source, 'fetch');
+  for (const source of [
+    `((transport) => transport(${fetchArgs}))(() => {});`,
+    `((transport) => { transport = () => {}; transport(${fetchArgs}); })(window.fetch);`,
+    `(function* (transport) { transport(${fetchArgs}); })(window.fetch);`,
+  ]) expectNativeTransport(source, 'fetch', { network: 0, destinations: [] });
+  expectNativeTransport(`((args) => { args[1] = {body: 'ready'}; fetch.apply(window, args); })([${fetchArgs}]);`,
+    'fetch', { destinations: [] });
+  expectNativeTransport(`((args) => { ((alias) => { alias[1] = {body: 'ready'}; })(args);
+    fetch.apply(window, args); })([${fetchArgs}]);`, 'fetch', { destinations: [] });
+  expectNativeTransport(`((init) => { ((alias) => { alias.body = 'ready'; })(init);
+    fetch(${url}, init); })({method: 'POST', body: ${fixtureValue}});`, 'fetch', { destinations: [] });
+
+  const beaconArgs = `${url}, ${fixtureValue}`;
+  expectNativeTransport(`((nav) => nav.sendBeacon(${beaconArgs}))(navigator);`, 'sendBeacon');
+  expectNativeTransport(`((nav) => { nav.sendBeacon(${beaconArgs}); nav = {sendBeacon() {}}; nav.sendBeacon(${beaconArgs}); })(navigator);`,
+    'sendBeacon');
+  expectNativeTransport(`((nav) => nav.sendBeacon(${beaconArgs}))({sendBeacon() {}});`, 'sendBeacon',
+    { network: 0, destinations: [] });
+});
+
+test('native call pairs: a fetch alias captured before reassignment keeps its callable identity', () => {
+  const url = JSON.stringify(reportURL);
+  const args = `${url}, {method: 'POST', body: ${fixtureValue}}`;
+  for (const slot of ['fetch', 'window.fetch']) {
+    expectNativeTransport(`const before = ${slot}; ${slot} = () => {}; before(${args}); ${slot}(${args});`, 'fetch');
+    expectNativeTransport(`${slot} = () => {}; const after = ${slot}; after(${args});`, 'fetch',
+      { network: 0, destinations: [] });
+  }
+  expectNativeTransport(`const before = fetch; window.fetch = () => {}; before(${args}); fetch(${args});`, 'fetch');
+  expectNativeTransport(`let local = fetch; local(${args}); local = () => {}; local(${args});`, 'fetch');
+  expectNativeTransport(`const before = fetch; fetch = () => {}; fetch = before; fetch(${args});`, 'fetch');
+  expectNativeTransport(`const replacement = (window.fetch = () => {}); fetch(${args});`, 'fetch',
+    { network: 0, destinations: [] });
+  expectNativeTransport(`void (fetch = () => {}); fetch(${args});`, 'fetch', { network: 0, destinations: [] });
+  expectNativeTransport(`flag &&= (fetch = () => {}); fetch(${args});`, 'fetch');
+  expectNativeTransport(`function local(fetch) { fetch = () => {}; fetch(${args}); } window.fetch(${args});`, 'fetch');
+});
+
+test('native call pairs: a Beacon alias captured before method replacement keeps its navigator', () => {
+  const args = `${JSON.stringify(reportURL)}, ${fixtureValue}`;
+  expectNativeTransport(`const nav = navigator; const before = nav.sendBeacon;
+    nav.sendBeacon = () => {}; before.call(nav, ${args}); navigator.sendBeacon(${args});`, 'sendBeacon');
+  expectNativeTransport(`const nav = navigator; navigator.sendBeacon = () => {};
+    const after = nav.sendBeacon; after.call(nav, ${args}); nav.sendBeacon(${args});`, 'sendBeacon',
+    { network: 0, destinations: [] });
+});
+
 const xhrFixture = 'let xhr = new XMLHttpRequest();';
 const alternateReportURL = 'https://other.example.test/report';
 const openFixture = (receiver = 'xhr', method = 'POST', destination = JSON.stringify(reportURL)) =>
