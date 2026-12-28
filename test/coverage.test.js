@@ -1094,6 +1094,68 @@ test('DOM insertion coverage follows first and last element children through cha
   assert.equal(report.verdict.confidence, 'medium');
 });
 
+test('DOM insertion coverage follows sibling and chained parentElement lookups', () => {
+  const report = analyze(`
+    const script = document.createElement('script');
+    script.src = './next.js';
+    const anchor = document.querySelector('main');
+    anchor.nextElementSibling.append(script);
+
+    const frame = document.createElement('iframe');
+    frame.srcdoc = '<script src="./parent.js"></script>';
+    anchor.parentElement.children.item(0).previousElementSibling.after(frame);
+
+    const child = document.createElement('script');
+    const root = document.body.parentElement;
+    child.src = './superseded.js';
+    root.nextElementSibling.append(child);
+    child.src = './root-child.js';
+    root.append(child);
+  `);
+  assert.deepEqual(report.input.externalScripts, ['./next.js', './parent.js', './root-child.js']);
+});
+
+test('DOM relative lookups reject absent relatives and insertion beside the document root', () => {
+  const frame = JSON.stringify('<iframe srcdoc="&lt;script src=&quot;./frame.js&quot;&gt;&lt;/script&gt;"></iframe>');
+  const deepLookup = 'document.body' + '.nextElementSibling'.repeat(17);
+  const report = analyze(`
+    const script = document.createElement('script');
+    script.src = './unused.js';
+    const root = document.head.parentElement;
+    root.before(script);
+    root.insertAdjacentElement('afterend', script);
+    document.documentElement.children.item(0).parentElement.after(script);
+    document.querySelector('html').after(script);
+    document.querySelector('body').parentElement.before(script);
+    document.querySelectorAll('html').item(0).parentElement.append(script);
+    document.documentElement.parentElement.append(script);
+    root.nextElementSibling.append(script);
+    root.previousElementSibling.after(script);
+    ${deepLookup}.append(script);
+    const detached = document.createElement('div');
+    detached.nextElementSibling.append(script);
+    function shadow(document) { document.body.parentElement.append(script); }
+
+    document.body.parentElement.outerHTML = ${frame};
+    root.insertAdjacentHTML('afterend', ${frame});
+    document.body.nextElementSibling.innerHTML = ${frame};
+  `);
+  assert.deepEqual(report.input.externalScripts, []);
+  assert.equal(report.verdict.confidence, 'high');
+});
+
+test('a root-shaped selector on an unrecognized receiver preserves a possible DOM handoff', () => {
+  const report = analyze(`
+    const local = { querySelector() { return document.head; } };
+    const script = document.createElement('script');
+    script.src = './early.js';
+    local.querySelector('html').append(script);
+    script.src = './late.js';
+    document.head.append(script);
+  `);
+  assert.deepEqual(report.input.externalScripts, ['./early.js', './late.js']);
+});
+
 test('DOM property lookups require bounded document-backed element and collection paths', () => {
   const deepLookup = 'document.body' + '.firstElementChild'.repeat(17);
   const report = analyze(`

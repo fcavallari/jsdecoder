@@ -436,6 +436,25 @@ test('CLI reports unresolved SVG and iframe coverage through DOM property lookup
   assert.ok(report.coverage.reasons.includes('unresolved_iframe_srcdoc'));
 });
 
+test('CLI reports unresolved SVG scripts and srcdoc through relative DOM lookups', () => {
+  const source = `const script = document.createElementNS('http://www.w3.org/2000/svg', 'script');
+    script.setAttribute('href', runtimePath);
+    document.querySelector('svg').previousElementSibling.after(script);
+    const frame = document.createElement('iframe');
+    frame.srcdoc = runtimeMarkup;
+    document.querySelector('main').parentElement.children[0].append(frame);`;
+  const result = invoke(['analyze', '-', '--json'], source);
+  assert.equal(result.status, 0, result.stderr);
+  const report = JSON.parse(result.stdout);
+  assert.deepEqual(report.input.externalScripts, []);
+  assert.equal(report.input.unresolvedDOMScripts, true);
+  assert.equal(report.input.unresolvedIframeSrcdoc, true);
+  assert.equal(report.verdict.confidence, 'medium');
+  assert.equal(report.coverage.state, 'partial');
+  assert.ok(report.coverage.reasons.includes('unresolved_dom_script'));
+  assert.ok(report.coverage.reasons.includes('unresolved_iframe_srcdoc'));
+});
+
 test('CLI reports an unknown DOM script destination inserted via a literal spread', () => {
   const source = `const script = document.createElement('script');
     script.src = runtimePath;
