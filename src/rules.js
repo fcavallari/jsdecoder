@@ -1,3 +1,4 @@
+import { decodeLiteralArrayEval } from './literal-array-eval.js';
 import { isPrimitive, UNKNOWN } from './fold.js';
 import { ancestor } from 'acorn-walk';
 import { bindingKeys, patternIdentifiers } from './scope.js';
@@ -972,11 +973,16 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
       (stringExpression(node.left) || stringExpression(node.right));
   }
 
+  const literalArrayEval = decodeLiteralArrayEval(ast, evaluator);
+
   /** Which execution sink a call is, with the code it runs when that code is readable. */
   function sinkOf(node) {
     if (node?.type !== 'CallExpression' && node?.type !== 'NewExpression') return undefined;
     const target = sinkName(node.callee);
-    if (target === 'eval' && node.type === 'CallExpression') return { via: 'eval', code: evaluator.string(node.arguments[0]) };
+    if (target === 'eval' && node.type === 'CallExpression') {
+      const literalArrayCode = literalArrayEval?.node === node ? literalArrayEval.code : undefined;
+      return { via: 'eval', code: evaluator.string(node.arguments[0]) ?? literalArrayCode };
+    }
     if (target === 'Function') return { via: 'Function', code: node.arguments.length ? evaluator.string(node.arguments.at(-1)) : undefined };
     if ((target === 'setTimeout' || target === 'setInterval') && node.type === 'CallExpression') {
       const code = node.arguments[0];
