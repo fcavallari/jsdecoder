@@ -270,6 +270,9 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
   };
   const scriptCreation = (node, ancestors) => creationTag(node, ancestors) === 'script';
   const domElements = new Map();
+  const fragmentDeclarations = new Map();
+  const domFragments = new Map();
+  const fragmentByChild = new WeakMap();
   const removeSourceByName = Symbol('removeSourceByName');
   const directIifeBindings = new Map();
   const iifesUsingArguments = new WeakSet();
@@ -305,6 +308,8 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
     if (ancestors.at(-2)?.type === 'ExpressionStatement' && ['Program', 'BlockStatement'].includes(block?.type)) return block;
     return undefined;
   };
+  const fragmentIdentity = (node) => domFragments.size
+    ? domFragments.get(definitionMatching(node, (target) => domFragments.has(target))) : undefined;
   /** The block, or else the innermost sequence, in which an expression runs whatever the conditions around it are. */
   const alwaysRunsIn = (ancestors) => {
     let sequence;
@@ -669,21 +674,100 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
     }
     return undefined;
   };
+  const detachFragmentChild = (element) => {
+    fragmentByChild.get(element)?.children.delete(element);
+    fragmentByChild.delete(element);
+  };
+  const clearFragment = (fragment, site, event) => {
+    for (const element of fragment.children) {
+      fragmentByChild.delete(element);
+      if (event) elementRecord(element)[event].push(site);
+    }
+    fragment.children.clear();
+  };
+  const escapeFragment = (fragment, site) => {
+    fragment.escaped = true;
+    if (site.block !== fragment.block) fragment.uncertainOrder = true;
+    clearFragment(fragment, site, 'handoffs');
+  };
+  const recordFragmentTextWrite = (target, key, node, ancestors) => {
+    if (target.type !== 'MemberExpression' || (key !== 'textContent' && key !== undefined)) return;
+    const fragment = fragmentIdentity(target.object);
+    if (!fragment) return;
+    const block = statementBlock(ancestors);
+    if (key === 'textContent' && node.operator === '=' && block === fragment.block) clearFragment(fragment);
+    else escapeFragment(fragment, { start: node.start, block });
+  };
+  const recordFragmentMutation = (fragment, method, args, site, ancestors) => {
+    if (fragment.escaped || site.block !== fragment.block) return false;
+    if (method === 'removeChild') {
+      const element = elementIdentity(args[0], undefined, ancestors);
+      if (element && fragmentByChild.get(element) === fragment) {
+        detachFragmentChild(element);
+        return true;
+      }
+      return false;
+    }
+    if (!['append', 'prepend', 'appendChild', 'replaceChildren'].includes(method)) return false;
+    const children = [];
+    for (const argument of method === 'appendChild' ? args.slice(0, 1) : args) {
+      const element = elementIdentity(argument, undefined, ancestors);
+      if (element && elementRecord(element).creationBlock === site.block) children.push(element);
+      else if (!element && definitionMatching(argument, (candidate) => Boolean(coverageElementTag(candidate)))) continue;
+      else if (method === 'appendChild' || (argument && !isPrimitive(evaluator.value(argument)))) return false;
+    }
+    if (method === 'replaceChildren') clearFragment(fragment);
+    for (const child of children) {
+      detachFragmentChild(child);
+      fragment.children.add(child);
+      fragmentByChild.set(child, fragment);
+    }
+    return true;
+  };
   const recordElementArguments = (node, method, args, ancestors) => {
+    const receiver = node.callee.object;
+    const site = { start: node.start, end: node.end, block: statementBlock(ancestors) };
+    const fragmentReceiver = fragmentIdentity(receiver);
+    if (fragmentReceiver) {
+      if (recordFragmentMutation(fragmentReceiver, method, args, site, ancestors)) return;
+      escapeFragment(fragmentReceiver, site);
+    }
+    if (domFragments.size && ['remove', 'before', 'after', 'replaceWith'].includes(method)) {
+      const element = elementIdentity(receiver, undefined, ancestors);
+      const parent = element && fragmentByChild.get(element);
+      if (element) (elementRecord(element).fragmentStructuralBlocks ??= new Set()).add(site.block);
+      if (parent && method === 'remove' && site.block === parent.block) detachFragmentChild(element);
+      else if (parent) escapeFragment(parent, site);
+    }
     // An empty list is a known call that cannot insert a script. Unknown calls may hand it off.
     const inserted = insertionArguments(node, method, args);
+    let dynamicSpread;
     for (const argument of inserted ?? args) {
       if (!argument || (!inserted && argument.type !== 'Identifier')) continue;
+      const fragment = fragmentIdentity(argument);
+      if (fragment) {
+        if (method === 'insertAdjacentElement' && inserted) continue;
+        const target = inserted && insertionElement(receiver);
+        dynamicSpread ??= args.some((arg) => arg?.type === 'SpreadElement');
+        if (target && !(target === 'root' && method === 'replaceWith') &&
+            site.block === fragment.block && !fragment.escaped && !dynamicSpread) {
+          // Inserting a fragment moves its children to the destination and leaves it empty.
+          clearFragment(fragment, { ...site, inCreationBlock: true, fragment }, 'insertions');
+        } else escapeFragment(fragment, site);
+        continue;
+      }
       const element = elementIdentity(argument, undefined, ancestors);
       if (element) {
         const record = elementRecord(element);
-        const site = { start: node.start, block: statementBlock(ancestors) };
+        const parent = fragmentByChild.get(element);
+        if (parent && inserted && site.block === parent.block) detachFragmentChild(element);
+        else if (parent) escapeFragment(parent, site);
+        const elementSite = { ...site };
         if (inserted && record.creationBlock) {
           const creationIndex = ancestors.lastIndexOf(record.creationBlock);
-          site.inCreationBlock = creationIndex >= 0 && !ancestors.slice(creationIndex + 1).some(isFunction);
-          site.end = node.end;
+          elementSite.inCreationBlock = creationIndex >= 0 && !ancestors.slice(creationIndex + 1).some(isFunction);
         }
-        (inserted ? record.insertions : record.handoffs).push(site);
+        (inserted ? record.insertions : record.handoffs).push(elementSite);
       }
     }
   };
@@ -927,6 +1011,8 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
       bind(scopeOf(ancestors.slice(0, -2), declaration.kind !== 'var'), node.id,
         { websocket: isNewBrowser(node.init, 'WebSocket'), document: isDocument, get script() { return scriptCreation(node.init, chain); } });
       const block = ancestors.at(-3);
+      if (node.init?.type === 'CallExpression' && property(node.init.callee) === 'createDocumentFragment' &&
+          ['Program', 'BlockStatement'].includes(block?.type)) fragmentDeclarations.set(node.init, block);
       if (!node.init && node.id.type === 'Identifier' && ['Program', 'BlockStatement'].includes(block?.type)) {
         lateScriptDeclarations.set(bindingKey(node.id), { block, end: node.end });
       }
@@ -990,6 +1076,10 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
       },
     });
   }
+  // Register fragments before reading operations, including uses in earlier function declarations.
+  for (const [creation, block] of fragmentDeclarations) {
+    if (documentObject(creation.callee.object)) domFragments.set(creation, { block, children: new Set(), escaped: false });
+  }
 
   const recordSink = (node) => {
     const sink = sinkOf(node);
@@ -1010,6 +1100,33 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
       stats.identifiers.add(node.name);
       if (/^_0x[0-9a-f]{2,}$/i.test(node.name)) stats.hexIdentifiers.add(node.name);
       if (MINER.test(node.name)) add('crypto-mining', node);
+    },
+    VariableDeclarator(node, _state, ancestors) {
+      const fragment = fragmentIdentity(node.init);
+      if (fragment && (node.id.type !== 'Identifier' || evaluator.bindingDefinitionCount(node.id) !== 1)) {
+        escapeFragment(fragment, { start: node.start, block: statementBlock(ancestors) });
+      }
+    },
+    Property(node, _state, ancestors) {
+      const fragment = fragmentIdentity(node.value);
+      if (fragment) escapeFragment(fragment, { start: node.start, block: statementBlock(ancestors) });
+    },
+    ArrayExpression(node, _state, ancestors) {
+      if (!domFragments.size) return;
+      // Only nested literal spreads that flow straight into a call are handled by argument expansion.
+      for (let index = ancestors.length - 2; ancestors[index]?.type === 'SpreadElement'; index -= 2) {
+        const consumer = ancestors[index - 1]?.type;
+        if (consumer === 'CallExpression' || consumer === 'NewExpression') return;
+        if (consumer !== 'ArrayExpression') break;
+      }
+      for (const item of node.elements) {
+        const fragment = fragmentIdentity(item);
+        if (fragment) escapeFragment(fragment, { start: node.start, block: statementBlock(ancestors) });
+      }
+    },
+    ReturnStatement(node, _state, ancestors) {
+      const fragment = fragmentIdentity(node.argument);
+      if (fragment) escapeFragment(fragment, { start: node.start, block: statementBlock(ancestors) });
     },
     NewExpression(node, _state, ancestors) {
       if (isNewBrowser(node, 'WebSocket')) add('websocket', node);
@@ -1236,6 +1353,9 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
     },
     AssignmentExpression(node, _state, ancestors) {
       const key = property(node.left);
+      const assignedFragment = fragmentIdentity(node.right);
+      if (assignedFragment) escapeFragment(assignedFragment, { start: node.start, block: statementBlock(ancestors) });
+      recordFragmentTextWrite(node.left, key, node, ancestors);
       if (key === 'text' || key === 'textContent') recordInlineScriptText(node.left.object, node, key, ancestors);
       if (key === 'src' || key === 'srcdoc') {
         if (key === 'src' || ['=', '+=', '||=', '&&=', '??='].includes(node.operator)) {
@@ -1264,6 +1384,7 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
     UpdateExpression(node, _state, ancestors) {
       if (node.argument.type !== 'MemberExpression') return;
       const key = property(node.argument);
+      recordFragmentTextWrite(node.argument, key, node, ancestors);
       if (key === 'text' || key === 'textContent') recordInlineScriptText(node.argument.object, node, key, ancestors);
       if (key === undefined || key === 'type') recordElementProperty(node.argument.object, key, undefined, node, ancestors);
       else if (key === 'src') markUncertainSource(node.argument.object, 'script', ancestors);
@@ -1272,6 +1393,20 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
   });
 
   for (const [element, record] of domElements) {
+    if (domFragments.size) {
+      const structuralBlocks = record.fragmentStructuralBlocks;
+      const outsideCreationBlock = ({ block }) => block !== record.creationBlock;
+      const externalChildUse = record.handoffs.some(outsideCreationBlock) || record.insertions.some(outsideCreationBlock);
+      record.insertions = record.insertions.filter((site) => {
+        const { fragment } = site;
+        if (!fragment) return true;
+        const sameBlock = !structuralBlocks?.size || (structuralBlocks.size === 1 && structuralBlocks.has(fragment.block));
+        if (sameBlock && !externalChildUse && !fragment.uncertainOrder) return true;
+        // An out-of-block use can invalidate a transfer seen earlier in source order.
+        record.handoffs.push(site);
+        return false;
+      });
+    }
     const { insertions, sources, types, handoffs, creationBlock, competingSourceName, sourceOrderUncertain } = record;
     if (!insertions.length || (!sources.length && !record.texts?.length)) continue;
     const tag = coverageElementTag(element);
