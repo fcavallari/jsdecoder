@@ -1,7 +1,7 @@
 import '@fontsource/figtree/latin-400.css';
 import '@fontsource/figtree/latin-600.css';
 import './style.css';
-import { defang } from '../src/indicators.js';
+import { defangedReport, originLabel, reportIndicatorGroups } from '../src/report-view.js';
 import { RULES } from '../src/rules.js';
 import { startAnalysisRun, startSandboxRun, startFormatRun, editorFormatter, referrerOption, watchSandboxSettings } from './runs.js';
 import backdoor from './samples/websocket-backdoor.txt?raw';
@@ -72,12 +72,6 @@ function sandboxVariables() {
 }
 
 const SEVERITY_ORDER = ['critical', 'high', 'medium', 'low'];
-const INDICATOR_GROUPS = [
-  ['urls', 'URLs'],
-  ['websocketUrls', 'WebSocket endpoints'],
-  ['domains', 'Domains'],
-  ['ipAddresses', 'IPv4 addresses'],
-];
 const CONFIDENCE = {
   high: 'The analyzer could read this code.',
   medium: 'Part of this code was not evaluated.',
@@ -99,7 +93,6 @@ function el(tag, className, text) {
 const plural = (count, word) => `${count} ${word}${count === 1 ? '' : 's'}`;
 const formatBytes = (bytes) => bytes < 1024 ? `${plural(bytes, 'byte')}` : `${(bytes / 1024).toFixed(1)} KiB`;
 const empty = (text) => el('p', 'empty', text);
-const shown = (value) => ($('#defang').checked ? defang(value) : value);
 
 function say(text, state) {
   status.textContent = text;
@@ -188,39 +181,35 @@ findings.addEventListener('click', (event) => {
   button.setAttribute('aria-expanded', String(!wasOpen));
 });
 
+function renderOrigins(origins) {
+  if (origins.length === 1) return el('p', 'empty', originLabel(origins[0]));
+  const details = el('details');
+  const list = el('ul');
+  for (const origin of origins) list.append(el('li', 'empty', originLabel(origin)));
+  details.append(el('summary', '', plural(origins.length, 'origin')), list);
+  return details;
+}
+
 function renderIndicators(report) {
-  let total = 0;
-  const groups = INDICATOR_GROUPS.map(([key, label]) => {
-    const values = report.indicators[key] ?? [];
-    total += values.length;
+  const entries = reportIndicatorGroups(report, $('#defang').checked);
+  const groups = entries.map(({ label, items }) => {
     const group = el('div', 'group');
     const head = el('h3');
-    head.append(label, el('span', 'num', String(values.length)));
+    head.append(label, el('span', 'num', String(items.length)));
     group.append(head);
-    if (values.length) {
+    if (items.length) {
       const list = el('ul');
-      list.append(...values.map((value) => {
+      for (const { value, origins } of items) {
         const item = el('li');
-        item.append(el('code', '', shown(value)));
-        return item;
-      }));
+        item.append(el('code', '', value));
+        if (origins?.length) item.append(renderOrigins(origins));
+        list.append(item);
+      }
       group.append(list);
     }
     return group;
   });
-  if (report.input.externalScripts.length) {
-    const group = el('div', 'group');
-    const head = el('h3');
-    head.append('Scripts outside the analysis', el('span', 'num', String(report.input.externalScripts.length)));
-    const list = el('ul');
-    for (const value of report.input.externalScripts) {
-      const item = el('li');
-      item.append(el('code', '', shown(value)));
-      list.append(item);
-    }
-    group.append(head, list);
-    groups.push(group);
-  }
+  const total = entries.reduce((count, { items }) => count + items.length, 0);
   indicators.replaceChildren(...groups);
   $('#indicators-count').textContent = String(total);
   $('#indicator-tools').hidden = total === 0;
@@ -255,9 +244,12 @@ function renderReadable(report) {
   }
   for (const layer of layers) {
     const block = el('div', 'layer');
-    block.append(el('h3', '', layer.via.startsWith('emulated ')
-      ? `Seen in the sandbox: ${layer.via.slice(9)}`
-      : `Code passed to ${layer.via} on line ${layer.line}`));
+    const origins = layer.origins?.length ? layer.origins : [layer];
+    const [first] = origins;
+    const heading = origins.length > 1 ? `Decoded layer ${layer.id}` : first.via.startsWith('emulated ')
+      ? `Seen in the sandbox: ${first.via.slice(9)}` : originLabel(first);
+    block.append(el('h3', '', heading));
+    if (origins.length > 1) block.append(renderOrigins(origins));
     block.append(el('pre', '', layer.code));
     blocks.push(block);
   }
@@ -499,10 +491,8 @@ async function copy(text, done) {
 }
 
 function indicatorRows() {
-  const rows = [];
-  for (const [key, label] of INDICATOR_GROUPS) for (const value of current.indicators[key]) rows.push([label, shown(value)]);
-  for (const value of current.input.externalScripts) rows.push(['Scripts outside the analysis', shown(value)]);
-  return rows;
+  return reportIndicatorGroups(current, $('#defang').checked)
+    .flatMap(({ label, items }) => items.map(({ value }) => [label, value]));
 }
 
 // A shared link carries the source in the fragment, which browsers never send to a server.
@@ -595,7 +585,8 @@ $('#copy-readable').addEventListener('click', () => {
     'Readable source copied');
 });
 $('#download-report').addEventListener('click', () => {
-  download('jsdecoder-report.json', 'application/json', JSON.stringify(current, null, 2));
+  const report = $('#defang').checked ? defangedReport(current) : current;
+  download('jsdecoder-report.json', 'application/json', JSON.stringify(report, null, 2));
 });
 $('#share-report').addEventListener('click', async () => {
   if (!('CompressionStream' in window)) { say('This browser cannot build share links', 'error'); return; }

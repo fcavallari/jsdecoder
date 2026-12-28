@@ -132,14 +132,17 @@ export function extractScripts(text, depth = 0) {
     // In a link the line breaks would be dropped; in a bookmarklet copied out over several lines they belong.
     const joined = percentDecode(raw.replace(/[\t\n\r]/g, ''));
     const chunks = joined === code ? [chunk] : [{ ...chunk, pair: 'url' }, { ...chunk, code: joined, exact: false, pair: 'url' }];
-    return { kind: 'javascript-url', chunks, externalScripts: [] };
+    return { kind: 'javascript-url', chunks, externalScripts: [], externalScriptReferences: [] };
   }
   return extractHtmlScripts(text, depth);
 }
 
 export function extractGeneratedMarkup(text, mode = 'written') {
-  const { externalScripts, chunks, incompleteGeneratedHTML } = extractHtmlScripts(text, 0, mode);
-  return { externalScripts, scripts: chunks.map(({ code, mode }) => ({ code, mode })), incomplete: incompleteGeneratedHTML };
+  const { externalScripts, externalScriptReferences, chunks, incompleteGeneratedHTML } = extractHtmlScripts(text, 0, mode);
+  return {
+    externalScripts, externalScriptReferences,
+    scripts: chunks.map(({ code, mode }) => ({ code, mode })), incomplete: incompleteGeneratedHTML,
+  };
 }
 
 function extractHtmlScripts(text, depth, mode = 'page', activeGeneratedMarkup = true) {
@@ -153,11 +156,17 @@ function extractHtmlScripts(text, depth, mode = 'page', activeGeneratedMarkup = 
   if (mode !== 'page' && !mixed) return page;
   const other = scan(text, depth, false, mode, false);
   const merged = (key, name) => [...new Map([...page[name], ...other[name]].map((item) => [key(item), item])).values()].sort((a, b) => a.base - b.base);
+  const referenceKey = ({ specifier, via, start, end, site }) => JSON.stringify([specifier, via, start, end, site]);
+  const known = new Set(page.externalScriptReferences.map(referenceKey));
   return {
     kind: 'html',
     // Only the primary reading can establish which generated inline scripts are active.
     chunks: mode === 'page' ? merged((chunk) => `${chunk.base}:${chunk.end}:${chunk.label}:${chunk.code}`, 'chunks') : page.chunks,
     externalScripts: [...new Set([...page.externalScripts, ...other.externalScripts])],
+    externalScriptReferences: [
+      ...page.externalScriptReferences,
+      ...other.externalScriptReferences.filter((ref) => !known.has(referenceKey(ref))).map((ref) => ({ ...ref, approximate: true })),
+    ],
     elements: merged((element) => `${element.base}:${element.kind}:${element.url}`, 'elements'),
     tags: Math.max(page.tags, other.tags),
     ambiguous: mixed || page.ambiguous || other.ambiguous,
@@ -169,6 +178,7 @@ function extractHtmlScripts(text, depth, mode = 'page', activeGeneratedMarkup = 
 function scan(text, depth, clip, mode, activeGeneratedMarkup) {
   const chunks = [];
   const externalScripts = [];
+  const externalScriptReferences = [];
   // Markup that acts without any script: a meta refresh to another site, a remote frame kept out of sight.
   const elements = [];
   let tags = 0;
@@ -315,8 +325,9 @@ function scan(text, depth, clip, mode, activeGeneratedMarkup) {
         }
       }
     }
+    const attribute = (wanted) => attributes.find((item) => item.name === wanted);
     const value = (wanted) => {
-      const found = attributes.find((item) => item.name === wanted);
+      const found = attribute(wanted);
       return found ? decodeEntities(found.raw, fragment) : undefined;
     };
     tags++;
@@ -349,7 +360,15 @@ function scan(text, depth, clip, mode, activeGeneratedMarkup) {
       }
       if (page.ambiguous) ambiguous = true;
       if (page.incompleteGeneratedHTML) incompleteGeneratedHTML = true;
-      if (collectExternal) externalScripts.push(...page.externalScripts);
+      if (collectExternal) {
+        for (const target of page.externalScripts) externalScripts.push(target);
+        for (const { start, end, site, ...reference } of page.externalScriptReferences) {
+          externalScriptReferences.push({
+            ...reference, start: inner.base, end: inner.base + inner.raw.length, approximate: true,
+            site: [start, end, ...(site ?? [])],
+          });
+        }
+      }
       for (const element of page.elements ?? []) elements.push({ ...element, base: open, end: at });
     }
     if (textToEnd) break;
@@ -370,20 +389,27 @@ function scan(text, depth, clip, mode, activeGeneratedMarkup) {
     if (tagName !== 'script') continue;
     const type = value('type') ?? '';
     const isJavaScript = isJavaScriptType(type);
-    const svgSource = foreign.at(-1) === 'svg' ? value('href') ?? value('xlink:href') : undefined;
-    const src = svgSource ?? value('src');
+    const svgSource = foreign.at(-1) === 'svg' ? attribute('href') ?? attribute('xlink:href') : undefined;
+    const source = svgSource ?? attribute('src');
+    const src = source ? decodeEntities(source.raw, fragment) : undefined;
     const module = type.toLowerCase() === 'module';
     const activeGeneratedScript = activeGeneratedContext && (!fragment || depth > 0) &&
       isJavaScript && (module || type.trim().toLowerCase() !== 'module');
     if (activeGeneratedScript && !completeTag) incompleteGeneratedHTML = true;
     const external = collectExternal && src?.trim() && isJavaScript;
-    if (!fragment && external) externalScripts.push(src);
+    const recordExternal = () => {
+      externalScripts.push(src);
+      externalScriptReferences.push({
+        specifier: src, via: `script ${source.name}`, start: source.base, end: source.base + source.raw.length,
+      });
+    };
+    if (!fragment && external) recordExternal();
     const foreignSelfClosing = selfClosing && foreign.length;
     if (foreignSelfClosing) {
       // In an SVG this script has no body; elsewhere the slash means nothing. Each reading takes one.
       clipped = true;
       if (!clip || fragment) {
-        if (fragment && depth > 0 && external) externalScripts.push(src);
+        if (fragment && depth > 0 && external) recordExternal();
         continue;
       }
     }
@@ -399,7 +425,7 @@ function scan(text, depth, clip, mode, activeGeneratedMarkup) {
     end = within(end);
     // Direct fragment scripts are inert. A nested srcdoc runs complete external script elements.
     const completeScript = generated && !endless && end < limit && tagEnd(end)?.index < limit;
-    if (fragment && depth > 0 && external && completeScript) externalScripts.push(src);
+    if (fragment && depth > 0 && external && completeScript) recordExternal();
     const body = text.slice(at, end);
     if (activeGeneratedScript && !completeScript) incompleteGeneratedHTML = true;
     if (activeGeneratedScript && completeTag && completeScript && src === undefined && body.trim()) {
@@ -417,5 +443,8 @@ function scan(text, depth, clip, mode, activeGeneratedMarkup) {
   }
 
   chunks.sort((a, b) => a.base - b.base);
-  return { kind: 'html', chunks, externalScripts, elements, tags, clipped, ambiguous, incompleteGeneratedHTML };
+  return {
+    kind: 'html', chunks, externalScripts,
+    externalScriptReferences, elements, tags, clipped, ambiguous, incompleteGeneratedHTML,
+  };
 }

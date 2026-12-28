@@ -59,4 +59,31 @@ export function addFinding(report, finding) {
   report.findings.push(copyJsonValue(finding, 'finding'));
   return report;
 }
+
+const INPUT_COVERAGE_REASONS = [
+  ['unresolvedDynamicImports', 'unresolved_dynamic_import'],
+  ['unresolvedImportScripts', 'unresolved_import_scripts'],
+  ['unresolvedWorkerScripts', 'unresolved_worker_script'],
+  ['unresolvedWorkletModules', 'unresolved_worklet_module'],
+  ['unresolvedDOMScripts', 'unresolved_dom_script'],
+  ['unresolvedDOMInlineScripts', 'unresolved_dom_inline_script'],
+  ['unresolvedIframeSrcdoc', 'unresolved_iframe_srcdoc'],
+  ['unresolvedDocumentWrite', 'unresolved_document_write'],
+  ['incompleteGeneratedHTML', 'incomplete_generated_html'],
+  ['externalScriptsTruncated', 'external_script_limit'],
+  ['externalScriptOriginsTruncated', 'external_script_origin_limit'],
+];
+
+export function analysisCoverage(report, extraReasons = []) {
+  const { input, metadata, verdict } = report;
+  const reasons = new Set();
+  if (metadata.parsed !== true) reasons.add('parse_incomplete');
+  if (input.unwrapped?.cutAtStart || input.unwrapped?.cutAtEnd) reasons.add('fragment');
+  if (input.externalScripts.length || input.externalScriptsTruncated) reasons.add('external_scripts_not_analyzed');
+  for (const [field, reason] of INPUT_COVERAGE_REASONS) if (input[field]) reasons.add(reason);
+  for (const reason of extraReasons) if (reason !== 'limited_confidence') reasons.add(reason);
+  if (verdict.confidence !== 'high') reasons.add('limited_confidence');
+  return { state: reasons.size ? 'partial' : 'parsed', reasons: [...reasons], observedBytes: metadata.sourceBytes };
+}
+
 import { utf8ByteLength } from './bytes.js';

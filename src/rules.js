@@ -153,7 +153,7 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
   const { property, globalObject, browserObject, documentObject, isLocationCall, isLocationWrite, clipboardObject, isClipboardRead, isCall, isNew, isNewBrowser, stringPieces, documentAliases } = helpers;
   const found = new Map();
   const layers = [];
-  const externalScriptTargets = new Set();
+  const externalScriptReferences = [];
   let unresolvedDynamicImports = false;
   let unresolvedImportScripts = false;
   let unresolvedWorkerScripts = false;
@@ -213,18 +213,18 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
     if (!resolvedURLs.has(url)) resolvedURLs.set(url, resolveURLSpecifier(url));
     return resolvedURLs.get(url);
   };
-  const recordExternalScript = (expression) => {
-    const target = scriptSpecifier(expression);
-    if (target !== undefined) externalScriptTargets.add(target);
-    return target;
+  const recordExternalScript = (expression, node, via) => {
+    const specifier = scriptSpecifier(expression);
+    if (specifier !== undefined) externalScriptReferences.push({ specifier, via, node });
+    return specifier;
   };
-  const recordWorkerScript = (args) => {
-    if (args.length && recordExternalScript(args[0]) === undefined) unresolvedWorkerScripts = true;
+  const recordWorkerScript = (args, node, via) => {
+    if (args.length && recordExternalScript(args[0], node, via) === undefined) unresolvedWorkerScripts = true;
   };
-  const recordDOMScript = (expression) => {
-    const target = scriptSpecifier(expression);
-    if (target === undefined) unresolvedDOMScripts = true;
-    else if (target) externalScriptTargets.add(target);
+  const recordDOMScript = ({ value, node }, via) => {
+    const specifier = scriptSpecifier(value);
+    if (specifier === undefined) unresolvedDOMScripts = true;
+    else if (specifier) externalScriptReferences.push({ specifier, via, node });
   };
   const stats = { calls: 0, opaqueCalls: 0, tableCalls: 0, unreadDynamicCode: false, identifiers: new Set(), hexIdentifiers: new Set() };
   const bindings = new WeakMap();
@@ -372,10 +372,10 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
     const record = elementRecord(element);
     if (key === undefined) record.sourceOrderUncertain = true;
     // A null AST value represents removal rather than an unreadable source expression.
-    const change = { value, start: node.start, block: statementBlock(ancestors) };
+    const change = { value, node, start: node.start, block: statementBlock(ancestors) };
     if (key === 'srcdoc') {
       const byName = node.type === 'CallExpression' && property(node.callee) === 'setAttribute';
-      record.sources.push({ ...change, node, operator, byName });
+      record.sources.push({ ...change, operator, byName });
     } else if (key === 'src') record.sources.push({ ...change, operator });
     else record.types.push({ ...change, byName: node.type === 'CallExpression' &&
       ['setAttribute', 'removeAttribute', 'toggleAttribute'].includes(property(node.callee)) });
@@ -539,32 +539,32 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
       return;
     }
     record.sources.push({
-      key, namespace, byName: !namespaced, value: setting ? node.arguments[nameIndex + 1] : null,
+      key, namespace, node, byName: !namespaced, value: setting ? node.arguments[nameIndex + 1] : null,
       start: node.start, block: statementBlock(ancestors),
     });
   };
-  const svgSourceValues = (sources, firstInsertion, ordered) => {
+  const effectiveSvgSources = (sources, firstInsertion, ordered) => {
     if (!ordered) {
       const xlinkNames = new Set(sources.filter(({ namespace, value }) => namespace === xlinkNamespace && value).map(({ key }) => key));
-      return sources.filter(({ namespace, key }) => namespace === xlinkNamespace || key === 'href' || xlinkNames.has(key))
-        .map(({ value }) => value);
+      return sources.filter(({ namespace, key }) => namespace === xlinkNamespace || key === 'href' || xlinkNames.has(key));
     }
     const local = new Map();
     let xlink;
     // A present href shadows XLink, including empty and unresolved values.
-    const effectiveValue = () => (local.get('href') ?? xlink)?.value;
-    const values = new Set();
-    for (const { key, namespace, byName, value, start } of sources) {
-      if (start >= firstInsertion) values.add(effectiveValue());
+    const effectiveSource = () => (local.get('href') ?? xlink)?.source;
+    const candidates = new Set();
+    for (const source of sources) {
+      const { key, namespace, byName, value, start } = source;
+      if (start >= firstInsertion) candidates.add(effectiveSource());
       const ordinary = local.get(key);
       // Operations by qualified name select the first matching attribute regardless of namespace.
       if (namespace === xlinkNamespace || (byName && xlink?.key === key && (!ordinary || xlink.start < ordinary.start))) {
-        xlink = value ? { key: xlink?.key ?? key, start: xlink?.start ?? start, value } : undefined;
-      } else if (value) local.set(key, { start: ordinary?.start ?? start, value });
+        xlink = value ? { key: xlink?.key ?? key, start: xlink?.start ?? start, source } : undefined;
+      } else if (value) local.set(key, { start: ordinary?.start ?? start, source });
       else local.delete(key);
     }
-    values.add(effectiveValue());
-    return values;
+    candidates.add(effectiveSource());
+    return candidates;
   };
   const resolveCompoundSourceChanges = (changes, ordered) => {
     // The src getter returns an empty string when the attribute is absent. For a present
@@ -1106,7 +1106,10 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
   const recordMarkupScripts = (parts, length, mode, node, via, scriptsAllowed = true) => {
     const result = options.generatedMarkup?.(parts, length, mode);
     if (!result) return;
-    for (const target of result.externalScripts) externalScriptTargets.add(target);
+    for (const { specifier, via: attribute, start, end, approximate, site } of result.externalScriptReferences ?? []) {
+      const markupSite = { via: attribute, start, end, ...(approximate && { approximate }), ...(site && { path: site }) };
+      externalScriptReferences.push({ specifier, via, node, markupSite });
+    }
     if (scriptsAllowed) {
       for (const script of result.scripts) layers.push({ ...script, node, via });
     } else if (scriptsAllowed === null && result.scripts.length) {
@@ -1309,13 +1312,16 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
       const args = expandLiteralSpreads(node.arguments);
       recordElementArguments(node, undefined, args, ancestors);
       const browserWorker = evaluator.isWorkerConstructor(node.callee);
-      if (browserWorker) recordWorkerScript(args);
+      if (browserWorker) {
+        const via = evaluator.isBrowserGlobal(node.callee, 'SharedWorker') ? 'SharedWorker' : 'Worker';
+        recordWorkerScript(args, node, via);
+      }
       const source = (browserWorker ? args : node.arguments)[0];
       if ((browserWorker || isNew(node, 'Worker') || isNew(node, 'SharedWorker')) && blobUrl(source)) add('blob-code-execution', node);
       if (isNew(node, 'AudioContext') || isNew(node, 'OfflineAudioContext')) fingerprint('audio', node);
     },
     ImportExpression(node) {
-      const target = recordExternalScript(node.source);
+      const target = recordExternalScript(node.source, node, 'import()');
       if (target === undefined) unresolvedDynamicImports = true;
       if (blobUrl(node.source)) add('blob-code-execution', node);
       else if (target !== undefined && /^(https?:)?\/\//i.test(target.trim())) add('remote-import', node);
@@ -1426,10 +1432,10 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
       }
       if (method === 'open' && globalObject(callee.object) && node.arguments.length) targeted(node, ancestors);
       if (method === 'register' && args.length && evaluator.isServiceWorkerContainer(callee.object)) {
-        recordWorkerScript(args);
+        recordWorkerScript(args, node, 'navigator.serviceWorker.register');
       }
       if (method === 'addModule' && args.length && evaluator.isWorklet(callee.object)) {
-        if (recordExternalScript(args[0]) === undefined) unresolvedWorkletModules = true;
+        if (recordExternalScript(args[0], node, 'Worklet.addModule') === undefined) unresolvedWorkletModules = true;
       }
       if (isElementCreationMethod(method)) recordElementCreation(node, ancestors);
       if (['setAttribute', 'removeAttribute', 'setAttributeNS', 'removeAttributeNS'].includes(method)) {
@@ -1493,7 +1499,7 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
       recordElementArguments(node, method, args, ancestors, inlineTextElement);
       if (evaluator.isImportScripts(callee)) {
         for (const argument of args) {
-          if (recordExternalScript(argument) === undefined) unresolvedImportScripts = true;
+          if (recordExternalScript(argument, argument, 'importScripts') === undefined) unresolvedImportScripts = true;
         }
         if (args.some((argument) => blobUrl(argument))) add('blob-code-execution', node);
       }
@@ -1608,7 +1614,10 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
       const ordered = firstInsertion !== undefined && !handoffs.length && !sourceOrderUncertain &&
         !(competingSourceName && sources.some(({ byName }) => byName)) &&
         sources.every(({ block }) => block === creationBlock);
-      for (const value of svgSourceValues(sources, firstInsertion, ordered)) if (value) recordDOMScript(value);
+      for (const source of effectiveSvgSources(sources, firstInsertion, ordered)) {
+        if (!source?.value) continue;
+        recordDOMScript(source, source.key === 'href' && source.namespace !== xlinkNamespace ? 'script.href' : 'script.xlink:href');
+      }
       continue;
     }
     const isIframe = tag === 'iframe';
@@ -1655,7 +1664,7 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
         }
         continue;
       }
-      recordDOMScript(value);
+      recordDOMScript(source, 'script.src');
     }
   }
 
@@ -1681,5 +1690,5 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
     add('checkout-review', paymentNumber, 'Payment field labels and sensitive browser data in one script.');
   }
   const findings = [...found.values()];
-  return { findings, layers, externalScriptTargets, unresolvedDynamicImports, unresolvedImportScripts, unresolvedWorkerScripts, unresolvedWorkletModules, unresolvedDOMScripts, unresolvedDOMInlineScripts, unresolvedIframeSrcdoc, unresolvedDocumentWrite, stats: { unresolvedCode: Boolean(stats.unresolvedCode), unreadDynamicCode: stats.unreadDynamicCode, calls: stats.calls, opaqueCalls: stats.opaqueCalls, tableCalls: stats.tableCalls, identifiers: stats.identifiers.size, hexIdentifiers: stats.hexIdentifiers.size } };
+  return { findings, layers, externalScriptReferences, unresolvedDynamicImports, unresolvedImportScripts, unresolvedWorkerScripts, unresolvedWorkletModules, unresolvedDOMScripts, unresolvedDOMInlineScripts, unresolvedIframeSrcdoc, unresolvedDocumentWrite, stats: { unresolvedCode: Boolean(stats.unresolvedCode), unreadDynamicCode: stats.unreadDynamicCode, calls: stats.calls, opaqueCalls: stats.opaqueCalls, tableCalls: stats.tableCalls, identifiers: stats.identifiers.size, hexIdentifiers: stats.hexIdentifiers.size } };
 }

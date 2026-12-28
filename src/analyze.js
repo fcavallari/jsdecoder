@@ -1,5 +1,5 @@
 import { parseModule, parseProgram, parseScript } from './parse.js';
-import { createReport, addFinding } from './report.js';
+import { createReport, addFinding, analysisCoverage } from './report.js';
 import { validateSource } from './validate.js';
 import { extractIndicators } from './indicators.js';
 import { decodeStaticStrings } from './decode.js';
@@ -17,6 +17,7 @@ const MAX_LAYER_DEPTH = 5;
 const MAX_LAYERS = 40;
 const MAX_LAYER_BYTES = 1024 * 1024;
 const MAX_RESOLVED_SCRIPT_CHARS = 1024 * 1024;
+const MAX_EXTERNAL_SCRIPT_ORIGINS = 1000;
 const MAX_WRITTEN_MARKUP_CHARS = 1024 * 1024;
 const MAX_LAYER_ORIGINS = 1000;
 const MAX_OCCURRENCES = 50;
@@ -255,10 +256,42 @@ export function analyzeSync(given, options = {}, captureDecryptionContext = fals
   // code and actions it observed. All of it is only ever parsed.
   const printedPage = php?.printed.trim() ? extractScripts(php.printed) : undefined;
   const printedScripts = printedPage?.chunks.map((chunk) => ({ code: chunk.code, via: `PHP output, ${chunk.label}` })) ?? [];
-  const externalScripts = new Set([...input.externalScripts, ...(printedPage?.externalScripts ?? [])]);
+  const externalScripts = new Map();
   let remainingScriptChars = MAX_RESOLVED_SCRIPT_CHARS;
+  let externalScriptOrigins = 0;
+  const recordExternalScript = (specifier, origin, key) => {
+    let entry = externalScripts.get(specifier);
+    if (!entry) {
+      if (specifier.length > remainingScriptChars) {
+        totals.externalScriptsTruncated = true;
+        return;
+      }
+      remainingScriptChars -= specifier.length;
+      entry = { origins: [], keys: new Set() };
+      externalScripts.set(specifier, entry);
+    }
+    if (entry.keys.has(key)) return;
+    if (externalScriptOrigins >= MAX_EXTERNAL_SCRIPT_ORIGINS) {
+      totals.externalScriptOriginsTruncated = true;
+      return;
+    }
+    entry.keys.add(key);
+    entry.origins.push(origin);
+    externalScriptOrigins++;
+  };
+  for (const { specifier, via, start, end, approximate, site } of input.externalScriptReferences ?? []) {
+    const origin = { via, ...position(start), start: at(start), end: at(end) };
+    if (approximate) origin.approximate = true;
+    if (site) origin.markupSite = { start, end, path: site };
+    recordExternalScript(specifier, origin, JSON.stringify(['source', via, at(start), at(end), site]));
+  }
+  for (const { specifier, via, start, end, site } of printedPage?.externalScriptReferences ?? []) {
+    const markupSite = { start, end, ...(site && { path: site }) };
+    const origin = { via: `PHP output, ${via}`, approximate: true, markupSite };
+    recordExternalScript(specifier, origin, JSON.stringify(['php', via, markupSite]));
+  }
   let remainingWrittenMarkupChars = MAX_WRITTEN_MARKUP_CHARS;
-  const emptyMarkup = { externalScripts: [], scripts: [] };
+  const emptyMarkup = { externalScripts: [], externalScriptReferences: [], scripts: [] };
   const generatedMarkup = (parts, length, mode) => {
     if (!parts) {
       totals.incompleteGeneratedHTML = true;
@@ -333,10 +366,40 @@ export function analyzeSync(given, options = {}, captureDecryptionContext = fals
     }
     if (inlineDOMScript) recoverJJEncode();
 
+    const originalSite = (offset) => ({ key: `0:${offset}` });
+    const originalOffset = ({ key }) => key.startsWith('0:') ? Number(key.slice(2)) : undefined;
+    const recordScriptReference = ({ specifier, via, node, markupSite }, pass, identify) => {
+      const first = identify(node.start);
+      const start = originalOffset(first);
+      const last = originalOffset(identify(node.end - 1));
+      const mapped = start !== undefined && last !== undefined && last >= start;
+      const site = { pass, start: node.start, end: node.end };
+      const approximate = pass > 0 || Boolean(markupSite);
+      let origin, context;
+      if (isLayer) {
+        origin = { via, parentLayer: chunk.layer.id, ...(mapped && { start, end: last + 1 }) };
+        if (approximate || !mapped) Object.assign(origin, { approximate: true, site });
+        context = ['layer', chunk.layer.id, first.key];
+      } else {
+        const exactRange = chunk.exact && mapped;
+        const absoluteStart = exactRange ? chunk.base + start : chunk.base;
+        const absoluteEnd = exactRange ? chunk.base + last + 1 : chunk.end;
+        origin = { via, ...position(absoluteStart), start: at(absoluteStart), end: at(absoluteEnd) };
+        if (approximate || !exactRange) Object.assign(origin, { approximate: true, site: { script: chunk.script, ...site } });
+        context = chunk.exact && start !== undefined ? ['source', at(chunk.base + start)] : ['script', chunk.script, first.key];
+      }
+      if (markupSite) origin.markupSite = markupSite;
+      recordExternalScript(specifier, origin, JSON.stringify([...context, via, markupSite]));
+    };
+
     // Static module dependencies are declared at the top level and their specifiers are literals.
     for (const node of ast.body) {
       if (node.type === 'ImportDeclaration' || node.type === 'ExportNamedDeclaration' || node.type === 'ExportAllDeclaration') {
-        if (node.source) externalScripts.add(node.source.value);
+        if (node.source) recordScriptReference({
+          specifier: node.source.value,
+          via: node.type === 'ImportDeclaration' ? 'import' : 'reexport',
+          node: node.source,
+        }, 0, originalSite);
       }
     }
 
@@ -370,15 +433,7 @@ export function analyzeSync(given, options = {}, captureDecryptionContext = fals
       const result = collectFindings(tree, code, evaluator, locateFinding, {
         concealed, generatedMarkup, maxWrittenMarkupChars: MAX_WRITTEN_MARKUP_CHARS,
       });
-      for (const target of result.externalScriptTargets) {
-        if (externalScripts.has(target)) continue;
-        if (target.length > remainingScriptChars) {
-          totals.externalScriptsTruncated = true;
-          continue;
-        }
-        remainingScriptChars -= target.length;
-        externalScripts.add(target);
-      }
+      for (const reference of result.externalScriptReferences ?? []) recordScriptReference(reference, pass, identify);
       if (exfiltration && !result.findings.some(({ id }) => id === 'data-exfiltration')) exfiltration.latest = [];
       for (const finding of result.findings) {
         if (finding.id === 'data-exfiltration') {
@@ -407,7 +462,7 @@ export function analyzeSync(given, options = {}, captureDecryptionContext = fals
     };
 
     try {
-      let identify = (offset) => ({ key: `0:${offset}` });
+      let identify = originalSite;
       const first = study(ast, chunk.code, 0, twin?.found, identify);
       if (twin) { twin.read = true; for (const finding of first.result.findings) twin.found.add(finding.id); }
       let { result, output, outputTree } = first;
@@ -526,8 +581,14 @@ export function analyzeSync(given, options = {}, captureDecryptionContext = fals
       scripts.push({ start, end: deobfuscatedCode.length, body: Boolean(chunk.body) });
     }
   }
-  report.input = { kind: input.kind, scripts: input.chunks.length, externalScripts: [...externalScripts] };
+  report.input = {
+    kind: input.kind,
+    scripts: input.chunks.length,
+    externalScripts: [...externalScripts.keys()],
+    externalScriptReferences: [...externalScripts].map(([specifier, { origins }]) => ({ specifier, origins })),
+  };
   if (totals.externalScriptsTruncated) report.input.externalScriptsTruncated = true;
+  if (totals.externalScriptOriginsTruncated) report.input.externalScriptOriginsTruncated = true;
   if (totals.unresolvedDynamicImports) report.input.unresolvedDynamicImports = true;
   if (totals.unresolvedImportScripts) report.input.unresolvedImportScripts = true;
   if (totals.unresolvedWorkerScripts) report.input.unresolvedWorkerScripts = true;
@@ -555,6 +616,7 @@ export function analyzeSync(given, options = {}, captureDecryptionContext = fals
   if (totals.unresolvedDocumentWrite) reasons.push('HTML passed to document.write() or document.writeln() could not be resolved statically in at least one call.');
   if (totals.incompleteGeneratedHTML) reasons.push('Some generated HTML was unresolved, incomplete, ambiguous, or exceeded an analysis limit.');
   if (totals.externalScriptsTruncated) reasons.push('The resolved script specifier limit was reached. Some references could not be added to the external script list.');
+  if (totals.externalScriptOriginsTruncated) reasons.push('The external script origin limit was reached. Some reference locations are missing.');
   const encoder = encoderSignature(source);
   if (!parsed) reasons.push('Part of the source could not be parsed, so no rules ran on it.');
   let opaque = false;
@@ -619,6 +681,17 @@ export function analyzeSync(given, options = {}, captureDecryptionContext = fals
   const layerTexts = layers.flatMap(({ code, originalCode }) => code === originalCode ? [code] : [originalCode, code]);
   report.indicators = extractIndicators([source, report.deobfuscated.changed ? deobfuscatedCode : '', ...layerTexts].join('\n'));
   scoreReport(report, parsed && !ambiguous);
+  const coverageReasons = [];
+  if (php) coverageReasons.push('php_not_analyzed');
+  if (ambiguous) coverageReasons.push('ambiguous_markup');
+  if (opaque) coverageReasons.push('opaque_code');
+  if (totals.invalidLayer) coverageReasons.push('invalid_decoded_layer');
+  if (totals.unresolvedCode) coverageReasons.push('unresolved_dynamic_code');
+  if (totals.exhausted) coverageReasons.push('analysis_budget_exhausted');
+  if (totals.skippedLayers) coverageReasons.push('decoded_layer_limit');
+  if (totals.skippedLayerOrigins) coverageReasons.push('decoded_layer_origin_limit');
+  if (totals.skippedFoldedLayers) coverageReasons.push('rewritten_layer_limit');
+  report.coverage = analysisCoverage(report, coverageReasons);
   if (captureDecryptionContext) decryptionContexts.set(report, { rewritten, source, at, position });
   return report;
 }
@@ -632,6 +705,7 @@ export function deobfuscate(source, options = {}) {
 /** Include authenticated embedded plaintext in the static report without executing the input. */
 export async function analyze(source, options = {}) {
   const report = analyzeSync(source, options, true);
+  const coverageReasons = [...report.coverage.reasons];
   report.decryptedStrings = [];
   const { rewritten, source: normalized, at, position } = decryptionContexts.get(report);
   decryptionContexts.delete(report);
@@ -648,6 +722,7 @@ export async function analyze(source, options = {}) {
     } catch (error) {
       report.verdict.confidence = 'low';
       report.verdict.reasons.push('Embedded encrypted strings could not be checked.');
+      coverageReasons.push('encrypted_string_analysis_failed');
       report.metadata.diagnostics.push(`Encrypted-string analysis failed: ${error instanceof Error ? error.message : 'unknown error'}`);
       continue;
     }
@@ -670,10 +745,12 @@ export async function analyze(source, options = {}) {
   if (budget.exhausted) {
     if (report.verdict.confidence === 'high') report.verdict.confidence = 'medium';
     report.verdict.reasons.push('The encrypted-string analysis limit was reached; some candidates were not checked.');
+    coverageReasons.push('encrypted_string_limit');
   }
   if (skippedScripts) {
     if (report.verdict.confidence === 'high') report.verdict.confidence = 'medium';
     report.verdict.reasons.push('The encrypted-string analysis script limit was reached; some scripts were not checked.');
+    coverageReasons.push('encrypted_string_script_limit');
   }
   const extra = extractIndicators(JSON.stringify([...report.decryptedStrings.map((item) => item.text), ...reconstructedUrls]));
   for (const key of Object.keys(report.indicators)) report.indicators[key] = [...new Set([...report.indicators[key], ...extra[key]])];
@@ -684,5 +761,6 @@ export async function analyze(source, options = {}) {
     report.findings.sort((a, b) => a.location.line - b.location.line || a.location.column - b.location.column);
     scoreReport(report, report.metadata.parsed && report.risk !== 'unknown');
   }
+  report.coverage = analysisCoverage(report, coverageReasons);
   return report;
 }

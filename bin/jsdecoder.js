@@ -2,6 +2,7 @@
 import { createReadStream } from 'node:fs';
 import { stdin, stdout, stderr } from 'node:process';
 import { analyze, decodeStaticStrings, decryptEmbeddedStrings, defang } from '../src/index.js';
+import { defangedReport, originLabel, reportExternalScripts, EXTERNAL_SCRIPT_GROUP } from '../src/report-view.js';
 import { checkReferrer, checkVariables } from '../src/validate.js';
 import { analyzeInSandbox, EMULATION_MS } from './sandbox-host.js';
 import { formatInWorker } from './format-host.js';
@@ -25,25 +26,14 @@ class SourceLimit extends RangeError {
   }
 }
 
-// Findings and the quality of the input are independent. Never infer
-// complete inspection of the page or of code that was not supplied.
-function coverageFor(report, input) {
-  const reasons = [];
-  if (input.lossy) reasons.push('invalid_utf8');
-  if (report.metadata.parsed !== true) reasons.push('parse_incomplete');
-  if (report.input?.unwrapped?.cutAtStart || report.input?.unwrapped?.cutAtEnd) reasons.push('fragment');
-  if (report.input.externalScripts.length || report.input.externalScriptsTruncated) reasons.push('external_scripts_not_analyzed');
-  if (report.input.unresolvedDynamicImports) reasons.push('unresolved_dynamic_import');
-  if (report.input.unresolvedImportScripts) reasons.push('unresolved_import_scripts');
-  if (report.input.unresolvedWorkerScripts) reasons.push('unresolved_worker_script');
-  if (report.input.unresolvedWorkletModules) reasons.push('unresolved_worklet_module');
-  if (report.input.unresolvedDOMScripts) reasons.push('unresolved_dom_script');
-  if (report.input.unresolvedDOMInlineScripts) reasons.push('unresolved_dom_inline_script');
-  if (report.input.unresolvedIframeSrcdoc) reasons.push('unresolved_iframe_srcdoc');
-  if (report.input.unresolvedDocumentWrite) reasons.push('unresolved_document_write');
-  if (report.input.incompleteGeneratedHTML) reasons.push('incomplete_generated_html');
-  if (report.verdict.confidence !== 'high') reasons.push('limited_confidence');
-  return { state: reasons.length ? 'partial' : 'parsed', reasons, observedBytes: input.bytes };
+// The CLI sees the original bytes as well as the text shared by the analyzer and web application.
+function addByteCoverage(coverage, input) {
+  return {
+    ...coverage,
+    state: input.lossy ? 'partial' : coverage.state,
+    reasons: input.lossy ? ['invalid_utf8', ...coverage.reasons] : coverage.reasons,
+    observedBytes: input.bytes,
+  };
 }
 
 async function readSource(inputPath, maxSourceBytes = MAX_SOURCE_BYTES) {
@@ -90,7 +80,7 @@ function unwrappedLine({ rounds, serialized, cutAtStart, cutAtEnd }) {
   return `Unwrapped: stored database text, ${details.join(', ')}`;
 }
 
-function humanReport(report) {
+function humanReport(report, safe) {
   const { parsed } = report.metadata;
   const risk = report.risk === 'unknown' ? 'Risk: unknown (the source could not be parsed, so no rules ran)'
     : `Risk: ${report.risk} (score ${report.score}/100)${parsed ? '' : ', but part of the source could not be parsed'}`;
@@ -113,8 +103,18 @@ function humanReport(report) {
     }
     if (occurrences.length > 5) lines.push(`    and ${occurrences.length - 5} more`);
   }
-  const indicators = [...new Set([...report.indicators.urls, ...report.indicators.domains, ...report.indicators.ipAddresses])];
+  const values = [...report.indicators.urls, ...report.indicators.domains, ...report.indicators.ipAddresses];
+  const indicators = [...new Set(safe ? values.map(defang) : values)];
   if (indicators.length) lines.push(`Indicators: ${indicators.length}`, ...indicators.map((item) => `  ${item}`));
+  const externalScripts = reportExternalScripts(report, safe);
+  if (externalScripts.length) {
+    lines.push(`${EXTERNAL_SCRIPT_GROUP}: ${externalScripts.length}`);
+    for (const { value, origins = [] } of externalScripts) {
+      lines.push(`  ${value.replaceAll('\n', '\\n').replaceAll('\t', '\\t')}`);
+      for (const origin of origins.slice(0, 5)) lines.push(`    ${originLabel(origin)}`);
+      if (origins.length > 5) lines.push(`    and ${origins.length - 5} more (see --json)`);
+    }
+  }
   if (report.deobfuscated.layers.length) lines.push(`Decoded layers: ${report.deobfuscated.layers.length} (see jsdecoder deobfuscate)`);
   return `${lines.map(printable).join('\n')}\n`;
 }
@@ -125,11 +125,6 @@ async function readableCode(input, kind) {
   const { deobfuscated, stopped } = await formatInWorker(input, kind);
   if (stopped) stderr.write(`formatting stopped (${stopped}); some readable code is shown unformatted\n`);
   return deobfuscated;
-}
-
-function defangReport(report) {
-  for (const key of Object.keys(report.indicators)) report.indicators[key] = report.indicators[key].map(defang);
-  return report;
 }
 
 function usageError() {
@@ -218,10 +213,11 @@ async function main(args) {
     const source = input.text;
     if (command === 'analyze') {
       const report = sandbox ? await analyzeInSandbox(source, sandboxOptions, sandboxMs) : await analyze(source, { maxSourceBytes });
-      report.coverage = coverageFor(report, input);
+      report.coverage = addByteCoverage(report.coverage, input);
       if (json || pretty) report.deobfuscated = await readableCode(report.deobfuscated, report.input.kind);
-      if (safe) defangReport(report);
-      stdout.write(json || pretty ? `${JSON.stringify(report, null, pretty ? 2 : 0)}\n` : humanReport(report));
+      stdout.write(json || pretty
+        ? `${JSON.stringify(safe ? defangedReport(report) : report, null, pretty ? 2 : 0)}\n`
+        : humanReport(report, safe));
       for (const diagnostic of report.metadata.diagnostics) stderr.write(`${printable(diagnostic)}\n`);
     } else if (command === 'deobfuscate') {
       const report = sandbox ? await analyzeInSandbox(source, sandboxOptions, sandboxMs) : await analyze(source, { maxSourceBytes });
