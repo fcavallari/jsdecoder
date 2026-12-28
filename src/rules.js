@@ -10,6 +10,7 @@ import { isJavaScriptType } from './html.js';
 
 const HTML_FRAGMENT_CONTAINERS = new Set(['body', 'div', 'main', 'section', 'article', 'aside', 'nav', 'header',
   'footer', 'address', 'blockquote', 'details', 'dialog', 'figure', 'figcaption', 'form', 'fieldset', 'ul', 'ol', 'li', 'p', 'span']);
+const MAX_ASSEMBLED_INLINE_CHARS = 1024 * 1024;
 
 // Nodes that always run the expressions inside them, unlike &&, ?: or an optional chain.
 const UNCONDITIONAL = new Set(['ExpressionStatement', 'VariableDeclaration', 'VariableDeclarator', 'AssignmentExpression',
@@ -157,6 +158,7 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
   let unresolvedWorkletModules = false;
   let unresolvedDOMScripts = false;
   let unresolvedDOMInlineScripts = false;
+  let remainingAssembledInlineChars = MAX_ASSEMBLED_INLINE_CHARS;
   let unresolvedIframeSrcdoc = false;
   let unresolvedDocumentWrite = false;
   const definitionMatching = (node, matches, readDefinition = evaluator.definitionAt) => {
@@ -297,11 +299,11 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
     if (!domElements.has(element)) domElements.set(element, { insertions: [], sources: [], types: [], handoffs: [] });
     return domElements.get(element);
   };
-  const recordInlineScriptText = (receiver, node, key, ancestors) => {
+  const recordInlineScriptText = (receiver, node, key, ancestors, args) => {
     const element = elementIdentity(receiver, 'script', ancestors);
     if (!element) return;
     const record = elementRecord(element);
-    (record.texts ??= []).push({ node, key, start: node.start, block: statementBlock(ancestors) });
+    (record.texts ??= []).push({ node, key, args, start: node.start, block: statementBlock(ancestors) });
   };
   const statementBlock = (ancestors) => {
     const block = ancestors.at(-3);
@@ -358,6 +360,35 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
     if (element) elementRecord(element).sourceOrderUncertain = true;
   };
   const attributeRemoved = (value) => value === null || value === removeSourceByName;
+  const inlineTextWrite = ({ node, key }) => {
+    const value = node.operator === '=' ? evaluator.value(node.right) : UNKNOWN;
+    return isPrimitive(value) ? (key === 'textContent' && value == null ? '' : String(value)) : undefined;
+  };
+  const assembleInlineText = (texts) => {
+    const latest = texts.at(-1);
+    if (!latest.args) return inlineTextWrite(latest);
+
+    const reset = texts.findLastIndex(({ key }) => key !== 'append' && key !== 'prepend');
+    const prepends = [];
+    const rest = [];
+    let length = 0;
+    for (const change of texts.slice(Math.max(0, reset))) {
+      const { args, key } = change;
+      const parts = [];
+      const count = args?.length ?? 1;
+      for (let index = 0; index < count; index++) {
+        const part = args ? evaluator.string(args[index]) : inlineTextWrite(change);
+        if (part === undefined) return undefined;
+        length += part.length;
+        if (length > remainingAssembledInlineChars) return undefined;
+        parts.push(part);
+      }
+      (key === 'prepend' ? prepends : rest).push(parts);
+    }
+    // Bound allocation even when many elements reuse the same folded string as an argument.
+    remainingAssembledInlineChars -= length;
+    return prepends.reverse().concat(rest).flat().join('');
+  };
   const recordInlineScript = (record) => {
     if (!record.texts?.length || !record.creationBlock) return;
     const { creationBlock, insertions, sources, types, handoffs, sourceOrderUncertain, competingSourceName, competingTypeName } = record;
@@ -393,11 +424,9 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
     }
 
     const { node, key } = texts.at(-1);
-    const value = node.operator === '=' ? evaluator.value(node.right) : UNKNOWN;
-    const code = isPrimitive(value) ? (key === 'textContent' && value == null ? '' : String(value)) : undefined;
-    const textKnown = !opaque && ordered(texts) && code !== undefined;
-    if (textKnown && !code.trim()) return;
-    if (sourceKnown && typeKnown && typeText !== undefined && textKnown) {
+    const code = !opaque && ordered(texts) ? assembleInlineText(texts) : undefined;
+    if (code !== undefined && !code.trim()) return;
+    if (sourceKnown && typeKnown && typeText !== undefined && code !== undefined) {
       layers.push({ code, node, via: `script.${key}`, mode });
     } else unresolvedDOMInlineScripts = true;
   };
@@ -1329,6 +1358,9 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
           if (key === undefined || key === 'src') markUncertainSource(callee.object, 'script', ancestors);
           if (key === undefined || key === 'srcdoc') markUncertainSource(callee.object, 'iframe', ancestors);
         }
+      }
+      if (method === 'replaceChildren' || (args.length && (method === 'append' || method === 'prepend'))) {
+        recordInlineScriptText(callee.object, node, method, ancestors, args);
       }
       recordElementArguments(node, method, args, ancestors);
       if (evaluator.isImportScripts(callee)) {

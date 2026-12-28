@@ -503,6 +503,24 @@ test('CLI flags indeterminate inline module text alongside recovered dependencie
   assert.deepEqual(report.coverage.reasons, ['external_scripts_not_analyzed', 'unresolved_dom_inline_script', 'limited_confidence']);
 });
 
+test('CLI reports partial coverage for indeterminate inline text appended before fragment connection', () => {
+  const source = `const fragment = document.createDocumentFragment();
+    const script = document.createElement('script');
+    script.type = 'module';
+    script.text = "import './stale.js';";
+    fragment.append(script);
+    script.append(runtimeText);
+    document.head.append(fragment);`;
+  const result = invoke(['analyze', '-', '--json'], source);
+  assert.equal(result.status, 0, result.stderr);
+  const report = JSON.parse(result.stdout);
+  assert.deepEqual(report.input.externalScripts, []);
+  assert.equal(report.input.unresolvedDOMInlineScripts, true);
+  assert.equal(report.verdict.confidence, 'medium');
+  assert.equal(report.coverage.state, 'partial');
+  assert.ok(report.coverage.reasons.includes('unresolved_dom_inline_script'));
+});
+
 test('CLI reports unresolved inline text and srcdoc after native fragment transfer', () => {
   const source = `const fragment = document.createDocumentFragment();
     const script = document.createElement('script');
