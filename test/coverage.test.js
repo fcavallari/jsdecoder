@@ -563,7 +563,8 @@ test('document write coverage excludes shadowed receivers and arguments outside 
   assert.deepEqual(report.input.externalScripts, []);
   assert.equal(report.input.unresolvedDOMScripts, undefined);
   assert.equal(report.input.unresolvedDocumentWrite, undefined);
-  assert.equal(report.verdict.confidence, 'high');
+  assert.equal(report.input.incompleteGeneratedHTML, true);
+  assert.equal(report.verdict.confidence, 'medium');
 });
 
 test('document write coverage flags calls whose arguments cannot be assembled', () => {
@@ -620,7 +621,6 @@ test('fragment coverage requires a recognizable HTML insertion', () => {
     document.documentElement.insertAdjacentHTML('beforebegin', ${frame});
     document.body.insertAdjacentHTML('invalid', ${frame});
     document.body.insertAdjacentHTML(runtimePosition, ${frame});
-    document.body.innerHTML = runtimeMarkup;
     function shadow(document) { document.body.innerHTML = ${frame}; }
   `);
   assert.deepEqual(report.input.externalScripts, []);
@@ -756,6 +756,71 @@ test('DOM inline text methods compose in order up to direct and fragment connect
     ['script.append', "import( './classic.js');"],
     ['script.append', "import './module.js';"],
   ]);
+  assert.equal(report.input.unresolvedDOMInlineScripts, undefined);
+});
+
+test('DOM inline layers use ordered native Text nodes and ignore comments', () => {
+  const report = analyze(`
+    const fragment = document.createDocumentFragment();
+    const script = document.createElement('script');
+    script.type = 'module';
+    const opening = document.createTextNode("import '");
+    const alias = opening;
+    const old = document.createTextNode('./old.js');
+    const tail = document.createTextNode("';");
+    const note = document.createComment("import './comment.js';");
+    script.appendChild(tail);
+    script.insertBefore(old, tail);
+    script.prepend(...[opening, note]);
+    script.replaceChild(document.createTextNode('./current.js'), old);
+    script.removeChild(note);
+    script.prepend(alias);
+    fragment.appendChild(script);
+    document.head.appendChild(fragment);
+    if (enabled) script.replaceChildren(document.createTextNode("import './late.js';"));
+  `);
+  assert.deepEqual(report.input.externalScripts, ['./current.js']);
+  assert.equal(report.deobfuscated.layers[0].originalCode, "import './current.js';");
+  assert.equal(report.input.unresolvedDOMInlineScripts, undefined);
+});
+
+test('DOM inline layers mark unsupported node mutations partial without stale text', () => {
+  for (const change of [
+    'script.appendChild(runtimeNode)',
+    'script.insertBefore(document.createTextNode(" "), runtimeNode)',
+    'script.removeChild(runtimeNode)',
+    'script.replaceChildren(text); text.data = runtimeText',
+    'script.replaceChildren(text); consume(text)',
+    'script.replaceChildren(text); document.body.appendChild(text)',
+    'script.replaceChildren(text); const aliases = [text]; aliases[0].data = runtimeText',
+    'const comment = document.createComment("marker"); script.append(comment); comment.before(runtimeText)',
+  ]) {
+    const report = analyze(`
+      const script = document.createElement('script');
+      const text = document.createTextNode("import('./stale-node.js')");
+      script.text = "import('./stale.js')";
+      ${change};
+      document.head.appendChild(script);
+    `);
+    assert.deepEqual(report.input.externalScripts, [], change);
+    assert.equal(report.input.unresolvedDOMInlineScripts, true, change);
+    assert.equal(report.verdict.confidence, 'medium', change);
+  }
+});
+
+test('DOM inline layers recover after removing unknown Text and moving a node back to the script', () => {
+  const report = analyze(`
+    const script = document.createElement('script');
+    const unknown = document.createTextNode(runtimeText);
+    const known = document.createTextNode("import('./current.js')");
+    const fragment = document.createDocumentFragment();
+    script.appendChild(unknown);
+    script.replaceChild(known, unknown);
+    fragment.appendChild(known);
+    script.appendChild(known);
+    document.head.appendChild(script);
+  `);
+  assert.deepEqual(report.input.externalScripts, ['./current.js']);
   assert.equal(report.input.unresolvedDOMInlineScripts, undefined);
 });
 
@@ -1022,6 +1087,29 @@ test('positional fragment mutations cannot connect a script through an invalid r
     `);
     assert.deepEqual(report.input.externalScripts, [], operation);
   }
+});
+
+test('native fragments preserve active children among Text and Comment siblings and references', () => {
+  const report = analyze(`
+    const fragment = document.createDocumentFragment();
+    const marker = document.createTextNode(runtimeLabel);
+    const note = document.createComment('<script src="./comment.js"></script>');
+    const outgoing = document.createElement('script');
+    outgoing.src = './outgoing.js';
+    const script = document.createElement('script');
+    script.src = './current.js';
+    const frame = document.createElement('iframe');
+    frame.srcdoc = '<script src="./frame.js"></script>';
+    fragment.appendChild(marker);
+    fragment.append(outgoing, note, frame);
+    fragment.insertBefore(script, marker);
+    fragment.replaceChild(marker, outgoing);
+    fragment.removeChild(note);
+    { consume(marker); }
+    document.head.appendChild(fragment);
+  `);
+  assert.deepEqual(report.input.externalScripts, ['./current.js', './frame.js']);
+  assert.equal(report.input.unresolvedDOMInlineScripts, undefined);
 });
 
 test('an opaque use of an ordinary fragment child preserves unrelated script coverage', () => {
