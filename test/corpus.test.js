@@ -181,6 +181,94 @@ test('flow pairs: a native Request supplies its destination and effective body',
   expectFlow(`class Request { constructor(url, options) { this.url = url; this.options = options; } } fetch(${request});`);
 });
 
+test('fetch state pairs: GET and HEAD carry only URL data when a request is possible', () => {
+  const url = JSON.stringify(reportURL);
+  const query = `${url} + '?label=' + document.cookie`;
+  expectFlow(postFixture(fixtureValue), 'browser storage');
+  expectFlow(`fetch(${query}, {method: 'GET'});`, 'cookies');
+  expectFlow(`fetch(${query}, {method: 'GET', body: ${fixtureValue}});`, 'cookies');
+  expectFlow(`fetch(${query}, {method: 'GET', body: ''});`);
+  expectFlow(`fetch(${query}, {body: 'ready'});`);
+  expectFlow(`fetch(${url}, {body: ${fixtureValue}});`);
+  expectFlow(`const address = new URL(${url}); fetch(address, {body: ${fixtureValue}});`);
+  expectFlow(`const address = new URL(${url}); fetch(address, {method: 'POST', body: ${fixtureValue}});`, 'browser storage');
+  expectFlow(`fetch.call(window, ${query}, {method: 'hEaD', body: null});`, 'cookies');
+  expectFlow(`fetch.call(window, ${query}, {method: 'hEaD', body: 'ready'});`);
+  expectFlow(`fetch(${url}, {method: runtimeMethod, body: ${fixtureValue}});`, 'browser storage');
+  expectFlow(`fetch(${url}, {method: 'POST', body: document.cookie ? 'ready' : 'pending'});`, 'cookies');
+  expectFlow(`fetch(${url}, {method: 'HEAD', body: document.cookie ? 'ready' : 'pending'});`);
+  expectFlow(`const method = flag ? 'GET' : 'HEAD'; fetch(${url}, {method, body: ${fixtureValue}});`);
+  expectFlow(`const method = flag ? 'GET' : 'POST'; fetch(${url}, {method, body: ${fixtureValue}});`, 'browser storage');
+  expectFlow(`fetch(${url}, {...runtimeOptions, body: ${fixtureValue}});`, 'browser storage');
+  expectFlow(`fetch(${url}, {...runtimeOptions, method: 'GET', body: ${fixtureValue}});`);
+});
+
+test('fetch state pairs: nested Requests validate their own method and body before the outer fetch', () => {
+  const url = JSON.stringify(reportURL);
+  const body = '`label=${' + fixtureValue + '}`';
+  const request = (method) => `new Request(${url}, {method: '${method}', body: ${body}})`;
+  expectFlow(`fetch(new Request(${request('POST')}));`, 'browser storage');
+  expectFlow(`fetch(new Request(${request('GET')}, {method: 'POST'}));`);
+  expectFlow(`fetch(new Request(${request('POST')}, {method: 'HEAD'}));`);
+  expectFlow(`fetch(${request('POST')}, {method: 'GET', body: null});`);
+
+  const bodyless = `new Request(${url} + '?label=' + document.cookie, {method: 'HEAD'})`;
+  expectFlow(`fetch(${bodyless});`, 'cookies');
+  expectFlow(`fetch(${bodyless}, {body: 'ready'});`);
+  expectFlow(`fetch(${bodyless}, {method: 'POST', body: ${body}});`, 'browser storage, cookies');
+});
+
+test('fetch state pairs: a definitely present override replaces the inherited Request body', () => {
+  const request = `const request = new Request(${JSON.stringify(reportURL)}, {method: 'POST', body: ${fixtureValue}});`;
+  const forwarded = `const forward = fetch.bind(window, request);`;
+  expectFlow(request + forwarded + 'forward({body: null});', 'browser storage');
+  expectFlow(request + forwarded + 'forward({body: undefined});', 'browser storage');
+  expectFlow(request + forwarded + 'forward({body: void document.cookie});', 'browser storage');
+  expectFlow(request + forwarded + 'forward({body: (document.cookie, null)});', 'browser storage');
+  expectFlow(request + forwarded + 'forward({body: `fixed-${runtimeLabel}`});');
+  expectFlow(request + forwarded + 'forward({body: `label=${document.cookie}`});', 'cookies');
+  expectFlow(request + forwarded + "forward({body: new Blob(['ready'])});");
+  expectFlow(request + forwarded + 'forward({body: runtimeBody});', 'browser storage');
+  expectFlow(request + forwarded + 'forward(...runtimeOptions);', 'browser storage');
+  expectFlow(request + 'fetch(new Request(request, {body: null}));', 'browser storage');
+  expectFlow(request + "fetch(new Request(request, {body: 'fixed-' + runtimeLabel}));");
+});
+
+test('fetch state pairs: literal Request argument spreads preserve destination and body positions', () => {
+  const url = JSON.stringify(reportURL);
+  const init = `{method: 'POST', body: ${fixtureValue}}`;
+  expectFlow(`fetch(new Request(${url}, ${init}));`, 'browser storage');
+  expectFlow(`fetch(new Request(...[...[ ${url}, ${init} ]]));`, 'browser storage');
+  expectFlow(`fetch(new Request(...[${url}, , ${init}]));`);
+  expectFlow(`fetch(new Request(${url}, ...runtimeOptions));`);
+  expectFlow(`fetch(new Request(...[${url} + '?label=' + document.cookie]));`, 'cookies');
+  expectFlow(`class Request {} fetch(new Request(...[${url}, ${init}]));`);
+});
+
+test('fetch state pairs: bound fetch options are read at invocation while Request snapshots its input', () => {
+  const url = JSON.stringify(reportURL);
+  const setup = `const init = {method: 'POST', body: ${fixtureValue}}; const alias = init;`;
+  expectFlow(setup + `const forward = fetch.bind(window, ${url}, init); forward();`, 'browser storage');
+  expectFlow(setup + `const forward = fetch.bind(window, ${url}, init); alias.body = 'ready'; forward();`);
+  expectFlow(setup + `const request = new Request(${url}, init); alias.body = 'ready'; fetch(request);`, 'browser storage');
+  expectFlow(setup + `alias.body = 'ready'; const request = new Request(${url}, init); fetch(request);`);
+  expectFlow(setup + `const forward = fetch.bind(window, ${url}, init); alias.method = 'GET'; forward();`);
+  expectFlow(setup + `const request = new Request(${url}, init); alias.method = 'GET'; fetch(request);`, 'browser storage');
+  expectFlow(setup + `delete alias.body; fetch(${url}, init);`);
+  expectFlow(setup + `if (flag) delete alias.body; fetch(${url}, init);`, 'browser storage');
+  expectFlow(setup + `fetch(${url}, init, alias.body = 'ready');`);
+  expectFlow(setup + `fetch(${url}, (alias.body = 'ready', init));`);
+  expectFlow(setup + `const copied = {...init}; alias.body = 'ready'; fetch(${url}, copied);`, 'browser storage');
+  expectFlow(setup + `alias.body = 'ready'; const copied = {...init}; fetch(${url}, copied);`);
+  expectFlow(setup + `Object.freeze(init); alias.body = 'ready'; fetch(${url}, init);`, 'browser storage');
+  expectFlow(`const init = {method: 'POST', body: 'ready'};
+    ({value: init.body} = {value: ${fixtureValue}}); fetch(${url}, init);`, 'browser storage');
+  expectFlow(`const init = {method: 'POST', body: 'ready'};
+    ({value: init.body} = {value: 'ready'}); fetch(${url}, init);`);
+  expectFlow(`const init = {body: ${fixtureValue}};
+    [init.method] = ['POST']; fetch(${url}, init);`, 'browser storage');
+});
+
 test('flow pairs: native URL objects resolve destinations across browser transports', () => {
   const socketURL = 'wss://example.test/report';
   const pairs = [
@@ -342,7 +430,7 @@ test('native call pairs: effective fetch options survive wrapper arguments and p
     `fetch.apply(window, [${url}, options]);`,
     `fetch.bind(window, ${url}, options)();`,
   ]) expectNativeTransport(headers + call, 'fetch', { destinations: [] });
-  expectNativeTransport(`const options = {body: 'ready'};
+  expectNativeTransport(`const options = {method: 'POST', body: 'ready'};
     ((init) => { init.body = ${fixtureValue}; fetch(${url}, init); })(options);`, 'fetch');
 });
 
