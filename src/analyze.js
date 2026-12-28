@@ -6,7 +6,7 @@ import { decodeStaticStrings } from './decode.js';
 import { collectFindings, RULES } from './rules.js';
 import { createEvaluator } from './fold.js';
 import { rewrite } from './deobfuscate.js';
-import { extractScripts, extractWrittenScriptTargets, looksLikeHtml, startsLikeHtml } from './html.js';
+import { extractScripts, extractGeneratedMarkup, looksLikeHtml, startsLikeHtml } from './html.js';
 import { decodeJJEncode } from './jjencode.js';
 import { unflatten } from './unflatten.js';
 import { readPhp, startsLikePhp, phpScripts } from './php.js';
@@ -258,14 +258,23 @@ export function analyzeSync(given, options = {}, captureDecryptionContext = fals
   const externalScripts = new Set([...input.externalScripts, ...(printedPage?.externalScripts ?? [])]);
   let remainingScriptChars = MAX_RESOLVED_SCRIPT_CHARS;
   let remainingWrittenMarkupChars = MAX_WRITTEN_MARKUP_CHARS;
-  const writtenScriptTargets = (parts, length, mode) => {
+  const emptyMarkup = { externalScripts: [], scripts: [] };
+  const generatedMarkup = (parts, length, mode) => {
+    if (!parts) {
+      totals.incompleteGeneratedHTML = true;
+      return emptyMarkup;
+    }
     if (length > remainingWrittenMarkupChars) {
       totals.exhausted = true;
-      return [];
+      totals.incompleteGeneratedHTML = true;
+      return emptyMarkup;
     }
     remainingWrittenMarkupChars -= length;
     const html = parts.join('');
-    return html.includes('<') ? extractWrittenScriptTargets(html, mode) : [];
+    if (!html.includes('<')) return emptyMarkup;
+    const result = extractGeneratedMarkup(html, mode);
+    if (result.incomplete) totals.incompleteGeneratedHTML = true;
+    return result;
   };
   let outputIndex = 0;
   for (const item of [...printedScripts, ...(options.observed ?? [])]) {
@@ -359,7 +368,7 @@ export function analyzeSync(given, options = {}, captureDecryptionContext = fals
         return { ...anchor, approximate: true, site: { pass, start: node.start, end: node.end } };
       };
       const result = collectFindings(tree, code, evaluator, locateFinding, {
-        concealed, writtenScriptTargets, maxWrittenMarkupChars: MAX_WRITTEN_MARKUP_CHARS,
+        concealed, generatedMarkup, maxWrittenMarkupChars: MAX_WRITTEN_MARKUP_CHARS,
       });
       for (const target of result.externalScriptTargets) {
         if (externalScripts.has(target)) continue;
@@ -527,6 +536,7 @@ export function analyzeSync(given, options = {}, captureDecryptionContext = fals
   if (totals.unresolvedDOMInlineScripts) report.input.unresolvedDOMInlineScripts = true;
   if (totals.unresolvedIframeSrcdoc) report.input.unresolvedIframeSrcdoc = true;
   if (totals.unresolvedDocumentWrite) report.input.unresolvedDocumentWrite = true;
+  if (totals.incompleteGeneratedHTML) report.input.incompleteGeneratedHTML = true;
   if (stored) report.input.unwrapped = { rounds: stored.rounds, serialized: stored.serialized, cutAtStart: Boolean(input.cutAtStart), cutAtEnd: Boolean(input.cutAtEnd) };
   report.deobfuscated = { code: deobfuscatedCode, changed: totals.changes > 0 || input.kind !== 'javascript' || Boolean(stored), layers };
   if (scripts.length) report.deobfuscated.scripts = scripts;
@@ -543,6 +553,7 @@ export function analyzeSync(given, options = {}, captureDecryptionContext = fals
   if (totals.unresolvedDOMInlineScripts) reasons.push('At least one inline DOM script could not be resolved statically at insertion.');
   if (totals.unresolvedIframeSrcdoc) reasons.push('At least one iframe srcdoc value could not be resolved statically.');
   if (totals.unresolvedDocumentWrite) reasons.push('HTML passed to document.write() or document.writeln() could not be resolved statically in at least one call.');
+  if (totals.incompleteGeneratedHTML) reasons.push('Some generated HTML was unresolved, incomplete, ambiguous, or exceeded an analysis limit.');
   if (totals.externalScriptsTruncated) reasons.push('The resolved script specifier limit was reached. Some references could not be added to the external script list.');
   const encoder = encoderSignature(source);
   if (!parsed) reasons.push('Part of the source could not be parsed, so no rules ran on it.');
@@ -594,7 +605,7 @@ export function analyzeSync(given, options = {}, captureDecryptionContext = fals
   const partial = totals.exhausted || totals.invalidLayer || totals.unresolvedCode || totals.unresolvedDynamicImports ||
     totals.unresolvedImportScripts || totals.unresolvedWorkerScripts || totals.unresolvedWorkletModules ||
     totals.unresolvedDOMScripts || totals.unresolvedDOMInlineScripts || totals.unresolvedIframeSrcdoc ||
-    totals.unresolvedDocumentWrite || totals.skippedLayers || totals.skippedLayerOrigins ||
+    totals.unresolvedDocumentWrite || totals.incompleteGeneratedHTML || totals.skippedLayers || totals.skippedLayerOrigins ||
     totals.skippedFoldedLayers || omittedExternalScripts || php || cut || ambiguous;
   report.verdict = { confidence: opaque || !parsed || (ambiguous && !merged.size) ? 'low' : partial ? 'medium' : 'high', reasons };
   if (opaque) {

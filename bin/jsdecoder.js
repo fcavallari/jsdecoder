@@ -41,6 +41,7 @@ function coverageFor(report, input) {
   if (report.input.unresolvedDOMInlineScripts) reasons.push('unresolved_dom_inline_script');
   if (report.input.unresolvedIframeSrcdoc) reasons.push('unresolved_iframe_srcdoc');
   if (report.input.unresolvedDocumentWrite) reasons.push('unresolved_document_write');
+  if (report.input.incompleteGeneratedHTML) reasons.push('incomplete_generated_html');
   if (report.verdict.confidence !== 'high') reasons.push('limited_confidence');
   return { state: reasons.length ? 'partial' : 'parsed', reasons, observedBytes: input.bytes };
 }

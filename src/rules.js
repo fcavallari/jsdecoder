@@ -6,11 +6,13 @@ import { cardDataToWrapper } from './card-wrapper.js';
 import { checkoutReplacement } from './checkout-replacement.js';
 import { collectRtcExecution } from './rtc-flow.js';
 import { hostedPaymentReplacement } from './payment-skimmer.js';
-import { isJavaScriptType } from './html.js';
+import { allowsFrameScripts, isJavaScriptType } from './html.js';
 
 const HTML_FRAGMENT_CONTAINERS = new Set(['body', 'div', 'main', 'section', 'article', 'aside', 'nav', 'header',
   'footer', 'address', 'blockquote', 'details', 'dialog', 'figure', 'figcaption', 'form', 'fieldset', 'ul', 'ol', 'li', 'p', 'span']);
 const MAX_ASSEMBLED_INLINE_CHARS = 1024 * 1024;
+const MAX_TRACKED_PASSIVE_USES = 64;
+const INLINE_CHILD_METHODS = new Set(['append', 'prepend', 'replaceChildren', 'appendChild', 'insertBefore', 'replaceChild', 'removeChild']);
 
 // Nodes that always run the expressions inside them, unlike &&, ?: or an optional chain.
 const UNCONDITIONAL = new Set(['ExpressionStatement', 'VariableDeclaration', 'VariableDeclarator', 'AssignmentExpression',
@@ -275,6 +277,7 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
   const fragmentDeclarations = new Map();
   const domFragments = new Map();
   const fragmentByChild = new WeakMap();
+  const passiveNodeUses = new WeakMap();
   const removeSourceByName = Symbol('removeSourceByName');
   const directIifeBindings = new Map();
   const iifesUsingArguments = new WeakSet();
@@ -303,7 +306,10 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
     const element = elementIdentity(receiver, 'script', ancestors);
     if (!element) return;
     const record = elementRecord(element);
-    (record.texts ??= []).push({ node, key, args, start: node.start, block: statementBlock(ancestors) });
+    const creationIndex = ancestors.lastIndexOf(record.creationBlock);
+    const inCreationBlock = creationIndex >= 0 && !ancestors.slice(creationIndex + 1).some(isFunction);
+    (record.texts ??= []).push({ node, key, args, start: node.start, block: statementBlock(ancestors), inCreationBlock });
+    return element;
   };
   const statementBlock = (ancestors) => {
     const block = ancestors.at(-3);
@@ -312,13 +318,22 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
   };
   const fragmentIdentity = (node) => domFragments.size
     ? domFragments.get(definitionMatching(node, (target) => domFragments.has(target))) : undefined;
+  const passiveNodeKind = (node) => property(node.callee) === 'createTextNode' ? 'text' : 'comment';
+  const passiveNodeIdentity = (node) => definitionMatching(node, (target) =>
+    target.type === 'CallExpression' && ['createTextNode', 'createComment'].includes(property(target.callee)) &&
+    documentObject(target.callee.object));
+  const recordPassiveUse = (child, site, owner) => {
+    if (!passiveNodeUses.has(child)) passiveNodeUses.set(child, []);
+    const uses = passiveNodeUses.get(child);
+    if (uses.length <= MAX_TRACKED_PASSIVE_USES) uses.push({ ...site, owner });
+  };
   // Ordinary elements can serve as reference children without contributing script coverage.
   const ordinaryElementIdentity = (node) => definitionMatching(node, (target) => {
     const tag = coverageElementTag(target);
     return tag && !trackedTag(tag);
   });
   const fragmentChildIdentity = (node, ancestors) => elementIdentity(node, undefined, ancestors) ??
-    ordinaryElementIdentity(node);
+    ordinaryElementIdentity(node) ?? passiveNodeIdentity(node);
   /** The block, or else the innermost sequence, in which an expression runs whatever the conditions around it are. */
   const alwaysRunsIn = (ancestors) => {
     let sequence;
@@ -340,8 +355,18 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
     }
   };
   const recordElementProperty = (receiver, key, value, node, ancestors, operator = '=') => {
+    if (key === 'sandbox') {
+      const frame = elementIdentity(receiver, 'iframe', ancestors);
+      if (frame) (elementRecord(frame).sandboxChanges ??= []).push({
+        value: operator === '=' ? value : undefined, start: node.start, block: statementBlock(ancestors),
+      });
+      return;
+    }
     if (key !== 'src' && key !== 'type' && key !== 'srcdoc' && key !== undefined) return;
-    if (key === undefined) markUncertainSource(receiver, 'iframe', ancestors);
+    if (key === undefined) {
+      markUncertainSource(receiver, 'iframe', ancestors);
+      recordElementProperty(receiver, 'sandbox', undefined, node, ancestors);
+    }
     const element = elementIdentity(receiver, key === 'srcdoc' ? 'iframe' : 'script', ancestors);
     if (!element) return;
     const record = elementRecord(element);
@@ -350,7 +375,7 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
     const change = { value, start: node.start, block: statementBlock(ancestors) };
     if (key === 'srcdoc') {
       const byName = node.type === 'CallExpression' && property(node.callee) === 'setAttribute';
-      record.sources.push({ ...change, operator, byName });
+      record.sources.push({ ...change, node, operator, byName });
     } else if (key === 'src') record.sources.push({ ...change, operator });
     else record.types.push({ ...change, byName: node.type === 'CallExpression' &&
       ['setAttribute', 'removeAttribute', 'toggleAttribute'].includes(property(node.callee)) });
@@ -364,39 +389,98 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
     const value = node.operator === '=' ? evaluator.value(node.right) : UNKNOWN;
     return isPrimitive(value) ? (key === 'textContent' && value == null ? '' : String(value)) : undefined;
   };
-  const assembleInlineText = (texts) => {
+  const assembleInlineText = (texts, element, connection) => {
     const latest = texts.at(-1);
     if (!latest.args) return inlineTextWrite(latest);
 
-    const reset = texts.findLastIndex(({ key }) => key !== 'append' && key !== 'prepend');
-    const prepends = [];
-    const rest = [];
+    const reset = texts.findLastIndex(({ args, key }) => !args || key === 'replaceChildren');
+    const children = new Map();
+    // A sentinel makes prepends and moves constant time even with many small pieces.
+    const end = {};
+    end.next = end.previous = end;
+    const placementKnown = (identity, placedAt, until) => {
+      const uses = passiveNodeUses.get(identity) ?? [];
+      return uses.length <= MAX_TRACKED_PASSIVE_USES && !uses.some(({ owner, block, start }) =>
+        owner !== element && (block !== connection.block || (start < until && (!owner || start >= placedAt))));
+    };
     let length = 0;
+    const remove = (piece) => {
+      piece.previous.next = piece.next;
+      piece.next.previous = piece.previous;
+      children.delete(piece.identity);
+      length -= piece.text?.length ?? 0;
+    };
     for (const change of texts.slice(Math.max(0, reset))) {
       const { args, key } = change;
-      const parts = [];
-      const count = args?.length ?? 1;
-      for (let index = 0; index < count; index++) {
-        const part = args ? evaluator.string(args[index]) : inlineTextWrite(change);
-        if (part === undefined) return undefined;
-        length += part.length;
-        if (length > remainingAssembledInlineChars) return undefined;
-        parts.push(part);
+      const positional = key === 'insertBefore' || key === 'replaceChild';
+      const singleNode = positional || key === 'appendChild';
+      let reference;
+      if (positional || key === 'removeChild') {
+        if (!args?.[0] || (positional && !args[1])) return undefined;
+        if (key !== 'insertBefore' || evaluator.value(args[1]) !== null) {
+          reference = children.get(passiveNodeIdentity(args[positional ? 1 : 0]));
+          if (!reference || !placementKnown(reference.identity, reference.start, change.start)) return undefined;
+        }
+        if (key === 'removeChild') {
+          remove(reference);
+          continue;
+        }
       }
-      (key === 'prepend' ? prepends : rest).push(parts);
+      const additions = new Map();
+      let addedLength = 0;
+      const count = singleNode ? 1 : args?.length ?? 1;
+      for (let index = 0; index < count; index++) {
+        const arg = args?.[index];
+        const identity = passiveNodeIdentity(arg);
+        if (singleNode && !identity) return undefined;
+        let text;
+        if (identity) {
+          if (positional && identity === reference?.identity) continue;
+          text = passiveNodeKind(identity) === 'comment' ? '' : evaluator.string(identity.arguments[0]);
+          const existing = children.get(identity);
+          if (existing) remove(existing);
+          if (additions.has(identity)) {
+            addedLength -= additions.get(identity).text?.length ?? 0;
+            additions.delete(identity);
+          }
+        } else {
+          text = args ? evaluator.string(arg) : inlineTextWrite(change);
+          if (text === undefined) return undefined;
+        }
+        // An identified Text node may be removed even when its contents are unknown.
+        addedLength += text?.length ?? 0;
+        if (length + addedLength > remainingAssembledInlineChars) return undefined;
+        const piece = { identity, text, start: change.start };
+        additions.set(identity ?? piece, piece);
+      }
+      const before = reference ?? (key === 'prepend' ? end.next : end);
+      for (const piece of additions.values()) {
+        if (piece.identity) children.set(piece.identity, piece);
+        piece.next = before;
+        piece.previous = before.previous;
+        before.previous.next = piece;
+        before.previous = piece;
+      }
+      if (key === 'replaceChild' && additions.size) remove(reference);
+      length += addedLength;
     }
-    // Bound allocation even when many elements reuse the same folded string as an argument.
+    const parts = [];
+    for (let piece = end.next; piece !== end; piece = piece.next) {
+      if (piece.text === undefined || (piece.identity && !placementKnown(piece.identity, piece.start, connection.start))) return undefined;
+      parts.push(piece.text);
+    }
     remainingAssembledInlineChars -= length;
-    return prepends.reverse().concat(rest).flat().join('');
+    return parts.join('');
   };
-  const recordInlineScript = (record) => {
+  const recordInlineScript = (element, record) => {
     if (!record.texts?.length || !record.creationBlock) return;
     const { creationBlock, insertions, sources, types, handoffs, sourceOrderUncertain, competingSourceName, competingTypeName } = record;
     const first = insertions.find(({ block }) => block === creationBlock);
     if (!first) return;
     const firstInsertion = first.start;
     const beforeInsertion = ({ block, start }) => block !== creationBlock || start < firstInsertion;
-    const texts = record.texts.filter(beforeInsertion);
+    const texts = record.texts.filter((change) => beforeInsertion(change) &&
+      !(change.inCreationBlock && change.start >= first.end));
     if (!texts.length) return;
     const ordered = (changes) => changes.every(({ block }) => block === creationBlock);
     const earlierInsertion = insertions.some((site) => site !== first &&
@@ -424,7 +508,7 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
     }
 
     const { node, key } = texts.at(-1);
-    const code = !opaque && ordered(texts) ? assembleInlineText(texts) : undefined;
+    const code = !opaque && ordered(texts) ? assembleInlineText(texts, element, first) : undefined;
     if (code !== undefined && !code.trim()) return;
     if (sourceKnown && typeKnown && typeText !== undefined && code !== undefined) {
       layers.push({ code, node, via: `script.${key}`, mode });
@@ -511,6 +595,17 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
   const iframeMarkup = (expression) => {
     const value = evaluator.value(expression);
     return isPrimitive(value) ? String(value) : undefined;
+  };
+  const iframeScriptsAllowed = (record, source, firstInsertion) => {
+    const { sandboxChanges, creationBlock, handoffs } = record;
+    if (!sandboxChanges?.length) return true;
+    if (firstInsertion === undefined || source.block !== creationBlock || handoffs.length ||
+      sandboxChanges.some(({ block }) => block !== creationBlock)) return undefined;
+    const navigation = Math.max(source.start, firstInsertion);
+    const sandbox = sandboxChanges.findLast(({ start }) => start < navigation);
+    if (!sandbox || attributeRemoved(sandbox.value)) return true;
+    const value = iframeMarkup(sandbox.value);
+    return value === undefined ? undefined : allowsFrameScripts(value);
   };
   const resolveCompoundSrcdocChanges = (changes, ordered) => {
     // The getter returns the literal attribute text, or an empty string when absent.
@@ -726,6 +821,16 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
     if (site.block !== fragment.block) fragment.uncertainOrder = true;
     clearFragment(fragment, site, 'handoffs');
   };
+  const recordOpaqueChildUse = (expression, node, ancestors) => {
+    const site = { start: node.start, block: statementBlock(ancestors) };
+    const passive = passiveNodeIdentity(expression);
+    if (passive) {
+      recordPassiveUse(passive, site);
+      detachFragmentChild(passive);
+    }
+    const fragment = fragmentIdentity(expression);
+    if (fragment) escapeFragment(fragment, site);
+  };
   const recordFragmentTextWrite = (target, key, node, ancestors) => {
     if (target.type !== 'MemberExpression' || (key !== 'textContent' && key !== undefined)) return;
     const fragment = fragmentIdentity(target.object);
@@ -770,12 +875,17 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
       detachFragmentChild(child);
       fragment.children.add(child);
       fragmentByChild.set(child, fragment);
+      if (passiveNodeIdentity(child)) recordPassiveUse(child, site, fragment);
     }
     return true;
   };
-  const recordElementArguments = (node, method, args, ancestors) => {
+  const recordElementArguments = (node, method, args, ancestors, inlineTextElement) => {
     const receiver = node.callee.object;
     const site = { start: node.start, end: node.end, block: statementBlock(ancestors) };
+    const passiveReceiver = passiveNodeIdentity(receiver);
+    if (passiveReceiver && ['remove', 'before', 'after', 'replaceWith', 'appendData', 'deleteData', 'insertData', 'replaceData', 'splitText'].includes(method)) {
+      recordPassiveUse(passiveReceiver, site);
+    }
     const fragmentReceiver = fragmentIdentity(receiver);
     if (fragmentReceiver) {
       if (recordFragmentMutation(fragmentReceiver, method, args, site, ancestors)) return;
@@ -791,9 +901,19 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
     }
     // An empty list is a known call that cannot insert a script. Unknown calls may hand it off.
     const inserted = insertionArguments(node, method, args);
+    const childArgs = inlineTextElement
+      ? args.slice(0, method === 'removeChild' ? 0 : ['append', 'prepend', 'replaceChildren'].includes(method) ? args.length : 1)
+      : inserted ?? args;
     let dynamicSpread;
-    for (const argument of inserted ?? args) {
-      if (!argument || (!inserted && argument.type !== 'Identifier')) continue;
+    for (const argument of childArgs) {
+      if (!argument) continue;
+      const passive = passiveNodeIdentity(argument);
+      if (passive) {
+        recordPassiveUse(passive, site, inlineTextElement ?? (inserted ? receiver : undefined));
+        detachFragmentChild(passive);
+        continue;
+      }
+      if (!inserted && argument.type !== 'Identifier') continue;
       const fragment = fragmentIdentity(argument);
       if (fragment) {
         if (method === 'insertAdjacentElement' && inserted) continue;
@@ -983,15 +1103,23 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
     return false;
   };
   const markup = (node) => MARKUP_THAT_RUNS.test(stringPieces(node).join(''));
-  const recordMarkupScripts = (parts, length, mode) => {
-    for (const target of options.writtenScriptTargets?.(parts, length, mode) ?? []) externalScriptTargets.add(target);
+  const recordMarkupScripts = (parts, length, mode, node, via, scriptsAllowed = true) => {
+    const result = options.generatedMarkup?.(parts, length, mode);
+    if (!result) return;
+    for (const target of result.externalScripts) externalScriptTargets.add(target);
+    if (scriptsAllowed) {
+      for (const script of result.scripts) layers.push({ ...script, node, via });
+    } else if (scriptsAllowed === null && result.scripts.length) {
+      options.generatedMarkup(undefined, 0, mode);
+    }
   };
-  const recordFragmentScripts = (expression) => {
-    const html = evaluator.string(expression);
-    if (html) recordMarkupScripts([html], html.length, 'fragment');
+  const recordFragmentScripts = (expression, node, via) => {
+    const value = evaluator.value(expression);
+    if (!isPrimitive(value)) options.generatedMarkup?.(undefined, 0, 'fragment');
+    else if (typeof value === 'string' && value) recordMarkupScripts([value], value.length, 'fragment', node, via);
   };
-  const recordWrittenScripts = (method, args) => {
-    if (!args.length || !options.writtenScriptTargets) return;
+  const recordWrittenScripts = (method, args, node) => {
+    if (!args.length || !options.generatedMarkup) return;
     const parts = [];
     let length = 0;
     for (const argument of args) {
@@ -1009,7 +1137,7 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
       parts.push('\n');
       length++;
     }
-    recordMarkupScripts(parts, length);
+    recordMarkupScripts(parts, length, 'written', node, `document.${method}`);
   };
 
   // Whether an expression looks at where the visitor came from: document.referrer itself, a variable
@@ -1160,25 +1288,19 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
       }
     },
     Property(node, _state, ancestors) {
-      const fragment = fragmentIdentity(node.value);
-      if (fragment) escapeFragment(fragment, { start: node.start, block: statementBlock(ancestors) });
+      recordOpaqueChildUse(node.value, node, ancestors);
     },
     ArrayExpression(node, _state, ancestors) {
-      if (!domFragments.size) return;
       // Only nested literal spreads that flow straight into a call are handled by argument expansion.
       for (let index = ancestors.length - 2; ancestors[index]?.type === 'SpreadElement'; index -= 2) {
         const consumer = ancestors[index - 1]?.type;
         if (consumer === 'CallExpression' || consumer === 'NewExpression') return;
         if (consumer !== 'ArrayExpression') break;
       }
-      for (const item of node.elements) {
-        const fragment = fragmentIdentity(item);
-        if (fragment) escapeFragment(fragment, { start: node.start, block: statementBlock(ancestors) });
-      }
+      for (const item of node.elements) recordOpaqueChildUse(item, node, ancestors);
     },
     ReturnStatement(node, _state, ancestors) {
-      const fragment = fragmentIdentity(node.argument);
-      if (fragment) escapeFragment(fragment, { start: node.start, block: statementBlock(ancestors) });
+      recordOpaqueChildUse(node.argument, node, ancestors);
     },
     NewExpression(node, _state, ancestors) {
       if (isNewBrowser(node, 'WebSocket')) add('websocket', node);
@@ -1286,7 +1408,7 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
       }
       if ((method === 'write' || method === 'writeln') && documentObject(callee.object)) {
         if (node.arguments.some(markup)) { add('dom-injection', node); targeted(node, ancestors); }
-        recordWrittenScripts(method, args);
+        recordWrittenScripts(method, args, node);
       }
       if (method === 'insertAdjacentHTML') {
         if (markup(node.arguments[1])) { add('dom-injection', node); targeted(node, ancestors); }
@@ -1295,7 +1417,7 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
           const element = insertionElement(callee.object, true);
           const inside = position === 'afterbegin' || position === 'beforeend';
           const beside = position === 'beforebegin' || position === 'afterend';
-          if (element && (inside || (beside && element !== 'root'))) recordFragmentScripts(args[1]);
+          if (args.length >= 2 && element && (inside || (beside && element !== 'root'))) recordFragmentScripts(args[1], node, method);
         }
       }
       if (isLocationCall(callee)) {
@@ -1318,13 +1440,19 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
         recordElementProperty(callee.object, key, key === undefined ? undefined : node.arguments[1], node, ancestors);
         if (key === 'src') scriptAddress(callee.object, node.arguments[1], node, ancestors);
       }
+      if (['add', 'remove', 'replace', 'toggle'].includes(method) && property(callee.object) === 'sandbox') {
+        recordElementProperty(callee.object.object, 'sandbox', undefined, node, ancestors);
+      }
       if (method === 'removeAttribute' || method === 'toggleAttribute') {
         const key = evaluator.string(node.arguments[0])?.toLowerCase();
         const source = key === 'src' || key === 'srcdoc';
         const force = (source || key === 'type') && method === 'toggleAttribute' ? evaluator.value(node.arguments[1]) : undefined;
         const removesSource = source && (method === 'removeAttribute' || force === false);
         const removesType = key === 'type' && (method === 'removeAttribute' || force === false);
-        if (key === undefined || key === 'type' || removesSource) {
+        if (key === 'sandbox') {
+          const removesSandbox = method === 'removeAttribute' || evaluator.value(node.arguments[1]) === false;
+          recordElementProperty(callee.object, key, removesSandbox ? null : undefined, node, ancestors);
+        } else if (key === undefined || key === 'type' || removesSource) {
           recordElementProperty(callee.object, key, removesSource || removesType ? removeSourceByName : undefined, node, ancestors);
         } else if (key === 'src' || (key === 'srcdoc' && force !== true)) {
           markUncertainSource(callee.object, key === 'src' ? 'script' : 'iframe', ancestors);
@@ -1338,8 +1466,8 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
         if (noNamespace && (key === 'src' || key === 'srcdoc')) {
           recordElementProperty(callee.object, key, method === 'setAttributeNS' ? node.arguments[2] : null, node, ancestors);
           if (key === 'src' && method === 'setAttributeNS') scriptAddress(callee.object, node.arguments[2], node, ancestors);
-        } else if ((noNamespace || !isPrimitive(namespace)) && (key === undefined || key === 'type')) {
-          const value = noNamespace && key === 'type' ? (method === 'setAttributeNS' ? node.arguments[2] : null) : undefined;
+        } else if ((noNamespace || !isPrimitive(namespace)) && (key === undefined || key === 'type' || key === 'sandbox')) {
+          const value = noNamespace && key !== undefined ? (method === 'setAttributeNS' ? node.arguments[2] : null) : undefined;
           recordElementProperty(callee.object, key, value, node, ancestors);
         }
         if (!noNamespace && method === 'setAttributeNS' && (key === undefined || key === 'src' || key === 'srcdoc')) {
@@ -1359,10 +1487,10 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
           if (key === undefined || key === 'srcdoc') markUncertainSource(callee.object, 'iframe', ancestors);
         }
       }
-      if (method === 'replaceChildren' || (args.length && (method === 'append' || method === 'prepend'))) {
-        recordInlineScriptText(callee.object, node, method, ancestors, args);
-      }
-      recordElementArguments(node, method, args, ancestors);
+      const inlineTextElement = INLINE_CHILD_METHODS.has(method) &&
+        (args.length || (method !== 'append' && method !== 'prepend'))
+        ? recordInlineScriptText(callee.object, node, method, ancestors, args) : undefined;
+      recordElementArguments(node, method, args, ancestors, inlineTextElement);
       if (evaluator.isImportScripts(callee)) {
         for (const argument of args) {
           if (recordExternalScript(argument) === undefined) unresolvedImportScripts = true;
@@ -1408,11 +1536,16 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
     },
     AssignmentExpression(node, _state, ancestors) {
       const key = property(node.left);
-      const assignedFragment = fragmentIdentity(node.right);
-      if (assignedFragment) escapeFragment(assignedFragment, { start: node.start, block: statementBlock(ancestors) });
+      const passive = passiveNodeIdentity(node.left.object);
+      if (passive) recordPassiveUse(passive, { start: node.start, block: statementBlock(ancestors) });
+      recordOpaqueChildUse(node.right, node, ancestors);
       recordFragmentTextWrite(node.left, key, node, ancestors);
+      if (key === 'value' && property(node.left.object) === 'sandbox') {
+        recordElementProperty(node.left.object.object, 'sandbox', node.right, node, ancestors, node.operator);
+      }
       if (key === 'text' || key === 'textContent') recordInlineScriptText(node.left.object, node, key, ancestors);
-      if (key === 'src' || key === 'srcdoc') {
+      if (key === 'sandbox') recordElementProperty(node.left.object, key, node.right, node, ancestors, node.operator);
+      else if (key === 'src' || key === 'srcdoc') {
         if (key === 'src' || ['=', '+=', '||=', '&&=', '??='].includes(node.operator)) {
           recordElementProperty(node.left.object, key, node.right, node, ancestors, node.operator);
         } else markUncertainSource(node.left.object, 'iframe', ancestors);
@@ -1429,7 +1562,7 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
       if ((key === 'innerHTML' || key === 'outerHTML' || key === 'srcdoc') && markup(node.right)) { add('dom-injection', node); targeted(node, ancestors); }
       if ((key === 'innerHTML' || key === 'outerHTML') && node.operator === '=') {
         const element = insertionElement(node.left.object, true);
-        if (element && (key === 'innerHTML' || element !== 'root')) recordFragmentScripts(node.right);
+        if (element && (key === 'innerHTML' || element !== 'root')) recordFragmentScripts(node.right, node, key);
       }
       if (isLocationWrite(node.left)) {
         targeted(node, ancestors);
@@ -1439,6 +1572,8 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
     UpdateExpression(node, _state, ancestors) {
       if (node.argument.type !== 'MemberExpression') return;
       const key = property(node.argument);
+      const passive = passiveNodeIdentity(node.argument.object);
+      if (passive) recordPassiveUse(passive, { start: node.start, block: statementBlock(ancestors) });
       recordFragmentTextWrite(node.argument, key, node, ancestors);
       if (key === 'text' || key === 'textContent') recordInlineScriptText(node.argument.object, node, key, ancestors);
       if (key === undefined || key === 'type') recordElementProperty(node.argument.object, key, undefined, node, ancestors);
@@ -1467,7 +1602,7 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
     const tag = coverageElementTag(element);
     const firstInsertion = creationBlock && insertions.every(({ block }) => block === creationBlock)
       ? insertions.reduce((first, { start }) => Math.min(first, start), Infinity) : undefined;
-    if (tag === 'script') recordInlineScript(record);
+    if (tag === 'script') recordInlineScript(element, record);
     if (!sources.length) continue;
     if (tag === svgScriptTag) {
       const ordered = firstInsertion !== undefined && !handoffs.length && !sourceOrderUncertain &&
@@ -1508,12 +1643,16 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
         }
       }
     }
-    for (const { value, start, block, operator, html, unknownFallback } of sourceChanges) {
+    for (const source of sourceChanges) {
+      const { value, start, block, node, operator, html, unknownFallback } = source;
       if (value === null || value === removeSourceByName || (block === creationBlock && start < lastBeforeInsertion)) continue;
       if (isIframe) {
         const markup = operator === '=' ? iframeMarkup(value) : html;
         if (markup === undefined || unknownFallback) unresolvedIframeSrcdoc = true;
-        if (markup) recordMarkupScripts([markup], markup.length);
+        if (markup) {
+          const allowed = iframeScriptsAllowed(record, source, firstInsertion);
+          recordMarkupScripts([markup], markup.length, 'srcdoc', node, 'iframe.srcdoc', allowed ?? null);
+        }
         continue;
       }
       recordDOMScript(value);

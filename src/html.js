@@ -17,6 +17,8 @@ const REMOTE = /^(?:https?:)?\/\/[^/\s]/i;
 const MAX_ELEMENTS = 200;
 const MAX_FRAMES = 3; // how many frames deep srcdoc pages are read
 const HTML_START =/^\s*(<!doctype|<!--|<[a-z][a-z0-9-]*[\s>/])/i;
+export const allowsFrameScripts = (sandbox) => sandbox === undefined ||
+  /(?:^|[\t\n\f\r ])allow-scripts(?:$|[\t\n\f\r ])/i.test(sandbox);
 
 export function isJavaScriptType(type) {
   return SCRIPT_TYPES.test(type.trim());
@@ -135,33 +137,36 @@ export function extractScripts(text, depth = 0) {
   return extractHtmlScripts(text, depth);
 }
 
-export function extractWrittenScriptTargets(text, mode = 'written') {
-  return extractHtmlScripts(text, 0, mode).externalScripts;
+export function extractGeneratedMarkup(text, mode = 'written') {
+  const { externalScripts, chunks, incompleteGeneratedHTML } = extractHtmlScripts(text, 0, mode);
+  return { externalScripts, scripts: chunks.map(({ code, mode }) => ({ code, mode })), incomplete: incompleteGeneratedHTML };
 }
 
-function extractHtmlScripts(text, depth, mode = 'page') {
+function extractHtmlScripts(text, depth, mode = 'page', activeGeneratedMarkup = true) {
   // The content of a <title> or <style> is text, so a comment or quote left open in it ends with it. Inside
   // an SVG the same tags hold markup, and there it does not. Telling which applies takes a full HTML parser,
   // so a page where it matters is read both ways and whatever either reading finds is kept. Without an SVG,
   // MathML or <select>, the first reading is the right one, and the page is not called ambiguous.
-  const page = scan(text, depth, true, mode);
+  const page = scan(text, depth, true, mode, activeGeneratedMarkup);
   if (!page.clipped || mode === 'fragment') return page;
   const mixed = /<(?:svg|math|select)[\t\n\f\r />]/i.test(text);
-  if (mode === 'written' && !mixed) return page;
-  const other = scan(text, depth, false, mode);
+  if (mode !== 'page' && !mixed) return page;
+  const other = scan(text, depth, false, mode, false);
   const merged = (key, name) => [...new Map([...page[name], ...other[name]].map((item) => [key(item), item])).values()].sort((a, b) => a.base - b.base);
   return {
     kind: 'html',
-    chunks: merged((chunk) => `${chunk.base}:${chunk.end}:${chunk.label}:${chunk.code}`, 'chunks'),
+    // Only the primary reading can establish which generated inline scripts are active.
+    chunks: mode === 'page' ? merged((chunk) => `${chunk.base}:${chunk.end}:${chunk.label}:${chunk.code}`, 'chunks') : page.chunks,
     externalScripts: [...new Set([...page.externalScripts, ...other.externalScripts])],
     elements: merged((element) => `${element.base}:${element.kind}:${element.url}`, 'elements'),
     tags: Math.max(page.tags, other.tags),
     ambiguous: mixed || page.ambiguous || other.ambiguous,
+    incompleteGeneratedHTML: page.incompleteGeneratedHTML || (mode !== 'page' && activeGeneratedMarkup && mixed),
   };
 }
 
 /** One reading of a page. With `clip`, nothing opened inside a text element reaches past its closing tag. */
-function scan(text, depth, clip, mode) {
+function scan(text, depth, clip, mode, activeGeneratedMarkup) {
   const chunks = [];
   const externalScripts = [];
   // Markup that acts without any script: a meta refresh to another site, a remote frame kept out of sight.
@@ -185,10 +190,13 @@ function scan(text, depth, clip, mode) {
   let endless = false; // a script was found that never closes
   const foreign = []; // the open <svg> and <math> elements, and each <foreignObject> in them
   let foreignObjects = 0; // how many of those are a <foreignObject>, so that a stray end tag costs no search
+  const generated = mode !== 'page';
   const fragment = mode === 'fragment';
+  let generatedMarkupContinues = generated && activeGeneratedMarkup;
   let templateDepth = 0;
   let selectDepth = 0;
   let ambiguous = false;
+  let incompleteGeneratedHTML = false;
   const quoteEnd = { '"': searcher(text, /"/g), "'": searcher(text, /'/g) };
   // Where the open text elements close, innermost last. Nothing is read past `limit`, the nearest of them.
   const closings = [];
@@ -276,28 +284,35 @@ function scan(text, depth, clip, mode) {
       else if (foreign.at(-1) === tagName) foreign.pop();
     }
     const completeTag = cursor < limit && !noscript && !closings.length;
-    if (fragment && completeTag && !foreign.length) {
+    if (generated && completeTag && !foreign.length) {
       if (tagName === 'template') templateDepth = Math.max(0, templateDepth + (closingTag ? -1 : 1));
       if (tagName === 'select' && !templateDepth) selectDepth = Math.max(0, selectDepth + (closingTag ? -1 : 1));
-      if (tagName === 'plaintext' && !closingTag && !templateDepth && !selectDepth) break;
+      if (tagName === 'plaintext' && !closingTag && !templateDepth && !selectDepth) {
+        if (fragment) break;
+        generatedMarkupContinues = false;
+      }
     }
     if (closingTag) {
       if (tagName === 'noscript') noscript = false;
       continue;
     }
     // A standalone write must contain the full start tag to supply a reliable src.
-    const collectExternal = mode === 'page' || (completeTag && !templateDepth && !selectDepth);
+    const collectExternal = !generated || (completeTag && (!fragment || (!templateDepth && !selectDepth)));
+    const activeGeneratedContext = generatedMarkupContinues &&
+      !noscript && !closings.length && !templateDepth;
 
-    for (const { name: attributeName, raw, base } of attributes) {
-      const decoded = decodeEntities(raw);
-      if (/^on[a-z]+$/.test(attributeName) && decoded.trim()) {
-        // A handler is the body of a function, so it may return.
-        chunks.push({ code: decoded, base, end: base + raw.length, exact: decoded === raw, label: `${attributeName} handler`, body: true });
-      } else if (JAVASCRIPT_URL.test(decoded)) {
-        // A browser drops tabs and line breaks from the whole address, then undoes its percent escapes.
-        const skip = JAVASCRIPT_URL.exec(decoded)[0].length;
-        const code = percentDecode(decoded.slice(skip).replace(/[\t\n\r]/g, ''));
-        chunks.push({ code, base: base + Math.min(skip, raw.length), end: base + raw.length, exact: code === raw.slice(skip), label: `javascript: URL in ${attributeName}`, body: true });
+    if (!generated) {
+      for (const { name: attributeName, raw, base } of attributes) {
+        const decoded = decodeEntities(raw);
+        if (/^on[a-z]+$/.test(attributeName) && decoded.trim()) {
+          // A handler is the body of a function, so it may return.
+          chunks.push({ code: decoded, base, end: base + raw.length, exact: decoded === raw, label: `${attributeName} handler`, body: true });
+        } else if (JAVASCRIPT_URL.test(decoded)) {
+          // A browser drops tabs and line breaks from the whole address, then undoes its percent escapes.
+          const skip = JAVASCRIPT_URL.exec(decoded)[0].length;
+          const code = percentDecode(decoded.slice(skip).replace(/[\t\n\r]/g, ''));
+          chunks.push({ code, base: base + Math.min(skip, raw.length), end: base + raw.length, exact: code === raw.slice(skip), label: `javascript: URL in ${attributeName}`, body: true });
+        }
       }
     }
     const value = (wanted) => {
@@ -311,23 +326,34 @@ function scan(text, depth, clip, mode) {
       if (!closingOf.has(tagName)) closingOf.set(tagName, searcher(text, new RegExp(`</${tagName}(?=[\\s>/])`, 'gi')));
       const closing = closingOf.get(tagName)(at)?.index;
       if (closing < limit) closings.push(limit = closing);
-      else textToEnd = fragment && completeTag && !foreign.length;
+      else if (completeTag && !foreign.length) {
+        textToEnd = fragment;
+        generatedMarkupContinues = false;
+      }
     }
     // A frame's srcdoc is a page of its own, and its scripts run.
     const sandbox = fragment && tagName === 'iframe' ? value('sandbox') : undefined;
-    const activeFrame = !fragment || (collectExternal && !foreign.length &&
-      (sandbox === undefined || /(?:^|[\t\n\f\r ])allow-scripts(?:$|[\t\n\f\r ])/i.test(sandbox)));
+    const activeFrame = !fragment || (collectExternal && !foreign.length && allowsFrameScripts(sandbox));
+    const rawSandbox = generated && tagName === 'iframe' ? attributes.find((item) => item.name === 'sandbox')?.raw : undefined;
+    const activeGeneratedFrame = activeGeneratedContext && completeTag && !foreign.length && !selectDepth &&
+      allowsFrameScripts(rawSandbox === undefined ? undefined : decodeEntities(rawSandbox, true));
     const inner = tagName === 'iframe' && activeFrame ? attributes.find((item) => item.name === 'srcdoc') : undefined;
-    if (inner?.raw.trim() && depth >= MAX_FRAMES) ambiguous = true;
-    else if (inner?.raw.trim()) {
-      const page = extractHtmlScripts(decodeEntities(inner.raw, fragment), depth + 1, mode);
-      for (const chunk of page.chunks) chunks.push({ ...chunk, base: inner.base, end: inner.base + inner.raw.length, exact: false, label: `${chunk.label} in srcdoc`, ...(chunk.pair && { pair: `${inner.base}/${chunk.pair}` }) });
+    if (inner?.raw.trim() && depth >= MAX_FRAMES) {
+      ambiguous = true;
+      incompleteGeneratedHTML ||= activeGeneratedFrame;
+    } else if (inner?.raw.trim()) {
+      const page = extractHtmlScripts(decodeEntities(inner.raw, fragment || activeGeneratedFrame), depth + 1, mode, activeGeneratedFrame);
+      for (const chunk of page.chunks) {
+        if (generated) chunks.push({ ...chunk, base: inner.base, end: inner.base + inner.raw.length });
+        else chunks.push({ ...chunk, base: inner.base, end: inner.base + inner.raw.length, exact: false, label: `${chunk.label} in srcdoc`, ...(chunk.pair && { pair: `${inner.base}/${chunk.pair}` }) });
+      }
       if (page.ambiguous) ambiguous = true;
+      if (page.incompleteGeneratedHTML) incompleteGeneratedHTML = true;
       if (collectExternal) externalScripts.push(...page.externalScripts);
       for (const element of page.elements ?? []) elements.push({ ...element, base: open, end: at });
     }
     if (textToEnd) break;
-    if (elements.length < MAX_ELEMENTS) {
+    if (!generated && elements.length < MAX_ELEMENTS) {
       if (tagName === 'meta' && (value('http-equiv') ?? '').trim().toLowerCase() === 'refresh') {
         const target = /^\s*([\d.]*)\s*[;,]?\s*(?:url\s*=\s*)?["']?\s*(.*?)["']?\s*$/i.exec((value('content') ?? '').slice(0, 2048).trim());
         // A data: or javascript: address is a page or code of the sender's own making, which is not read here.
@@ -342,9 +368,14 @@ function scan(text, depth, clip, mode) {
       }
     }
     if (tagName !== 'script') continue;
-    const isJavaScript = isJavaScriptType(value('type') ?? '');
+    const type = value('type') ?? '';
+    const isJavaScript = isJavaScriptType(type);
     const svgSource = foreign.at(-1) === 'svg' ? value('href') ?? value('xlink:href') : undefined;
     const src = svgSource ?? value('src');
+    const module = type.toLowerCase() === 'module';
+    const activeGeneratedScript = activeGeneratedContext && (!fragment || depth > 0) &&
+      isJavaScript && (module || type.trim().toLowerCase() !== 'module');
+    if (activeGeneratedScript && !completeTag) incompleteGeneratedHTML = true;
     const external = collectExternal && src?.trim() && isJavaScript;
     if (!fragment && external) externalScripts.push(src);
     const foreignSelfClosing = selfClosing && foreign.length;
@@ -367,9 +398,15 @@ function scan(text, depth, clip, mode) {
     }
     end = within(end);
     // Direct fragment scripts are inert. A nested srcdoc runs complete external script elements.
-    if (fragment && depth > 0 && external && !endless && end < limit && tagEnd(end)?.index < limit) externalScripts.push(src);
+    const completeScript = generated && !endless && end < limit && tagEnd(end)?.index < limit;
+    if (fragment && depth > 0 && external && completeScript) externalScripts.push(src);
     const body = text.slice(at, end);
-    if (isJavaScript && body.trim()) {
+    if (activeGeneratedScript && !completeScript) incompleteGeneratedHTML = true;
+    if (activeGeneratedScript && completeTag && completeScript && src === undefined && body.trim()) {
+      if (foreign.length) incompleteGeneratedHTML = true;
+      else chunks.push({ code: body, base: at, end, mode: module ? 'module' : 'script' });
+    }
+    if (!generated && isJavaScript && body.trim()) {
       const svg = foreign.length ? svgCode(body) : undefined;
       if (svg?.doubtful) ambiguous = true;
       const pair = svg && svg.code !== body ? `${at}-${end}` : undefined;
@@ -380,5 +417,5 @@ function scan(text, depth, clip, mode) {
   }
 
   chunks.sort((a, b) => a.base - b.base);
-  return { kind: 'html', chunks, externalScripts, elements, tags, clipped, ambiguous };
+  return { kind: 'html', chunks, externalScripts, elements, tags, clipped, ambiguous, incompleteGeneratedHTML };
 }
