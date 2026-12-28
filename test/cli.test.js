@@ -523,6 +523,28 @@ test('CLI reports unresolved inline text and srcdoc after native fragment transf
   assert.ok(report.coverage.reasons.includes('unresolved_iframe_srcdoc'));
 });
 
+test('CLI reports unresolved inline text and srcdoc from positional fragment mutations', () => {
+  const source = `const fragment = document.createDocumentFragment();
+    const placeholder = document.createElement('div');
+    const script = document.createElement('script');
+    const frame = document.createElement('iframe');
+    fragment.insertBefore(placeholder, null);
+    fragment.insertBefore(script, placeholder);
+    fragment.replaceChild(frame, placeholder);
+    script.textContent = runtimeCode;
+    frame.srcdoc = runtimeMarkup;
+    document.body.append(fragment);`;
+  const result = invoke(['analyze', '-', '--json'], source);
+  assert.equal(result.status, 0, result.stderr);
+  const report = JSON.parse(result.stdout);
+  assert.equal(report.input.unresolvedDOMInlineScripts, true);
+  assert.equal(report.input.unresolvedIframeSrcdoc, true);
+  assert.equal(report.verdict.confidence, 'medium');
+  assert.equal(report.coverage.state, 'partial');
+  assert.ok(report.coverage.reasons.includes('unresolved_dom_inline_script'));
+  assert.ok(report.coverage.reasons.includes('unresolved_iframe_srcdoc'));
+});
+
 test('CLI reports an unknown DOM script destination inserted via a literal spread', () => {
   const source = `const script = document.createElement('script');
     script.src = runtimePath;

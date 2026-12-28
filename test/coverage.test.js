@@ -856,6 +856,77 @@ test('fragment transfer respects direct removals, detached fragments and reuse a
   assert.equal(report.deobfuscated.layers.length, 1);
 });
 
+test('positional fragment mutations use the remaining direct children and their state at connection', () => {
+  const report = analyze(`
+    const fragment = document.createDocumentFragment();
+    const other = document.createDocumentFragment();
+    const anchor = document.createElement('div');
+    const reference = anchor;
+    const external = document.createElement('script');
+    external.src = './old-external.js';
+    const replaced = document.createElement('script');
+    replaced.src = './replaced.js';
+    const inline = document.createElement('script');
+    inline.text = "import('./old-inline.js')";
+    const frame = document.createElement('iframe');
+    frame.srcdoc = '<script src="./old-frame.js"></script>';
+
+    fragment.insertBefore(external, null);
+    fragment.append(anchor, replaced);
+    fragment.insertBefore(inline, reference);
+    other.append(frame);
+    fragment.replaceChild(frame, replaced);
+    fragment.replaceChild(inline, inline);
+    document.head.append(other);
+    external.src = './external.js';
+    inline.type = 'module';
+    inline.textContent = "export * from './inline.js'";
+    frame.srcdoc = '<script src="./frame.js"></script>';
+    document.head.append(fragment);
+  `);
+  assert.deepEqual(report.input.externalScripts, ['./external.js', './frame.js', './inline.js']);
+  assert.equal(report.deobfuscated.layers.length, 1);
+  assert.equal(report.verdict.confidence, 'medium');
+});
+
+test('positional fragment mutations cannot connect a script through an invalid reference', () => {
+  for (const [setup, operation] of [
+    ['', 'fragment.insertBefore(script)'],
+    ['', 'fragment.replaceChild(script, null)'],
+    ['other.append(reference);', 'fragment.insertBefore(script, reference)'],
+    ['fragment.append(reference); reference.remove();', 'fragment.replaceChild(script, reference)'],
+    ['fragment.append(reference); other.append(reference);', 'fragment.replaceChild(script, reference)'],
+    ['fragment.append(reference); document.body.append(reference);', 'fragment.insertBefore(script, reference)'],
+    ['parent.append(reference); fragment.append(parent);', 'fragment.insertBefore(script, reference)'],
+  ]) {
+    const report = analyze(`
+      const fragment = document.createDocumentFragment();
+      const other = document.createDocumentFragment();
+      const parent = document.createElement('div');
+      const reference = document.createElement('span');
+      const script = document.createElement('script');
+      script.src = './invalid.js';
+      ${setup}
+      ${operation};
+      document.head.append(fragment);
+    `);
+    assert.deepEqual(report.input.externalScripts, [], operation);
+  }
+});
+
+test('an opaque use of an ordinary fragment child preserves unrelated script coverage', () => {
+  const report = analyze(`
+    const fragment = document.createDocumentFragment();
+    const reference = document.createElement('div');
+    const script = document.createElement('script');
+    script.src = './connected.js';
+    fragment.append(reference, script);
+    document.body.contains(reference);
+    document.head.append(fragment);
+  `);
+  assert.deepEqual(report.input.externalScripts, ['./connected.js']);
+});
+
 test('fragment coverage requires a native fragment and same-block direct children and connection', () => {
   const report = analyze(`
     function shadow(document) {
