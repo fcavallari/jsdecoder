@@ -140,6 +140,8 @@ These are static signals for review, not proof that code is malicious or safe.
 
 Network flow checks resolve absolute destinations from native `URL` objects and stable aliases, including `.href`. Native `Request` objects passed to `fetch()` supply the destination and any inherited body. The analysis follows the effective `body` in traceable options records, including bounded object spreads and static computed keys. Lexically resolved callbacks with stable parameters can receive data from recognized clipboard promises and DOM collections. Keyboard events require a recognizable browser receiver or a bare browser handler. Detected method replacements on traceable receivers invalidate callback and event links.
 
+XHR flow follows stable aliases to the same instance and distinguishes definite reassignments in a straight-line block. On a traceable instance, `open()` establishes the request used by the next `send()`, including after an earlier request was sent or aborted. For a known `GET` or `HEAD`, only data in the URL can contribute to the flow. Conditional openings can contribute several candidate destinations, with up to three named per occurrence. Loops, callbacks, escaped instances, and branches with several openings can retain conservative candidates.
+
 **Over-reports.**
 - Flow tracking is not path-sensitive: a variable that ever held a cookie is treated as holding it everywhere, so a request may be flagged although the sensitive value was not in it.
 - Reads of `.value` from an opaque receiver can count as form values. Traceable ordinary records are read by their selected property, and form-flow findings require an absolute destination.
