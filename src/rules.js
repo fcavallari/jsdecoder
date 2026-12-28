@@ -100,7 +100,6 @@ export function createHelpers(evaluator, bindingKey) {
   const isLocationCall = (callee) => ['replace', 'assign'].includes(property(callee)) && locationObject(callee.object);
   // Rebinding an alias does not write to the browser's location property.
   const isLocationWrite = (left) => locationProperty(left) || (property(left) === 'href' && locationObject(left.object));
-  const isSendBeacon = (callee) => property(callee) === 'sendBeacon' && evaluator.isNavigator(callee.object);
   const clipboardObject = (node, depth = 0) => {
     if (!node || depth >= 16) return false;
     if (property(node) === 'clipboard') return evaluator.isNavigator(node.object);
@@ -140,7 +139,7 @@ export function createHelpers(evaluator, bindingKey) {
     if (node?.type === 'TemplateLiteral') return node.quasis[0].value.cooked ?? undefined;
     return undefined;
   };
-  return { property, globalObject, browserObject, documentObject, isLocationCall, isLocationWrite, isSendBeacon, clipboardObject, isClipboardRead, isCall, isNew, isNewBrowser, stringPieces, prefix, documentAliases };
+  return { property, globalObject, browserObject, documentObject, isLocationCall, isLocationWrite, clipboardObject, isClipboardRead, isCall, isNew, isNewBrowser, stringPieces, prefix, documentAliases };
 }
 
 /**
@@ -759,7 +758,7 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
       (property(target) === 'parentNode' && insertionElement(target.object)));
   };
   const expandLiteralSpreads = (args) => {
-    if (!args.some((argument) => argument.type === 'SpreadElement')) return args;
+    if (!args.some((argument) => argument?.type === 'SpreadElement')) return args;
     const expanded = [];
     let remaining = 256;
     const append = (items, depth) => {
@@ -1690,7 +1689,7 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
   for (const capture of cardCaptures) add('card-data-to-wrapper', capture, 'Card field values passed to a send wrapper; destination not established.');
   for (const capture of checkoutReplacement(ast, evaluator, property, cardCaptures)) add('stripe-checkout-replacement', capture, 'Stripe iframe replacement and card-field capture in connected callbacks; destination not established.');
   const isDocumentElement = (node) => insertionElement(node) != null;
-  for (const flow of collectFlows(ast, evaluator, { ...helpers, resolveNetworkURL, isDocumentElement }, bindingKey)) {
+  for (const flow of collectFlows(ast, evaluator, { ...helpers, resolveNetworkURL, isDocumentElement, expandLiteralSpreads }, bindingKey)) {
     add(flow.id, flow.node, flow.detail);
   }
   for (const node of collectRtcExecution(ast, evaluator, helpers, sinkOf)) add('webrtc-code-execution', node, 'WebRTC message data → JavaScript execution (static trace)');

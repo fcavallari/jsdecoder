@@ -6,6 +6,7 @@
 import { full, fullAncestor } from 'acorn-walk';
 import { UNKNOWN } from './fold.js';
 import { patternIdentifiers } from './scope.js';
+import { collectNetworkCalls } from './network-calls.js';
 
 const KEY_EVENTS = new Set(['keydown', 'keyup', 'keypress']);
 const CLIPBOARD_EVENTS = new Set(['paste', 'copy', 'cut']);
@@ -195,9 +196,10 @@ function requestAddresses() {
 
 export function collectFlows(ast, evaluator, helpers, bindingOf) {
   const {
-    property, documentObject, isLocationCall, isLocationWrite, isSendBeacon, isClipboardRead, isNewBrowser, prefix,
+    property, documentObject, isLocationCall, isLocationWrite, isClipboardRead, isNewBrowser, prefix,
     resolveNetworkURL, isDocumentElement,
   } = helpers;
+  const { invocations, optionsReads } = collectNetworkCalls(ast, evaluator, helpers, bindingOf);
   const keyOf = (node) => node?.type === 'Identifier' ? bindingOf(node) : undefined;
   const tainted = new Map(); // binding -> Set of kinds
   const keyParams = new Set(); // first parameter of key event listeners
@@ -224,7 +226,6 @@ export function collectFlows(ast, evaluator, helpers, bindingOf) {
   const fieldListeners = new WeakSet();
   const receiverArguments = new Map(); // parameter binding -> argument binding, when consistent across calls
   const minimumArity = new Map();
-  const fetchParameters = new Set(); // an anonymous inline call passes the browser API to `fetch`
   const writes = new Map();
   const flows = [];
   const records = new WeakMap();
@@ -281,8 +282,6 @@ export function collectFlows(ast, evaluator, helpers, bindingOf) {
     return entries;
   };
   const entriesOf = (node) => node && grouped(literalKeys, node, () => readEntries(node, 0, { left: MAX_RECORD_ENTRIES }));
-  const isNativeFetch = (callee) => (name(callee) === 'fetch' && !bindingOf.isBound(callee)) ||
-    evaluator.nativeName(callee) === 'fetch' || evaluator.isBrowserGlobal(callee, 'fetch');
   const isMemberRead = (node, ancestors) => {
     const member = ancestors.at(-2);
     if (member?.type !== 'MemberExpression' || member.object !== node) return false;
@@ -633,9 +632,8 @@ export function collectFlows(ast, evaluator, helpers, bindingOf) {
       const localAlias = declarator && parent.init === node && ancestors.at(-4)?.type !== 'ExportNamedDeclaration' &&
         evaluator.definitionAt(parent.id, null) === node;
       const recordSpread = parent?.type === 'SpreadElement' && ancestors.at(-3)?.type === 'ObjectExpression';
-      const optionsRead = parent?.arguments?.[1] === node && parent.arguments[0].type !== 'SpreadElement' &&
-        ((parent.type === 'CallExpression' && isNativeFetch(parent.callee)) ||
-        (parent.type === 'NewExpression' && evaluator.isRequestConstructor(parent.callee)));
+      const optionsRead = optionsReads.has(node) || (parent?.type === 'NewExpression' &&
+        parent.arguments[1] === node && parent.arguments[0].type !== 'SpreadElement' && evaluator.isRequestConstructor(parent.callee));
       if (!memberRead && !localAlias && !recordSpread && !optionsRead && !(declarator && parent.id === node)) markUncertain(node);
     }
     if (node.type === 'ThisExpression') {
@@ -694,12 +692,6 @@ export function collectFlows(ast, evaluator, helpers, bindingOf) {
         const spread = node.arguments.findIndex((argument) => argument.type === 'SpreadElement');
         const arity = Math.min(target.params.length, spread === -1 ? node.arguments.length : spread);
         minimumArity.set(target, Math.min(minimumArity.get(target) ?? arity, arity));
-        if (node.callee === target && !target.id) {
-          const index = target.params.findLastIndex((param) => name(param) === 'fetch');
-          if (index >= 0 && index < arity && evaluator.nativeName(node.arguments[index]) === 'fetch') {
-            fetchParameters.add(keyOf(target.params[index]));
-          }
-        }
         for (let index = 0; index < arity; index++) {
           const id = keyOf(target.params[index]);
           if (!id) continue;
@@ -976,17 +968,17 @@ export function collectFlows(ast, evaluator, helpers, bindingOf) {
     if (node.type === 'CallExpression') {
       if (isClipboardEventRead(node.callee)) flows.push({ id: 'clipboard-access', node });
       const method = property(node.callee);
-      const calleeBinding = keyOf(node.callee);
-      const fetchCall = isNativeFetch(node.callee) || (fetchParameters.has(calleeBinding) && !writes.has(calleeBinding));
-      if (fetchCall) {
+      const invocation = invocations.get(node);
+      if (invocation?.kind === 'fetch') {
         flows.push({ id: 'network-request', node });
-        const { kinds, to } = fetchFlow(node.arguments);
+        const { kinds, to } = fetchFlow(invocation.args);
         report(node, kinds, to, 'fetch');
-      } else if (isSendBeacon(node.callee)) {
+      } else if (invocation?.kind === 'sendBeacon') {
         flows.push({ id: 'network-request', node });
-        const kinds = taintOf(node.arguments[0]);
-        taintOf(node.arguments[1], kinds);
-        report(node, kinds, destination(node.arguments[0]), 'sendBeacon');
+        const [input, payload] = invocation.args;
+        const kinds = taintOf(input);
+        taintOf(payload, kinds);
+        report(node, kinds, destination(input), 'sendBeacon');
       } else if (method === 'send') {
         const request = requestReceivers.get(node);
         const socket = request?.creation ? undefined : holder(node.callee.object)?.socket;
