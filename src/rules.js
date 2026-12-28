@@ -205,13 +205,25 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
       return undefined;
     }
   };
-  const scriptSpecifier = (expression) => {
+  const urlReference = (expression) => {
     const reference = definitionMatching(expression, (node) => isURLConstruction(node) || property(node) === 'href');
-    const url = property(reference) === 'href' ? urlConstruction(reference.object) : reference;
-    if (!url) return evaluator.string(expression);
-    if (mutatedURLs.has(url)) return undefined;
+    return property(reference) === 'href' ? urlConstruction(reference.object) : reference;
+  };
+  const resolvedURL = (url) => {
+    if (!url || mutatedURLs.has(url)) return undefined;
     if (!resolvedURLs.has(url)) resolvedURLs.set(url, resolveURLSpecifier(url));
     return resolvedURLs.get(url);
+  };
+  const scriptSpecifier = (expression) => {
+    const url = urlReference(expression);
+    return url ? resolvedURL(url) : evaluator.string(expression);
+  };
+  const resolveNetworkURL = (expression) => {
+    const specifier = resolvedURL(urlReference(expression))?.replace(/[\t\n\r]/g, '')
+      .replace(/^[\u0000-\u0020]+|[\u0000-\u0020]+$/g, '');
+    // Module-relative references retain the source text, so only an explicit network URL proves the destination.
+    if (specifier && /^(?:https?|wss?):\/\/[^/?#]/i.test(specifier)) return specifier;
+    return undefined;
   };
   const recordExternalScript = (expression, node, via) => {
     const specifier = scriptSpecifier(expression);
@@ -1677,7 +1689,10 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
   const cardCaptures = cardDataToWrapper(ast, evaluator, property);
   for (const capture of cardCaptures) add('card-data-to-wrapper', capture, 'Card field values passed to a send wrapper; destination not established.');
   for (const capture of checkoutReplacement(ast, evaluator, property, cardCaptures)) add('stripe-checkout-replacement', capture, 'Stripe iframe replacement and card-field capture in connected callbacks; destination not established.');
-  for (const flow of collectFlows(ast, evaluator, helpers, bindingKey)) add(flow.id, flow.node, flow.detail);
+  const isDocumentElement = (node) => insertionElement(node) != null;
+  for (const flow of collectFlows(ast, evaluator, { ...helpers, resolveNetworkURL, isDocumentElement }, bindingKey)) {
+    add(flow.id, flow.node, flow.detail);
+  }
   for (const node of collectRtcExecution(ast, evaluator, helpers, sinkOf)) add('webrtc-code-execution', node, 'WebRTC message data → JavaScript execution (static trace)');
 
   // Triage signals, never additional risk points. Preserve the stronger

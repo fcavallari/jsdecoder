@@ -9,9 +9,16 @@ import { patternIdentifiers } from './scope.js';
 
 const KEY_EVENTS = new Set(['keydown', 'keyup', 'keypress']);
 const CLIPBOARD_EVENTS = new Set(['paste', 'copy', 'cut']);
+const FIELD_EVENTS = new Set(['change', 'input', 'submit', 'focus', 'blur', 'click']);
+const CALLBACK_METHODS = new Set(['then', 'forEach', 'map', 'addEventListener', 'from', 'filter', 'slice']);
+const GLOBAL_RECEIVER = Symbol('browser global');
+const DOCUMENT_RECEIVER = Symbol('browser document');
+const ARRAY_RECEIVER = Symbol('browser Array');
 const KEY_PROPERTIES = new Set(['key', 'keyCode', 'which', 'code', 'charCode']);
 const EVENT_TARGETS = ['target', 'currentTarget', 'srcElement'];
 const MAX_PARTS = 8; // properties of one record followed by name; with more, the whole record counts
+const MAX_RECORD_ENTRIES = 256;
+const MAX_RECORD_DEPTH = 8;
 const LABELS = { cookie: 'cookies', storage: 'browser storage', form: 'form values', keys: 'keystrokes', clipboard: 'clipboard text' };
 const REACH = { relative: 0, unresolved: 1, absolute: 2 };
 const ALWAYS_SENSITIVE = new Set(['cookie', 'keys', 'clipboard']);
@@ -129,12 +136,16 @@ function requestAddresses() {
 }
 
 export function collectFlows(ast, evaluator, helpers, bindingOf) {
-  const { property, documentObject, isLocationCall, isLocationWrite, isSendBeacon, isClipboardRead, isNewBrowser, prefix } = helpers;
+  const {
+    property, documentObject, isLocationCall, isLocationWrite, isSendBeacon, isClipboardRead, isNewBrowser, prefix,
+    resolveNetworkURL, isDocumentElement,
+  } = helpers;
   const keyOf = (node) => node?.type === 'Identifier' ? bindingOf(node) : undefined;
   const tainted = new Map(); // binding -> Set of kinds
   const keyParams = new Set(); // first parameter of key event listeners
   const clipboardParams = new Set();
-  const globalHandlers = []; // given to a bare addEventListener, which the script may have replaced
+  const fieldEventParams = new Set();
+  const eventHandlers = [];
   const takenOut = []; // { value, member }: const { member: value } = object
   const opens = [];
   const functionBindings = new Set();
@@ -145,7 +156,9 @@ export function collectFlows(ast, evaluator, helpers, bindingOf) {
   const recursive = new Set(); // functions that call themselves
   const fields = new Set(); // bindings that hold a form field
   const fieldLists = new Set(); // bindings that hold a list of them
-  const listenerThis = new WeakSet(); // `this` where it is the element an event happened on
+  const replacedMethods = new Map();
+  const listenerThis = new WeakMap(); // `this` -> the regular function that supplies it
+  const fieldListeners = new WeakSet();
   const receiverArguments = new Map(); // parameter binding -> argument binding, when consistent across calls
   const minimumArity = new Map();
   const fetchParameters = new Set(); // an anonymous inline call passes the browser API to `fetch`
@@ -153,25 +166,13 @@ export function collectFlows(ast, evaluator, helpers, bindingOf) {
   const flows = [];
   const records = new WeakMap();
   const uncertainRecords = new WeakSet();
+  const literalKeys = new WeakMap();
+  const destructuredLiteralKeys = new WeakMap();
+  const patternKey = ({ computed, key }) => (computed ? evaluator.string(key) : key.name ?? String(key.value));
 
   const opaqueProducer = (node) => {
     const expression = node.type === 'ChainExpression' ? node.expression : node;
     return ['CallExpression', 'NewExpression', 'AwaitExpression'].includes(expression.type) && evaluator.value(node) === UNKNOWN;
-  };
-  const isRecord = (node) => {
-    if (node?.type !== 'ObjectExpression') return false;
-    let ownValue = false;
-    for (const entry of node.properties) {
-      if (entry.type !== 'Property' || entry.kind !== 'init') return false;
-      const key = (entry.computed ? undefined : name(entry.key)) ?? entry.key.value;
-      if (key === undefined || key === '__proto__') return false;
-      if (key === 'value') {
-        // An opaque producer can return form data that the taint pass cannot follow.
-        if (given(entry.value).some(opaqueProducer)) return false;
-        ownValue = true;
-      }
-    }
-    return ownValue;
   };
   const recordOrigin = (node) => {
     if (!node) return undefined;
@@ -182,7 +183,7 @@ export function collectFlows(ast, evaluator, helpers, bindingOf) {
       aliases.add(current);
       current = evaluator.definitionAt(current);
     }
-    const origin = records.has(current) ? records.get(current) : isRecord(current) ? current : undefined;
+    const origin = records.has(current) ? records.get(current) : current?.type === 'ObjectExpression' ? current : undefined;
     if (current) records.set(current, origin);
     for (const alias of aliases) records.set(alias, origin);
     return origin;
@@ -191,6 +192,34 @@ export function collectFlows(ast, evaluator, helpers, bindingOf) {
     const origin = recordOrigin(node);
     if (origin) uncertainRecords.add(origin);
   };
+  const markReceiverUncertain = (member) => {
+    if (member?.type !== 'MemberExpression') return;
+    let receiver = member.object;
+    while (receiver.type === 'MemberExpression') receiver = receiver.object;
+    markUncertain(receiver);
+  };
+  // Resolve only plain, unescaped records. Spreads are applied in source order, so later keys win.
+  const readEntries = (node, depth, budget, literalSnapshot = false) => {
+    const origin = recordOrigin(node);
+    if (!origin || (!literalSnapshot && uncertainRecords.has(origin)) || depth > MAX_RECORD_DEPTH) return undefined;
+    const entries = new Map();
+    for (const entry of origin.properties) {
+      if (--budget.left < 0) return undefined;
+      if (entry.type === 'SpreadElement') {
+        const spread = readEntries(entry.argument, depth + 1, budget);
+        if (!spread) return undefined;
+        for (const [key, value] of spread) entries.set(key, value);
+      } else {
+        const key = patternKey(entry);
+        if (entry.kind !== 'init' || key === undefined || key === '__proto__') return undefined;
+        entries.set(key, entry.value);
+      }
+    }
+    return entries;
+  };
+  const entriesOf = (node) => node && grouped(literalKeys, node, () => readEntries(node, 0, { left: MAX_RECORD_ENTRIES }));
+  const isNativeFetch = (callee) => (name(callee) === 'fetch' && !bindingOf.isBound(callee)) ||
+    evaluator.nativeName(callee) === 'fetch' || evaluator.isBrowserGlobal(callee, 'fetch');
   const isMemberRead = (node, ancestors) => {
     const member = ancestors.at(-2);
     if (member?.type !== 'MemberExpression' || member.object !== node) return false;
@@ -207,7 +236,7 @@ export function collectFlows(ast, evaluator, helpers, bindingOf) {
   };
 
   const destination = (node) => {
-    const text = node ? prefix(node) : undefined;
+    const text = node ? resolveNetworkURL(node) ?? prefix(node) : undefined;
     if (text === undefined || text === '') return { kind: 'unresolved', label: 'a destination built at run time' };
     const trimmed = text.trim();
     if (/^([a-z][a-z0-9+.-]*:)?\/\//i.test(trimmed)) return { kind: 'absolute', label: trimmed.replace(/[?#].*$/, '').slice(0, 80) };
@@ -225,17 +254,36 @@ export function collectFlows(ast, evaluator, helpers, bindingOf) {
     }
     return false;
   };
-  const isClipboardEventTarget = (node) => resolvesTo(node, (target) =>
-    documentObject(target) || evaluator.isGlobalObject(target) ||
-    (['body', 'documentElement'].includes(property(target)) && documentObject(target.object)) ||
-    (target.type === 'CallExpression' && ['querySelector', 'getElementById'].includes(property(target.callee)) &&
-      documentObject(target.callee.object)));
+  const receiverIdentity = (node) => {
+    if (documentObject(node)) return DOCUMENT_RECEIVER;
+    if (evaluator.isGlobalObject(node)) return GLOBAL_RECEIVER;
+    if (evaluator.isBrowserGlobal(node, 'Array')) return ARRAY_RECEIVER;
+    for (let depth = 0; node && depth < 16; depth++) {
+      const target = node.type === 'ChainExpression' ? node.expression : evaluator.definitionAt(node);
+      if (!target) return keyOf(node) ?? node;
+      node = target;
+    }
+    return undefined;
+  };
+  const methodAvailable = (receiver, method) => !replacedMethods.size || !replacedMethods.get(receiverIdentity(receiver))?.has(method);
+  const recordMethodWrite = (target) => {
+    const method = property(target);
+    if (CALLBACK_METHODS.has(method)) grouped(replacedMethods, receiverIdentity(target.object), () => new Set()).add(method);
+  };
+  const isDOMTarget = (node, depth = 0) => depth < 8 && (isDocumentElement(node) || resolvesTo(node, (target) =>
+    documentObject(target) ||
+    (property(target) === 'activeElement' && documentObject(target.object)) ||
+    (target.type === 'CallExpression' &&
+      ['querySelector', 'getElementById', 'createElement', 'createElementNS', 'closest'].includes(property(target.callee)) &&
+      isDOMTarget(target.callee.object, depth + 1))));
+  const isBrowserEventTarget = (node) => isDOMTarget(node) || evaluator.isGlobalObject(node);
+  const unboundElement = (node) => name(node) && !bindingOf.isBound(node);
+  const isFieldEventParam = (node) => resolvesTo(node, (target) => fieldEventParams.has(keyOf(target)) && !writes.has(keyOf(target)));
   const noteClipboardParam = (handler) => {
     const params = evaluator.functionNode(handler)?.params;
     const key = keyOf(params?.[0]);
-    if (key && !params.slice(1).some((param) => keyOf(param) === key)) clipboardParams.add(key);
+    if (key && !writes.has(key) && !params.slice(1).some((param) => keyOf(param) === key)) clipboardParams.add(key);
   };
-  const patternKey = ({ computed, key }) => (computed ? evaluator.string(key) : key.name ?? String(key.value));
   const keyHandlers = new Set(); // one handler is often registered at many sites
   const noteKeyParam = (handler) => {
     const listener = evaluator.functionNode(handler);
@@ -243,10 +291,16 @@ export function collectFlows(ast, evaluator, helpers, bindingOf) {
     keyHandlers.add(listener);
     const [first] = listener.params;
     const param = first?.type === 'AssignmentPattern' ? first.left : first;
-    if (param?.type !== 'ObjectPattern') { if (keyOf(param)) keyParams.add(keyOf(param)); return; }
+    if (param?.type !== 'ObjectPattern') {
+      const key = keyOf(param);
+      if (key && !writes.has(key) && !listener.params.slice(1).some((other) => keyOf(other) === key)) keyParams.add(key);
+      return;
+    }
     for (const property of param.properties) {
-      if (property.type === 'RestElement') keyParams.add(keyOf(property.argument));
-      else if (KEY_PROPERTIES.has(patternKey(property))) markPattern(property.value, new Set(['keys']));
+      const binding = property.type === 'RestElement' ? property.argument : property.value;
+      if (patternIdentifiers(binding).some((identifier) => writes.has(keyOf(identifier)))) continue;
+      if (property.type === 'RestElement') keyParams.add(keyOf(binding));
+      else if (KEY_PROPERTIES.has(patternKey(property))) markPattern(binding, new Set(['keys']));
     }
   };
   const noteTakenOut = (pattern, object) => {
@@ -267,21 +321,33 @@ export function collectFlows(ast, evaluator, helpers, bindingOf) {
     if (node.type === 'Identifier') return fieldLists.has(keyOf(node));
     if (node.type === 'ArrayExpression') return node.elements.length === 1 && node.elements[0]?.type === 'SpreadElement' && isFieldList(node.elements[0].argument, depth + 1);
     // document.forms, form.elements, and a form itself: document.forms[0].card
-    if (node.type === 'MemberExpression') return ['elements', 'forms'].includes(property(node)) || (node.object.type === 'MemberExpression' && property(node.object) === 'forms');
+    if (node.type === 'MemberExpression') {
+      const key = property(node);
+      if (key === 'forms') return documentObject(node.object);
+      if (key === 'elements') return isDOMTarget(node.object) || unboundElement(node.object) || isFieldList(node.object, depth + 1);
+      return property(node.object) === 'forms' && documentObject(node.object.object);
+    }
     if (node.type !== 'CallExpression') return false;
     const method = property(node.callee) ?? '';
-    return /^(querySelectorAll|getElementsBy(Name|TagName|ClassName))$/.test(method) || ['$', 'jQuery'].includes(name(node.callee)) ||
-      (method === 'from' && isFieldList(node.arguments[0], depth + 1)) || (['filter', 'slice'].includes(method) && isFieldList(node.callee.object, depth + 1));
+    return (/^(querySelectorAll|getElementsBy(Name|TagName|ClassName))$/.test(method) && isDOMTarget(node.callee.object)) ||
+      (['$', 'jQuery'].includes(name(node.callee)) && !bindingOf.isBound(node.callee)) ||
+      (method === 'from' && evaluator.isBrowserGlobal(node.callee.object, 'Array') &&
+        methodAvailable(node.callee.object, method) && isFieldList(node.arguments[0], depth + 1)) ||
+      (['filter', 'slice'].includes(method) && methodAvailable(node.callee.object, method) && isFieldList(node.callee.object, depth + 1));
   };
   const isField = (node) => given(node).some((item) => {
     const target = item.type === 'ChainExpression' ? item.expression : item;
     if (target.type === 'Identifier') return fields.has(keyOf(target));
-    if (target.type === 'ThisExpression') return listenerThis.has(target);
+    if (target.type === 'ThisExpression') return fieldListeners.has(listenerThis.get(target));
     if (target.type === 'CallExpression') {
       const method = property(target.callee);
-      return ['querySelector', 'getElementById', 'closest'].includes(method) || (['item', 'namedItem'].includes(method) && isFieldList(target.callee.object));
+      return (['querySelector', 'getElementById'].includes(method) && isDOMTarget(target.callee.object)) ||
+        (method === 'closest' && (isDOMTarget(target.callee.object) || unboundElement(target.callee.object))) ||
+        (['item', 'namedItem'].includes(method) && isFieldList(target.callee.object));
     }
-    return target.type === 'MemberExpression' && (EVENT_TARGETS.includes(property(target)) || property(target) === 'activeElement' || isFieldList(target.object));
+    return target.type === 'MemberExpression' &&
+      ((EVENT_TARGETS.includes(property(target)) && isFieldEventParam(target.object)) ||
+      (property(target) === 'activeElement' && documentObject(target.object)) || isFieldList(target.object));
   });
   const isClipboardEventRead = (callee) => property(callee) === 'getData' && resolvesTo(callee.object, (data) =>
     property(data) === 'clipboardData' && resolvesTo(data.object, (event) => {
@@ -295,8 +361,9 @@ export function collectFlows(ast, evaluator, helpers, bindingOf) {
       const key = property(node);
       if (key === 'cookie' && documentObject(node.object)) return 'cookie';
       if (key === 'value') {
-        const record = recordOrigin(node.object);
-        if (!record || uncertainRecords.has(record)) return 'form';
+        const entries = entriesOf(node.object);
+        // An opaque producer can return form data that the taint pass cannot follow.
+        if (!entries || given(entries.get('value')).some(opaqueProducer)) return 'form';
       }
       if (KEY_PROPERTIES.has(key) && keyParams.has(keyOf(node.object))) return 'keys';
     }
@@ -312,6 +379,14 @@ export function collectFlows(ast, evaluator, helpers, bindingOf) {
     if (depth > 200) { evaluator.stats.exhausted = true; return into; }
     const kind = sourceKind(node);
     if (kind) into.add(kind);
+    if (node.type === 'MemberExpression') {
+      const key = property(node);
+      const entries = key === undefined ? undefined : entriesOf(node.object);
+      if (entries) {
+        taintOf(entries.get(key), into, depth + 1);
+        return into;
+      }
+    }
     if (node.type === 'Identifier') for (const item of tainted.get(keyOf(node)) ?? []) into.add(item);
     if (isFunction(node)) return into;
     for (const child of children(node)) {
@@ -373,11 +448,6 @@ export function collectFlows(ast, evaluator, helpers, bindingOf) {
     }
     return { byKey, rest };
   });
-  const literalKeys = new WeakMap(); // object literal -> name -> value, or null when a name is not known
-  const entriesOf = (literal) => grouped(literalKeys, literal, () => {
-    const entries = new Map(literal.properties.map((entry) => (entry.type === 'Property' ? [patternKey(entry), entry.value] : [])));
-    return entries.has(undefined) ? null : entries;
-  });
   const note = (set, id) => { if (id && !set.has(id)) { set.add(id); changed = true; version++; } };
   /** The pattern is given a form field: const { value } = field, or a name for the field itself. */
   const takeField = (pattern) => {
@@ -385,13 +455,22 @@ export function collectFlows(ast, evaluator, helpers, bindingOf) {
     if (pattern?.type === 'Identifier') note(fields, keyOf(pattern));
     if (pattern?.type === 'ObjectPattern') markPattern(partsOf(pattern).byKey.get('value'), new Set(['form']));
   };
-  const targetsTaken = new WeakSet();
-  /** const { target } = event */
   const takeEventTargets = (pattern) => {
-    if (pattern?.type === 'AssignmentPattern') pattern = pattern.left;
-    if (pattern?.type !== 'ObjectPattern' || targetsTaken.has(pattern)) return;
-    targetsTaken.add(pattern);
+    if (pattern?.type !== 'ObjectPattern') return;
     for (const key of EVENT_TARGETS) for (const target of partsOf(pattern).byKey.get(key) ?? []) takeField(target);
+  };
+  const noteFieldEvent = (handler) => {
+    const listener = evaluator.functionNode(handler);
+    if (!listener || fieldListeners.has(listener)) return;
+    fieldListeners.add(listener);
+    const first = listener.params[0];
+    const pattern = first?.type === 'AssignmentPattern' ? first.left : first;
+    if (pattern?.type !== 'ObjectPattern') {
+      const key = keyOf(pattern);
+      if (key && !writes.has(key)) fieldEventParams.add(key);
+      return;
+    }
+    takeEventTargets(pattern);
   };
   const readFrom = new WeakMap(); // pattern -> binding -> the version it was last read at
   /** Marks the names of a pattern with what they take from `source`, matched by property where that is known. */
@@ -414,7 +493,7 @@ export function collectFlows(ast, evaluator, helpers, bindingOf) {
       return;
     }
     if (pattern.type !== 'ObjectPattern' && pattern.type !== 'Identifier') { markPattern(pattern, taintOf(source)); return; }
-    takeEventTargets(pattern);
+    if (pattern.type === 'ObjectPattern' && isFieldEventParam(source)) takeEventTargets(pattern);
     if (isField(source)) takeField(pattern);
     if (pattern.type === 'Identifier' && isFieldList(source)) note(fieldLists, keyOf(pattern));
     const id = keyOf(source);
@@ -423,7 +502,9 @@ export function collectFlows(ast, evaluator, helpers, bindingOf) {
       if (seen.get(id) === version) return;
       seen.set(id, version);
     }
-    const entries = source.type === 'ObjectExpression' ? entriesOf(source) : undefined;
+    const entries = source.type === 'ObjectExpression'
+      ? grouped(destructuredLiteralKeys, source, () => readEntries(source, 0, { left: MAX_RECORD_ENTRIES }, true))
+      : entriesOf(source);
     const known = parts.get(id) ?? [];
     if (id) {
       const kind = sourceKind(source);
@@ -460,35 +541,46 @@ export function collectFlows(ast, evaluator, helpers, bindingOf) {
         parent.id.properties.every((property) => property.type === 'Property'));
       const localAlias = declarator && parent.init === node && ancestors.at(-4)?.type !== 'ExportNamedDeclaration' &&
         evaluator.definitionAt(parent.id, null) === node;
-      if (!memberRead && !localAlias && !(declarator && parent.id === node)) markUncertain(node);
+      const recordSpread = parent?.type === 'SpreadElement' && ancestors.at(-3)?.type === 'ObjectExpression';
+      const optionsRead = parent?.arguments?.[1] === node && parent.arguments[0].type !== 'SpreadElement' &&
+        ((parent.type === 'CallExpression' && isNativeFetch(parent.callee)) ||
+        (parent.type === 'NewExpression' && evaluator.isRequestConstructor(parent.callee)));
+      if (!memberRead && !localAlias && !recordSpread && !optionsRead && !(declarator && parent.id === node)) markUncertain(node);
     }
-    if (isFunction(node)) for (const param of node.params) takeEventTargets(param);
     if (node.type === 'ThisExpression') {
-      const index = ancestors.findLastIndex((item) => item.type === 'FunctionExpression' || item.type === 'FunctionDeclaration');
-      const user = ancestors[index - 1];
-      if ((user?.type === 'CallExpression' && user.callee !== ancestors[index]) ||
-          (user?.type === 'AssignmentExpression' && /^on/.test(property(user.left) ?? ''))) listenerThis.add(node);
+      const owner = ancestors.findLast((item) => item.type === 'FunctionExpression' || item.type === 'FunctionDeclaration');
+      if (owner) listenerThis.set(node, owner);
     }
     if (node.type === 'ExportNamedDeclaration' && !node.source) {
       for (const specifier of node.specifiers) markUncertain(specifier.local);
     }
     if (node.type === 'CallExpression') {
       const { callee, arguments: args } = node;
+      if (callee.object?.type === 'MemberExpression') markReceiverUncertain(callee.object);
       const globalListener = name(callee) === 'addEventListener' && !bindingOf.isBound(callee);
       if (property(callee) === 'addEventListener' || globalListener) {
         const event = evaluator.string(args[0]);
-        const note = KEY_EVENTS.has(event) ? noteKeyParam : CLIPBOARD_EVENTS.has(event) ? noteClipboardParam : undefined;
-        if (note && globalListener) globalHandlers.push([note, args[1]]);
-        else if (note === noteKeyParam || (note && isClipboardEventTarget(callee.object))) note(args[1]);
+        const browserTarget = globalListener || isBrowserEventTarget(callee.object);
+        if (browserTarget && KEY_EVENTS.has(event)) eventHandlers.push([noteKeyParam, args[1], callee]);
+        if (browserTarget && CLIPBOARD_EVENTS.has(event)) eventHandlers.push([noteClipboardParam, args[1], callee]);
+        if ((browserTarget || unboundElement(callee.object)) && FIELD_EVENTS.has(event)) {
+          eventHandlers.push([noteFieldEvent, args[1], callee]);
+        }
       }
       if (property(callee) === 'open') opens.push({ node, owner: placeOf(ancestors).owner, lists: alwaysRunsIn(ancestors) });
     }
     if (node.type === 'AssignmentExpression') {
       const bare = name(node.left) && !bindingOf.isBound(node.left);
-      const handler = (bare ? node.left.name : property(node.left)) ?? '';
-      if (/^onkey(down|up|press)$/.test(handler)) noteKeyParam(node.right);
-      if (node.operator === '=' && /^on(paste|copy|cut)$/.test(handler) &&
-          (bare || isClipboardEventTarget(node.left.object))) noteClipboardParam(node.right);
+      const handler = bare ? node.left.name : property(node.left);
+      if (node.operator === '=' && handler?.startsWith('on')) {
+        const event = handler.slice(2);
+        const browserTarget = bare || isBrowserEventTarget(node.left.object);
+        if (browserTarget && KEY_EVENTS.has(event)) eventHandlers.push([noteKeyParam, node.right]);
+        if (browserTarget && CLIPBOARD_EVENTS.has(event)) eventHandlers.push([noteClipboardParam, node.right]);
+        if ((browserTarget || unboundElement(node.left.object)) && FIELD_EVENTS.has(event)) {
+          eventHandlers.push([noteFieldEvent, node.right]);
+        }
+      }
       noteTakenOut(node.left, node.right);
     }
     if (node.type === 'VariableDeclarator' && node.init) noteTakenOut(node.id, node.init);
@@ -518,6 +610,14 @@ export function collectFlows(ast, evaluator, helpers, bindingOf) {
       }
     }
     const target = node.type === 'VariableDeclarator' ? node.id : node.type === 'AssignmentExpression' ? node.left : undefined;
+    if (node.type === 'AssignmentExpression') {
+      markReceiverUncertain(node.left);
+      recordMethodWrite(node.left);
+    }
+    if (node.type === 'UpdateExpression' || (node.type === 'UnaryExpression' && node.operator === 'delete')) {
+      markReceiverUncertain(node.argument);
+      recordMethodWrite(node.argument);
+    }
     if (node.type === 'AssignmentExpression' || (node.type === 'VariableDeclarator' && node.init)) noteWrites(target);
     if (node.type === 'FunctionDeclaration' && node.id) {
       functionBindings.add(keyOf(node.id));
@@ -543,8 +643,10 @@ export function collectFlows(ast, evaluator, helpers, bindingOf) {
       }
     }
   });
-  if (!writes.has('addEventListener')) {
-    for (const [note, handler] of globalHandlers) note(handler);
+  for (const [note, handler, callee] of eventHandlers) {
+    if (callee?.type === 'Identifier' && (writes.has('addEventListener') || replacedMethods.get(GLOBAL_RECEIVER)?.has('addEventListener'))) continue;
+    if (callee?.type === 'MemberExpression' && !methodAvailable(callee.object, 'addEventListener')) continue;
+    note(handler);
   }
   for (const { value, member } of takenOut) {
     const kind = sourceKind(member);
@@ -583,10 +685,21 @@ export function collectFlows(ast, evaluator, helpers, bindingOf) {
           for (const argument of node.arguments) taintOf(argument, kinds);
           markTarget(node.callee.object, kinds);
         }
-        // promise.then(text => ...) and array.forEach(item => ...): the callback's first parameter carries the data.
-        if (['then', 'forEach', 'map'].includes(method) && isFunction(node.arguments[0])) {
-          markPattern(node.arguments[0].params[0], taintOf(node.callee.object));
-          if (method !== 'then' && isFieldList(node.callee.object)) takeField(node.arguments[0].params[0]);
+        // The first callback parameter receives a promise result or an item from a collection.
+        if (['then', 'forEach', 'map'].includes(method) && methodAvailable(node.callee.object, method)) {
+          const receiver = node.callee.object;
+          const fieldList = method !== 'then' && isFieldList(receiver);
+          const clipboardPromise = method === 'then' && resolvesTo(receiver, (target) =>
+            target.type === 'CallExpression' && isClipboardRead(target.callee));
+          const argument = node.arguments[0];
+          const knownReceiver = fieldList || clipboardPromise;
+          const callback = knownReceiver || (isFunction(argument) && !recordOrigin(receiver))
+            ? evaluator.functionNode(argument) : undefined;
+          const parameter = callback?.params[0];
+          if (parameter && patternIdentifiers(parameter).every((identifier) => !writes.has(keyOf(identifier)))) {
+            if (fieldList) takeField(parameter);
+            else markPattern(parameter, taintOf(receiver));
+          }
         }
         const target = calls.get(node);
         if (target && !isFunction(node.callee)) node.arguments.forEach((argument, index) => takeFrom(target.params[index], argument));
@@ -614,16 +727,66 @@ export function collectFlows(ast, evaluator, helpers, bindingOf) {
     return true;
   };
 
-  const bodyTaint = (options) => {
-    const kinds = new Set();
-    if (!options) return kinds;
-    if (options.type !== 'ObjectExpression') return taintOf(options, kinds);
-    for (const item of options.properties) {
-      // Tokens in headers are ordinary authentication; only what travels as the payload counts.
-      if (item.type === 'Property' && (name(item.key) ?? item.key.value) === 'headers') continue;
-      taintOf(item.value ?? item.argument, kinds);
+  const addBody = (body, kinds) => {
+    if (!body) return false;
+    taintOf(body, kinds);
+    const value = evaluator.value(body);
+    // A nullish RequestInit.body can inherit the body from a Request.
+    return value !== UNKNOWN && value != null;
+  };
+  const addFetchBody = (options, kinds) => {
+    if (!options) return false;
+    const entries = entriesOf(options);
+    if (entries) return addBody(entries.get('body'), kinds);
+    const literal = options.type === 'ObjectExpression' ? options : recordOrigin(options);
+    if (literal && (literal === options || !uncertainRecords.has(literal))) {
+      // Even with an unknown spread, a body assigned later takes precedence.
+      let opaqueOverride = false;
+      for (let index = literal.properties.length - 1; index >= 0; index--) {
+        const entry = literal.properties[index];
+        if (entry.type === 'SpreadElement') {
+          const spread = entriesOf(entry.argument);
+          if (spread?.has('body')) return addBody(spread.get('body'), kinds) && !opaqueOverride;
+          if (!spread) {
+            taintOf(entry.argument, kinds);
+            opaqueOverride = true;
+          }
+        } else {
+          const key = patternKey(entry);
+          if (key === 'body') return entry.kind === 'init' && addBody(entry.value, kinds) && !opaqueOverride;
+          if (key === undefined || key === '__proto__') {
+            taintOf(entry.value, kinds);
+            opaqueOverride = true;
+          }
+        }
+      }
+    } else {
+      const id = keyOf(options);
+      if (parts.has(id)) {
+        for (const kind of whole.get(id) ?? []) kinds.add(kind);
+        for (const kind of parts.get(id).get('body') ?? []) kinds.add(kind);
+      } else taintOf(options, kinds);
     }
-    return kinds;
+    return false;
+  };
+  const nativeRequest = (node) => {
+    for (let depth = 0; node && depth < 16; depth++) {
+      if (node.type === 'NewExpression' && evaluator.isRequestConstructor(node.callee)) return node;
+      node = node.type === 'ChainExpression' ? node.expression : evaluator.definitionAt(node);
+    }
+    return undefined;
+  };
+  const fetchFlow = ([input, options]) => {
+    const kinds = new Set();
+    let replacesBody = addFetchBody(options, kinds);
+    for (let depth = 0; depth < 8; depth++) {
+      const request = nativeRequest(input);
+      if (!request) break;
+      [input, options] = request.arguments;
+      if (!replacesBody) replacesBody = addFetchBody(options, kinds);
+    }
+    taintOf(input, kinds);
+    return { kinds, to: destination(input) };
   };
 
   fullAncestor(ast, (node, _state, ancestors) => {
@@ -632,14 +795,11 @@ export function collectFlows(ast, evaluator, helpers, bindingOf) {
       if (isClipboardEventRead(node.callee)) flows.push({ id: 'clipboard-access', node });
       const method = property(node.callee);
       const calleeBinding = keyOf(node.callee);
-      const fetchCall = (name(node.callee) === 'fetch' && !bindingOf.isBound(node.callee)) ||
-        (fetchParameters.has(calleeBinding) && !writes.has(calleeBinding)) ||
-        evaluator.nativeName(node.callee) === 'fetch' || evaluator.isBrowserGlobal(node.callee, 'fetch');
+      const fetchCall = isNativeFetch(node.callee) || (fetchParameters.has(calleeBinding) && !writes.has(calleeBinding));
       if (fetchCall) {
         flows.push({ id: 'network-request', node });
-        const kinds = taintOf(node.arguments[0]);
-        for (const kind of bodyTaint(node.arguments[1])) kinds.add(kind);
-        report(node, kinds, destination(node.arguments[0]), 'fetch');
+        const { kinds, to } = fetchFlow(node.arguments);
+        report(node, kinds, to, 'fetch');
       } else if (isSendBeacon(node.callee)) {
         flows.push({ id: 'network-request', node });
         const kinds = taintOf(node.arguments[0]);

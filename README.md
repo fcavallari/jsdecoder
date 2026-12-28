@@ -138,9 +138,11 @@ These are static signals for review, not proof that code is malicious or safe.
 - Virtual-machine obfuscation, WebAssembly, and code loaded from another URL. External scripts are listed, never fetched.
 - Data that flows through arbitrary object properties or across separate scripts. A network receiver passed to a helper is followed when its resolved calls use the same argument binding and neither that binding nor the parameter is overwritten.
 
+Network flow checks resolve absolute destinations from native `URL` objects and stable aliases, including `.href`. Native `Request` objects passed to `fetch()` supply the destination and any inherited body. The analysis follows the effective `body` in traceable options records, including bounded object spreads and static computed keys. Lexically resolved callbacks with stable parameters can receive data from recognized clipboard promises and DOM collections. Keyboard events require a recognizable browser receiver or a bare browser handler. Detected method replacements on traceable receivers invalidate callback and event links.
+
 **Over-reports.**
 - Flow tracking is not path-sensitive: a variable that ever held a cookie is treated as holding it everywhere, so a request may be flagged although the sensitive value was not in it.
-- Any `.value` read counts as a form value, and it is reported only when it leaves for an absolute URL.
+- Reads of `.value` from an opaque receiver can count as form values. Traceable ordinary records are read by their selected property, and form-flow findings require an absolute destination.
 - `dynamic-code-execution`, `network-request` and `sensitive-browser-data` are common in legitimate code. Read them with the destinations and the rest of the report.
 - Bare domains are taken only from string literals and only for well-known top-level domains, so unusual ones are missed unless they appear in a URL.
 
