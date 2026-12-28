@@ -163,6 +163,84 @@ test('script coverage resolves stable module-relative URL aliases across loaders
   assert.equal(report.verdict.confidence, 'medium');
 });
 
+test('script coverage resolves absolute URL objects, static bases and stable href aliases', () => {
+  const report = analyze(`
+    new Worker(new URL('HTTPS://EXAMPLE.TEST:443/worker.js'));
+    new Worker(new URL('https://example.test/optional.js', undefined));
+    new Worker(new URL(...['https://example.test/sparse.js',,]));
+    const base = 'https://example.test/' + 'features/';
+    const MakeURL = window.URL;
+    const module = new MakeURL(...['../paint.js', base]);
+    CSS.paintWorklet.addModule(module);
+    const href = module['hr' + 'ef'];
+    importScripts(href);
+    const service = new URL('./service.js', base);
+    navigator.serviceWorker.register(service.href);
+    const script = document.createElement('script');
+    script.src = new URL('./dom.js', base).href;
+    document.head.append(script);
+    const relative = new URL('./module.js', import.meta.url);
+    import(relative.href);
+    importScripts(new URL('http:relative.js', import.meta.url).href);
+  `);
+  assert.deepEqual(report.input.externalScripts, [
+    'https://example.test/worker.js', 'https://example.test/optional.js', 'https://example.test/sparse.js',
+    'https://example.test/paint.js', 'https://example.test/features/service.js', './module.js', 'http:relative.js',
+    'https://example.test/features/dom.js',
+  ]);
+  assert.equal(report.input.unresolvedWorkerScripts, undefined);
+  assert.equal(report.input.unresolvedWorkletModules, undefined);
+  assert.equal(report.input.unresolvedImportScripts, undefined);
+  assert.equal(report.input.unresolvedDOMScripts, undefined);
+  assert.equal(report.input.unresolvedDynamicImports, undefined);
+  assert.equal(report.verdict.confidence, 'medium');
+});
+
+test('static URL coverage leaves invalid, opaque and shadowed constructors unresolved', () => {
+  for (const expression of [
+    `new URL('./relative.js')`,
+    `new URL('https://example.test/worker.js', 'invalid base')`,
+    `new URL('https://example.test/worker.js', null)`,
+    `new URL('./dynamic.js', document.baseURI).href`,
+    `new URL('https://[invalid', import.meta.url).href`,
+    `new URL(runtimePath, 'https://example.test/')`,
+    `new URL(...runtimeArgs)`,
+  ]) {
+    const report = analyze(`new Worker(${expression});`);
+    assert.deepEqual(report.input.externalScripts, [], expression);
+    assert.equal(report.input.unresolvedWorkerScripts, true, expression);
+  }
+  for (const source of [
+    `function run(URL) { new Worker(new URL('https://example.test/worker.js').href); }`,
+    `window.URL = Replacement; new Worker(new window.URL('https://example.test/worker.js'));`,
+  ]) {
+    const report = analyze(source);
+    assert.deepEqual(report.input.externalScripts, [], source);
+    assert.equal(report.input.unresolvedWorkerScripts, true, source);
+  }
+});
+
+test('URL object and searchParams mutations also invalidate absolute URLs and href aliases', () => {
+  const report = analyze(`
+    const worker = new URL('https://example.test/worker.js');
+    const alias = worker;
+    alias.pathname = runtimePath;
+    new Worker(worker.href);
+    const helper = new URL('./helper.js', 'https://example.test/');
+    const params = helper.searchParams;
+    params.set('mode', 'preview');
+    importScripts(helper);
+    const worklet = new URL('./paint.js', import.meta.url);
+    const href = worklet.href;
+    worklet.searchParams.append('mode', 'preview');
+    CSS.paintWorklet.addModule(href);
+  `);
+  assert.deepEqual(report.input.externalScripts, []);
+  assert.equal(report.input.unresolvedWorkerScripts, true);
+  assert.equal(report.input.unresolvedImportScripts, true);
+  assert.equal(report.input.unresolvedWorkletModules, true);
+});
+
 test('module-relative URL script coverage keeps unstable or unknown destinations unresolved', () => {
   const report = analyze(`
     import(early);

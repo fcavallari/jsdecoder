@@ -218,6 +218,23 @@ test('CLI reports module-relative URL aliases and remaining unresolved imports',
   assert.ok(!report.coverage.reasons.includes('unresolved_dynamic_import'));
 });
 
+test('CLI reports static URL destinations alongside an invalid base', () => {
+  const source = `new Worker(new URL('https://example.test/worker.js'));
+    const u = new URL('./helper.js', 'https://example.test/assets/');
+    importScripts(u.href);
+    CSS.paintWorklet.addModule(new URL('./paint.js', 'invalid base'));`;
+  const result = invoke(['analyze', '-', '--json'], source);
+  assert.equal(result.status, 0, result.stderr);
+  const report = JSON.parse(result.stdout);
+  assert.deepEqual(report.input.externalScripts, ['https://example.test/worker.js', 'https://example.test/assets/helper.js']);
+  assert.equal(report.input.unresolvedWorkerScripts, undefined);
+  assert.equal(report.input.unresolvedImportScripts, undefined);
+  assert.equal(report.input.unresolvedWorkletModules, true);
+  assert.equal(report.verdict.confidence, 'medium');
+  assert.equal(report.coverage.state, 'partial');
+  assert.deepEqual(report.coverage.reasons, ['external_scripts_not_analyzed', 'unresolved_worklet_module', 'limited_confidence']);
+});
+
 test('CLI reports script load coverage from destructured aliases', () => {
   const source = `const { Worker: Start } = globalThis;
     new Start('./worker.js');

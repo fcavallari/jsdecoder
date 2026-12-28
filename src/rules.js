@@ -165,24 +165,48 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
     }
     return undefined;
   };
-  const moduleRelativeURL = (node) => definitionMatching(node, (target) => {
-    if (target.type !== 'NewExpression' || !evaluator.isURLConstructor(target.callee)) return false;
-    const base = target.arguments[1];
-    return property(base) === 'url' && base.object.type === 'MetaProperty' &&
-      name(base.object.meta) === 'import' && name(base.object.property) === 'meta';
-  });
+  const isURLConstruction = (node) => node.type === 'NewExpression' && evaluator.isURLConstructor(node.callee);
+  const urlConstruction = (node) => definitionMatching(node, isURLConstruction);
+  const isModuleURL = (node) => property(node) === 'url' && node.object.type === 'MetaProperty' &&
+    name(node.object.meta) === 'import' && name(node.object.property) === 'meta';
   const mutatedURLs = new WeakSet();
+  const resolvedURLs = new WeakMap();
   const markURLWrite = (target) => {
     if (target.type !== 'MemberExpression') return;
     while (target.type === 'MemberExpression') target = target.object;
-    const url = moduleRelativeURL(target);
+    const url = urlConstruction(target);
     if (url) mutatedURLs.add(url);
   };
+  const resolveURLSpecifier = (url) => {
+    const args = expandLiteralSpreads(url.arguments);
+    const specifier = evaluator.string(args[0]);
+    if (specifier === undefined) return undefined;
+    const baseNode = args[1];
+    const relativeToModule = isModuleURL(baseNode);
+    let base;
+    if (relativeToModule) {
+      // Same-scheme references like http:worker.js can be relative to a module using that scheme.
+      const scheme = /^(https?|file|ftp|wss?):/i.exec(specifier.replace(/[\t\n\r]/g, '').trimStart())?.[1] ?? 'https';
+      base = `${scheme}://module.invalid/`;
+    } else if (baseNode) {
+      base = evaluator.value(baseNode);
+      if (base !== undefined && typeof base !== 'string') return undefined;
+    }
+    try {
+      const parsed = new URL(specifier, base);
+      // Validate relative specifiers against a hierarchical base but keep the input when the module URL is unknown.
+      return relativeToModule ? specifier : parsed.href;
+    } catch {
+      return undefined;
+    }
+  };
   const scriptSpecifier = (expression) => {
-    const url = moduleRelativeURL(expression);
-    if (url && mutatedURLs.has(url)) return undefined;
-    // Keep relative specifiers because the analyzed module may have no known URL.
-    return evaluator.string(url ? url.arguments[0] : expression);
+    const reference = definitionMatching(expression, (node) => isURLConstruction(node) || property(node) === 'href');
+    const url = property(reference) === 'href' ? urlConstruction(reference.object) : reference;
+    if (!url) return evaluator.string(expression);
+    if (mutatedURLs.has(url)) return undefined;
+    if (!resolvedURLs.has(url)) resolvedURLs.set(url, resolveURLSpecifier(url));
+    return resolvedURLs.get(url);
   };
   const recordExternalScript = (expression) => {
     const target = scriptSpecifier(expression);

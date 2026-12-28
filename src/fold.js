@@ -1321,7 +1321,7 @@ export function createEvaluator(ast, source, { runsAgain = false } = {}) {
       return isBrowserObject(node, (key) => key === 'audioWorklet', { destructure: true, bare: false, receiver: isAudioContext }) ||
         isBrowserObject(node, (key) => key === 'paintWorklet', { destructure: true, bare: false, receiver: isCSS });
     },
-    isURLConstructor(node) { return isBrowserObject(node, (key) => key === 'URL'); },
+    isURLConstructor(node) { return isBrowserObject(node, (key) => key === 'URL' && !reassigned.has(key)); },
     isImportScripts(node) { return isBrowserObject(node, (key) => key === 'importScripts', { destructure: true }); },
     isBrowserGlobal(node, target) { return isBrowserObject(node, (key) => key === target, { destructure: true }); },
     /** Source expressions that still need inspecting after recognizing the intrinsic wrapper. */
