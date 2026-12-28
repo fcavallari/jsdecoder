@@ -47,6 +47,7 @@ function given(node, depth = 0) {
 
 const STRAIGHT = new Set(['ExpressionStatement', 'VariableDeclaration', 'VariableDeclarator', 'ReturnStatement', 'UnaryExpression', 'AwaitExpression', 'ChainExpression']);
 const ORDERED = new Set(['Program', 'BlockStatement', 'SequenceExpression']);
+const REQUEST_METHODS = new Set(['open', 'send', 'abort']);
 
 const MAX_ADDRESSES = 3; // named in one finding
 const LOOPS = new Set(['ForStatement', 'ForInStatement', 'ForOfStatement', 'WhileStatement', 'DoWhileStatement']);
@@ -75,6 +76,24 @@ function alwaysRunsIn(ancestors) {
   return lists;
 }
 
+const statementList = (lists) => lists.find((list) => list.type !== 'SequenceExpression');
+
+/** A direct opening in either arm can establish a new state at an if/else join. */
+function openBranch(ancestors) {
+  for (let index = ancestors.length - 2; index >= 0; index--) {
+    const node = ancestors[index];
+    if (node.type === 'IfStatement') {
+      const arm = ancestors[index + 1];
+      if (node.alternate && (arm === node.consequent || arm === node.alternate)) {
+        return { node, arm, lists: alwaysRunsIn(ancestors.slice(0, index + 1)) };
+      }
+      break;
+    }
+    if (!STRAIGHT.has(node.type) && !ORDERED.has(node.type)) break;
+  }
+  return undefined;
+}
+
 /** How many of the ascending numbers are below a limit. */
 function countBelow(numbers, limit) {
   let low = 0;
@@ -92,45 +111,84 @@ const grouped = (map, key, create) => { if (!map.has(key)) map.set(key, create()
  * Addresses alike in what they reveal are kept together, so thousands stay cheap.
  */
 function requestAddresses() {
-  const kinds = new Map(); // what an address reveals -> { taint, reach, places: function -> { starts, destinations } }
+  const kinds = new Map(); // what a request reveals -> candidates grouped by function
   const certain = new Map(); // statement list -> positions of the opens that always run in it
+  const branches = new Map();
+  let joins;
+  const completedJoins = () => {
+    if (joins) return joins;
+    joins = new Map();
+    for (const [node, { arms, lists }] of branches) {
+      if (arms.size !== 2) continue;
+      const floor = Math.min(...arms.values());
+      for (const list of lists) grouped(joins, list, () => ({ ends: [], floors: [] })).ends.push([node.end, floor]);
+    }
+    for (const join of joins.values()) {
+      const sites = join.ends.sort(([a], [b]) => a - b);
+      join.ends = sites.map(([end]) => end);
+      join.floors = sites.map(([, floor]) => floor);
+    }
+    return joins;
+  };
   return {
-    add({ start, owner, lists }, to, taint) {
-      const alike = grouped(kinds, `${to.kind} ${[...taint].sort()}`, () => ({ taint, reach: REACH[to.kind], places: new Map() }));
-      const place = grouped(alike.places, owner, () => ({ starts: [], destinations: [] }));
+    add({ start, owner, lists, branch }, { to, taint, carriesBody }) {
+      const alike = grouped(kinds, `${to.kind} ${carriesBody} ${[...taint].sort()}`, () => ({
+        taint, carriesBody, reach: REACH[to.kind], places: new Map(),
+      }));
+      const place = grouped(alike.places, owner, () => ({ starts: [], destinations: [], recent: [] }));
+      const index = place.starts.length;
+      // Keep a bounded prefix summary so repeated URLs cannot hide a distinct alternative.
+      const previous = place.recent.at(-1) ?? [];
+      const distinct = previous.filter((other) => place.destinations[other].label !== to.label);
       place.starts.push(start);
       place.destinations.push(to);
+      place.recent.push([index, ...distinct.slice(0, MAX_ADDRESSES - 1)]);
       for (const list of lists) grouped(certain, list, () => []).push(start);
+      if (branch) grouped(branches, branch.node, () => ({ arms: new Map(), lists: branch.lists })).arms.set(branch.arm, start);
     },
     /** [{ to: [destinations], taint, reach }], the most revealing first. */
-    before({ start, end }, { owner, around, loops }, callsItself) {
+    before({ start, end }, { owner, around, loops }, callsItself, bounded) {
       let from = -1;
+      const joins = completedJoins();
       for (const list of around) {
         const starts = certain.get(list) ?? [];
         const count = countBelow(starts, start);
         if (count) from = Math.max(from, starts[count - 1]);
+        const join = joins.get(list);
+        const joined = join ? countBelow(join.ends, start + 1) : 0;
+        if (joined) from = Math.max(from, join.floors[joined - 1]);
       }
       // The next turn of a loop entered after that open() can use one written below the send(), and the
       // arguments of the send() itself run before it.
       const until = callsItself ? Infinity : loops.findLast((loop) => loop.start > from)?.end ?? end;
       const reached = (limit) => {
         const out = [];
-        for (const { taint, reach, places } of kinds.values()) {
-          const to = [];
+        for (const { taint, carriesBody, reach, places } of kinds.values()) {
+          const to = new Map();
+          const collect = ({ starts, destinations, recent }, index, floor) => {
+            for (const candidate of recent[index] ?? []) {
+              if (starts[candidate] < floor) break;
+              const destination = destinations[candidate];
+              to.set(destination.label, destination);
+              if (to.size >= MAX_ADDRESSES) break;
+            }
+          };
           const own = places.get(owner);
-          const count = own ? countBelow(own.starts, limit) : 0;
-          if (count && own.starts[count - 1] >= from) to.push(own.destinations[count - 1]);
-          for (const [other, { destinations }] of places) {
-            if (to.length >= MAX_ADDRESSES) break;
-            if (other !== owner) to.push(destinations.at(-1));
+          if (own) collect(own, countBelow(own.starts, limit) - 1, from);
+          let visited = 0;
+          for (const [other, place] of places) {
+            if (to.size >= MAX_ADDRESSES || visited >= MAX_ADDRESSES) break;
+            if (other === owner) continue;
+            collect(place, place.starts.length - 1, -1);
+            visited++;
           }
-          if (to.length) out.push({ to, taint, reach });
+          if (to.size) out.push({ to: [...to.values()], taint, carriesBody, reach });
         }
         return out.sort((a, b) => b.reach - a.reach);
       };
       // With no certain open() before it, a function may have run already, open() below included.
-      const found = reached(from < 0 && owner ? Infinity : until);
-      return found.length ? found : reached(Infinity);
+      const found = reached(!bounded && from < 0 && owner ? Infinity : until);
+      return found.length || bounded ? found : reached(Infinity);
     },
   };
 }
@@ -147,11 +205,16 @@ export function collectFlows(ast, evaluator, helpers, bindingOf) {
   const fieldEventParams = new Set();
   const eventHandlers = [];
   const takenOut = []; // { value, member }: const { member: value } = object
-  const opens = [];
+  const requestOperations = [];
+  const requestEscapes = [];
   const functionBindings = new Set();
   // Which receiver each binding can refer to. Aliases of one receiver share its XHR URL.
   const held = new Map();
   const holder = (node) => held.get(keyOf(node));
+  const xhrInstances = new WeakMap();
+  const receiverWrites = new Map();
+  const writePlaces = new WeakMap();
+  const receiverCache = new WeakMap();
   const calls = new WeakMap();
   const recursive = new Set(); // functions that call themselves
   const fields = new Set(); // bindings that hold a form field
@@ -253,6 +316,29 @@ export function collectFlows(ast, evaluator, helpers, bindingOf) {
       node = node.type === 'ChainExpression' ? node.expression : evaluator.definitionAt(node);
     }
     return false;
+  };
+  const xhrAt = (node, place, depth = 0) => {
+    if (!node || depth >= 16) return undefined;
+    if (receiverCache.has(node)) return receiverCache.get(node);
+    let entry;
+    if (node.type === 'ChainExpression' || (node.type === 'AssignmentExpression' && node.operator === '=')) {
+      entry = xhrAt(node.expression ?? node.right, place, depth + 1);
+    } else if (isNewBrowser(node, 'XMLHttpRequest')) {
+      entry = grouped(xhrInstances, node, () => ({ request: true, creation: node }));
+    } else if (['ObjectExpression', 'ArrayExpression', 'Literal'].includes(node.type)) {
+      entry = null; // a proven local replacement
+    } else if (node.type === 'Identifier') {
+      const history = receiverWrites.get(keyOf(node));
+      let value = evaluator.definitionAt(node);
+      if (!value && history?.ordered && history.owner === place.owner && !place.loops.length && !recursive.has(place.owner)) {
+        const count = countBelow(history.ends, node.start + 1);
+        const write = history.sites[count - 1];
+        if (write?.block && place.around.includes(write.block)) value = write.value;
+      }
+      if (value) entry = xhrAt(value, writePlaces.get(value) ?? place, depth + 1);
+    }
+    receiverCache.set(node, entry);
+    return entry;
   };
   const receiverIdentity = (node) => {
     if (documentObject(node)) return DOCUMENT_RECEIVER;
@@ -531,6 +617,11 @@ export function collectFlows(ast, evaluator, helpers, bindingOf) {
       writes.set(key, (writes.get(key) ?? 0) + 1);
     }
   };
+  const noteRequestEscape = (value, ancestors) => {
+    for (const alternative of given(value)) {
+      if (alternative.type === 'Identifier') requestEscapes.push({ value: alternative, place: placeOf(ancestors) });
+    }
+  };
 
   fullAncestor(ast, (node, _state, ancestors) => {
     // A record must stay within member reads and aliases with a single stable definition.
@@ -567,8 +658,14 @@ export function collectFlows(ast, evaluator, helpers, bindingOf) {
           eventHandlers.push([noteFieldEvent, args[1], callee]);
         }
       }
-      if (property(callee) === 'open') opens.push({ node, owner: placeOf(ancestors).owner, lists: alwaysRunsIn(ancestors) });
+      const method = property(callee);
+      if (REQUEST_METHODS.has(method)) requestOperations.push({
+        node, method, place: placeOf(ancestors), lists: alwaysRunsIn(ancestors),
+        branch: method === 'open' ? openBranch(ancestors) : undefined,
+      });
+      for (const argument of args) noteRequestEscape(argument, ancestors);
     }
+    if (node.type === 'NewExpression') for (const argument of node.arguments) noteRequestEscape(argument, ancestors);
     if (node.type === 'AssignmentExpression') {
       const bare = name(node.left) && !bindingOf.isBound(node.left);
       const handler = bare ? node.left.name : property(node.left);
@@ -581,8 +678,13 @@ export function collectFlows(ast, evaluator, helpers, bindingOf) {
           eventHandlers.push([noteFieldEvent, node.right]);
         }
       }
+      noteRequestEscape(node.left.object, ancestors);
+      if (node.left.type !== 'Identifier') noteRequestEscape(node.right, ancestors);
       noteTakenOut(node.left, node.right);
     }
+    if (node.type === 'ReturnStatement') noteRequestEscape(node.argument, ancestors);
+    if (node.type === 'Property' && ancestors.at(-2)?.type === 'ObjectExpression') noteRequestEscape(node.value, ancestors);
+    if (node.type === 'ArrayExpression') for (const element of node.elements) noteRequestEscape(element, ancestors);
     if (node.type === 'VariableDeclarator' && node.init) noteTakenOut(node.id, node.init);
     if (node.type === 'CallExpression') {
       const target = evaluator.functionNode(node.callee);
@@ -629,6 +731,14 @@ export function collectFlows(ast, evaluator, helpers, bindingOf) {
       else noteWrites(node.left);
     }
     const key = keyOf(target);
+    const value = node.init ?? (node.operator === '=' ? node.right : undefined);
+    if (value?.type === 'ConditionalExpression' || value?.type === 'LogicalExpression') noteRequestEscape(value, ancestors);
+    if (value && key && bindingOf.isBound(target)) {
+      const place = placeOf(ancestors);
+      const block = statementList(alwaysRunsIn(ancestors));
+      writePlaces.set(value, { ...place, block });
+      grouped(receiverWrites, key, () => ({ sites: [] })).sites.push({ end: node.end, value, owner: place.owner, block });
+    }
     if (key) for (const value of given(node.init ?? node.right)) {
       const holds = { request: isNewBrowser(value, 'XMLHttpRequest'), socket: isNewBrowser(value, 'WebSocket'), image: isImage(value) };
       if (!holds.request && !holds.socket && !holds.image) continue;
@@ -647,6 +757,21 @@ export function collectFlows(ast, evaluator, helpers, bindingOf) {
     if (callee?.type === 'Identifier' && (writes.has('addEventListener') || replacedMethods.get(GLOBAL_RECEIVER)?.has('addEventListener'))) continue;
     if (callee?.type === 'MemberExpression' && !methodAvailable(callee.object, 'addEventListener')) continue;
     note(handler);
+  }
+  for (const [key, history] of receiverWrites) {
+    const { sites } = history;
+    sites.sort((a, b) => a.end - b.end);
+    history.ends = sites.map(({ end }) => end);
+    history.values = sites.map(({ value }) => value);
+    history.owner = sites[0].owner;
+    history.ordered = sites.length === writes.get(key) && sites.every((site) => site.owner === history.owner);
+  }
+  // Share the instance with ordinary aliases and with the existing same-argument helper path.
+  for (const [key, { values }] of receiverWrites) {
+    if (values.length !== 1 || writes.get(key) !== 1) continue;
+    const value = values[0];
+    const entry = xhrAt(value, writePlaces.get(value));
+    if (entry) held.set(key, entry);
   }
   for (const { value, member } of takenOut) {
     const kind = sourceKind(member);
@@ -708,13 +833,52 @@ export function collectFlows(ast, evaluator, helpers, bindingOf) {
     if (!changed) break;
   }
 
-  // The walk reports a call after what is inside it, so nested ones can come out of order.
-  opens.sort((a, b) => a.node.start - b.node.start);
-  for (const { node, owner, lists } of opens) {
-    const entry = holder(node.callee.object);
+  const requestReceivers = new WeakMap();
+  const linearOperations = new Map();
+  const uncertainInstances = new WeakSet();
+  const escapedInstances = new WeakSet();
+  const linearSends = new WeakMap();
+  for (const { value, place } of requestEscapes) {
+    const resolved = xhrAt(value, place);
+    const receiver = resolved === undefined ? holder(value) : resolved;
+    if (receiver?.request) escapedInstances.add(receiver);
+  }
+  // Keep the candidate index in source order. A nested call can be visited before its receiver's call.
+  requestOperations.sort((a, b) => a.node.start - b.node.start);
+  for (const operation of requestOperations) {
+    const { node, method, place, lists, branch } = operation;
+    const object = node.callee.object;
+    const resolved = xhrAt(object, place);
+    const fallback = holder(object);
+    const entry = resolved === undefined ? fallback : resolved;
     if (!entry?.request) continue;
-    entry.addresses ??= requestAddresses();
-    entry.addresses.add({ start: node.start, owner, lists }, destination(node.arguments[1]), taintOf(node.arguments[1]));
+    if (method === 'send') requestReceivers.set(node, entry);
+    if (method === 'open') {
+      const to = destination(node.arguments[1]);
+      const verb = evaluator.string(node.arguments[0])?.toUpperCase();
+      operation.target = { to, taint: taintOf(node.arguments[1]), carriesBody: verb !== 'GET' && verb !== 'HEAD' };
+      const site = { start: node.start, owner: place.owner, lists };
+      (entry.addresses ??= requestAddresses()).add({ ...site, branch: resolved ? branch : undefined }, operation.target);
+      if (fallback?.request && fallback !== entry) (fallback.addresses ??= requestAddresses()).add(site, operation.target);
+    }
+    const creation = writePlaces.get(entry.creation);
+    if (resolved && creation?.block && creation.block === statementList(lists) && creation.owner === place.owner &&
+        !place.loops.length && !recursive.has(place.owner)) {
+      grouped(linearOperations, entry, () => []).push(operation);
+    } else uncertainInstances.add(entry);
+  }
+  for (const [entry, operations] of linearOperations) {
+    if (uncertainInstances.has(entry) || escapedInstances.has(entry)) continue;
+    let opened;
+    // Every operation in this list must run in order on this particular instance.
+    for (const { node, method, target } of operations) {
+      if (method === 'open') opened = target;
+      else if (method === 'send') {
+        linearSends.set(node, opened ? [{ ...opened, to: [opened.to], reach: REACH[opened.to.kind] }] : []);
+        opened = undefined;
+      }
+      // abort() before the first send leaves the request open. After a send it still needs to reopen.
+    }
   }
 
   const report = (node, kinds, dest, how) => {
@@ -725,6 +889,24 @@ export function collectFlows(ast, evaluator, helpers, bindingOf) {
     if (leaving.includes('form')) flows.push({ id: 'form-capture', node, detail });
     if (leaving.includes('keys')) flows.push({ id: 'keystroke-capture', node, detail });
     return true;
+  };
+  const reportRequest = (node, kinds, targets) => {
+    const groups = new Map();
+    for (const { reach, to, taint, carriesBody } of targets) {
+      if (reach === REACH.relative) continue;
+      const carried = new Set([...(carriesBody ? kinds : []), ...taint]);
+      const leaving = [...carried].filter((kind) => reach === REACH.absolute || ALWAYS_SENSITIVE.has(kind));
+      if (!leaving.length) continue;
+      const group = grouped(groups, `${reach} ${[...leaving].sort()}`, () => ({
+        kinds: leaving, kind: to[0].kind, labels: new Set(),
+      }));
+      for (const { label } of to) if (group.labels.size < MAX_ADDRESSES) group.labels.add(label);
+    }
+    let sent = false;
+    for (const { kinds, kind, labels } of groups.values()) {
+      sent = report(node, kinds, { kind, label: [...labels].join(', ') }, 'XMLHttpRequest') || sent;
+    }
+    return sent;
   };
 
   const addBody = (body, kinds) => {
@@ -805,20 +987,19 @@ export function collectFlows(ast, evaluator, helpers, bindingOf) {
         const kinds = taintOf(node.arguments[0]);
         taintOf(node.arguments[1], kinds);
         report(node, kinds, destination(node.arguments[0]), 'sendBeacon');
-      } else if (method === 'send' && holder(node.callee.object)) {
-        const { request, addresses, socket } = holder(node.callee.object);
+      } else if (method === 'send') {
+        const request = requestReceivers.get(node);
+        const socket = request?.creation ? undefined : holder(node.callee.object)?.socket;
+        if (!request && !socket) return;
         const place = placeOf(ancestors);
         const kinds = taintOf(node.arguments[0]);
-        const targets = addresses?.before(node, place, recursive.has(place.owner)) ?? [{ to: [destination(undefined)], taint: [], reach: REACH.unresolved }];
-        let sent = false;
-        // Every address of one reach goes into one finding: they carry different data to different places.
-        for (const reach of request ? [REACH.absolute, REACH.unresolved] : []) {
-          const alike = targets.filter((target) => target.reach === reach);
-          if (!alike.length) continue;
-          const carried = new Set([...kinds, ...alike.flatMap(({ taint }) => [...taint])]);
-          const labels = [...new Set(alike.flatMap(({ to }) => to.map(({ label }) => label)))].slice(0, MAX_ADDRESSES);
-          sent = report(node, carried, { kind: alike[0].to[0].kind, label: labels.join(', ') }, 'XMLHttpRequest') || sent;
-        }
+        const creation = writePlaces.get(request?.creation);
+        const callsItself = recursive.has(place.owner);
+        const bounded = creation?.block && creation.owner === place.owner && place.around.includes(creation.block) &&
+          !place.loops.length && !callsItself && !escapedInstances.has(request);
+        const targets = linearSends.get(node) ?? request?.addresses?.before(node, place, callsItself, bounded) ??
+          (bounded ? [] : [{ to: [destination(undefined)], taint: [], reach: REACH.unresolved, carriesBody: true }]);
+        const sent = request && reportRequest(node, kinds, targets);
         if (socket && !sent) report(node, kinds, socket, 'WebSocket');
       } else if (isLocationCall(node.callee)) {
         const kinds = taintOf(node.arguments[0]);
