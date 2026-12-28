@@ -310,6 +310,13 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
   };
   const fragmentIdentity = (node) => domFragments.size
     ? domFragments.get(definitionMatching(node, (target) => domFragments.has(target))) : undefined;
+  // Ordinary elements can serve as reference children without contributing script coverage.
+  const ordinaryElementIdentity = (node) => definitionMatching(node, (target) => {
+    const tag = coverageElementTag(target);
+    return tag && !trackedTag(tag);
+  });
+  const fragmentChildIdentity = (node, ancestors) => elementIdentity(node, undefined, ancestors) ??
+    ordinaryElementIdentity(node);
   /** The block, or else the innermost sequence, in which an expression runs whatever the conditions around it are. */
   const alwaysRunsIn = (ancestors) => {
     let sequence;
@@ -681,7 +688,7 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
   const clearFragment = (fragment, site, event) => {
     for (const element of fragment.children) {
       fragmentByChild.delete(element);
-      if (event) elementRecord(element)[event].push(site);
+      if (event) domElements.get(element)?.[event].push(site);
     }
     fragment.children.clear();
   };
@@ -701,22 +708,35 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
   const recordFragmentMutation = (fragment, method, args, site, ancestors) => {
     if (fragment.escaped || site.block !== fragment.block) return false;
     if (method === 'removeChild') {
-      const element = elementIdentity(args[0], undefined, ancestors);
+      const element = fragmentChildIdentity(args[0], ancestors);
       if (element && fragmentByChild.get(element) === fragment) {
         detachFragmentChild(element);
         return true;
       }
       return false;
     }
-    if (!['append', 'prepend', 'appendChild', 'replaceChildren'].includes(method)) return false;
+    const positional = method === 'insertBefore' || method === 'replaceChild';
+    if (!positional && !['append', 'prepend', 'appendChild', 'replaceChildren'].includes(method)) return false;
+    let reference;
+    if (positional) {
+      if (hasUnknownSpread(args, 2) || !args[0] || !args[1]) return false;
+      if (method !== 'insertBefore' || evaluator.value(args[1]) !== null) {
+        reference = fragmentChildIdentity(args[1], ancestors);
+        if (!reference || fragmentByChild.get(reference) !== fragment) return false;
+        const structuralBlocks = domElements.get(reference)?.fragmentStructuralBlocks;
+        if (structuralBlocks && [...structuralBlocks].some((block) => block !== site.block)) return false;
+      }
+    }
+    const singleNode = positional || method === 'appendChild';
     const children = [];
-    for (const argument of method === 'appendChild' ? args.slice(0, 1) : args) {
-      const element = elementIdentity(argument, undefined, ancestors);
-      if (element && elementRecord(element).creationBlock === site.block) children.push(element);
-      else if (!element && definitionMatching(argument, (candidate) => Boolean(coverageElementTag(candidate)))) continue;
-      else if (method === 'appendChild' || (argument && !isPrimitive(evaluator.value(argument)))) return false;
+    for (const argument of singleNode ? args.slice(0, 1) : args) {
+      const element = fragmentChildIdentity(argument, ancestors);
+      if (element && (!trackedTag(coverageElementTag(element)) || domElements.get(element)?.creationBlock === site.block)) {
+        children.push(element);
+      } else if (singleNode || (argument && !isPrimitive(evaluator.value(argument)))) return false;
     }
     if (method === 'replaceChildren') clearFragment(fragment);
+    if (method === 'replaceChild') detachFragmentChild(reference);
     for (const child of children) {
       detachFragmentChild(child);
       fragment.children.add(child);
@@ -733,11 +753,12 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
       escapeFragment(fragmentReceiver, site);
     }
     if (domFragments.size && ['remove', 'before', 'after', 'replaceWith'].includes(method)) {
-      const element = elementIdentity(receiver, undefined, ancestors);
+      const element = fragmentChildIdentity(receiver, ancestors);
       const parent = element && fragmentByChild.get(element);
       if (element) (elementRecord(element).fragmentStructuralBlocks ??= new Set()).add(site.block);
-      if (parent && method === 'remove' && site.block === parent.block) detachFragmentChild(element);
-      else if (parent) escapeFragment(parent, site);
+      if (parent && (!trackedTag(coverageElementTag(element)) || (method === 'remove' && site.block === parent.block))) {
+        detachFragmentChild(element);
+      } else if (parent) escapeFragment(parent, site);
     }
     // An empty list is a known call that cannot insert a script. Unknown calls may hand it off.
     const inserted = insertionArguments(node, method, args);
@@ -757,11 +778,13 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
         continue;
       }
       const element = elementIdentity(argument, undefined, ancestors);
+      const child = element ?? (domFragments.size ? ordinaryElementIdentity(argument) : undefined);
+      const parent = child && fragmentByChild.get(child);
+      // Losing track of an ordinary reference does not change the known script children.
+      if (parent && (!element || (inserted && site.block === parent.block))) detachFragmentChild(child);
+      else if (parent) escapeFragment(parent, site);
       if (element) {
         const record = elementRecord(element);
-        const parent = fragmentByChild.get(element);
-        if (parent && inserted && site.block === parent.block) detachFragmentChild(element);
-        else if (parent) escapeFragment(parent, site);
         const elementSite = { ...site };
         if (inserted && record.creationBlock) {
           const creationIndex = ancestors.lastIndexOf(record.creationBlock);
