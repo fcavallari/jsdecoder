@@ -728,6 +728,116 @@ test('DOM inline scripts with uncertain writes do not analyze stale text', () =>
   }
 });
 
+test('DOM inline text methods compose in order up to direct and fragment connection', () => {
+  const report = analyze(`
+    const classic = document.createElement('script');
+    classic.textContent = "'./classic.js'";
+    classic.prepend("(", " ");
+    classic.prepend("import");
+    classic.append(");");
+    document.head.append(classic);
+    classic.replaceChildren("import('./late-classic.js')");
+
+    const fragment = document.createDocumentFragment();
+    const module = document.createElement('script');
+    module.type = 'application/json';
+    module.src = '';
+    module.text = "import './stale.js';";
+    fragment.append(module);
+    module.replaceChildren("import '");
+    module.append(...["./module.js", "';"]);
+    module.type = 'module';
+    module.removeAttribute('src');
+    document.head.append(fragment);
+    module.prepend("import './late-module.js';");
+  `);
+  assert.deepEqual(report.input.externalScripts, ['./classic.js', './module.js']);
+  assert.deepEqual(report.deobfuscated.layers.map(({ via, originalCode }) => [via, originalCode]), [
+    ['script.append', "import( './classic.js');"],
+    ['script.append', "import './module.js';"],
+  ]);
+  assert.equal(report.input.unresolvedDOMInlineScripts, undefined);
+});
+
+test('DOM inline text replacement clears stale text and preserves type and src precedence', () => {
+  const report = analyze(`
+    const cleared = document.createElement('script');
+    cleared.text = "import('./stale.js')";
+    cleared.replaceChildren();
+    cleared.append();
+    document.head.append(cleared);
+
+    const reset = document.createElement('script');
+    reset.append(runtimeText);
+    reset.text = "import('./reset.js')";
+    document.head.append(reset);
+
+    const external = document.createElement('script');
+    external.src = '';
+    external.append(runtimeText);
+    document.head.append(external);
+
+    const inert = document.createElement('script');
+    inert.type = 'application/json';
+    inert.prepend(runtimeText);
+    document.head.append(inert);
+
+    const detached = document.createElement('script');
+    detached.replaceChildren(runtimeText);
+  `);
+  assert.deepEqual(report.input.externalScripts, ['./reset.js']);
+  assert.equal(report.deobfuscated.layers.length, 1);
+  assert.equal(report.input.unresolvedDOMInlineScripts, undefined);
+});
+
+test('indeterminate DOM inline text operations suppress stale layers', () => {
+  for (const change of [
+    'script.append(runtimeText)',
+    'script.prepend(...runtimeParts)',
+    'script.replaceChildren(runtimeNode)',
+    'if (enabled) script.replaceChildren()',
+  ]) {
+    const report = analyze(`
+      const script = document.createElement('script');
+      script.text = "import('./stale.js')";
+      ${change};
+      document.head.append(script);
+    `);
+    assert.deepEqual(report.input.externalScripts, [], change);
+    assert.equal(report.deobfuscated.layers.length, 0, change);
+    assert.equal(report.input.unresolvedDOMInlineScripts, true, change);
+    assert.equal(report.verdict.confidence, 'medium', change);
+  }
+});
+
+test('oversized DOM inline text assembly signals partial coverage', () => {
+  const report = analyze(`
+    const padding = ' '.repeat(400000);
+    const oversized = document.createElement('script');
+    oversized.append(padding, padding, padding, "import('./oversized.js')");
+    document.head.append(oversized);
+    const small = document.createElement('script');
+    small.append("import('./small.js')");
+    document.head.append(small);
+  `);
+  assert.deepEqual(report.input.externalScripts, ['./small.js']);
+  assert.equal(report.input.unresolvedDOMInlineScripts, true);
+});
+
+test('indeterminate DOM inline text leaves the string evaluation budget for later scripts', () => {
+  const largeParts = Array.from({ length: 100 }, (_, index) => `' '.repeat(${400000 + index})`).join(', ');
+  const report = analyze(`
+    const noisy = document.createElement('script');
+    noisy.append(runtimeText, ${largeParts});
+    document.head.append(noisy);
+    const next = document.createElement('script');
+    next.append((() => "import('./next.js')")());
+    document.head.append(next);
+  `);
+  assert.deepEqual(report.input.externalScripts, ['./next.js']);
+  assert.equal(report.input.unresolvedDOMInlineScripts, true);
+});
+
 test('DOM inline layers use classic script grammar and stay distinct from other layers', () => {
   const body = "import './module-only.js';";
   const dom = `const script = document.createElement('script'); script.text = ${JSON.stringify(body)}; document.head.append(script);`;
