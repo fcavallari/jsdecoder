@@ -183,8 +183,7 @@ export function analyzeSync(given, options = {}, captureDecryptionContext = fals
   const layers = [];
   const rewritten = [];
   const totals = { calls: 0, opaqueCalls: 0, tableCalls: 0, identifiers: 0, hexIdentifiers: 0, unresolvedLookups: 0, exhausted: false, changes: 0 };
-  const layersByCode = new Map();
-  const classicLayersByCode = new Map();
+  const layersByMode = { auto: new Map(), script: new Map(), module: new Map() };
   let layerBytes = 0;
   let foldedLayerBytes = 0;
   let layerOrigins = 0;
@@ -223,8 +222,8 @@ export function analyzeSync(given, options = {}, captureDecryptionContext = fals
   const sourceOrigin = (via, anchor, exact, site) => ({
     via, ...anchor, start: at(anchor.start), end: at(anchor.end), ...(!exact && { approximate: true, site }),
   });
-  const queueLayer = (code, depth, anchor, origin, classic = false) => {
-    const byCode = classic ? classicLayersByCode : layersByCode;
+  const queueLayer = (code, depth, anchor, origin, mode = 'auto') => {
+    const byCode = layersByMode[mode];
     let entry = byCode.get(code);
     if (!entry) {
       if (depth > MAX_LAYER_DEPTH || layers.length >= MAX_LAYERS || layerBytes + code.length > MAX_LAYER_BYTES) {
@@ -236,7 +235,7 @@ export function analyzeSync(given, options = {}, captureDecryptionContext = fals
       byCode.set(code, entry);
       layers.push(layer);
       layerBytes += code.length;
-      queue.push({ code, depth, base: anchor.start, end: anchor.end, layer, classic });
+      queue.push({ code, depth, base: anchor.start, end: anchor.end, layer, mode });
     }
     const key = JSON.stringify(origin);
     if (entry.keys.has(key)) return true;
@@ -278,6 +277,7 @@ export function analyzeSync(given, options = {}, captureDecryptionContext = fals
   for (let next = 0; next < queue.length; next++) {
     const chunk = queue[next];
     const isLayer = chunk.depth > 0;
+    const inlineDOMScript = isLayer && chunk.mode !== 'auto';
     // A JJEncode blob spells its payload from a fixed table, so the payload is read off and analysed as a layer.
     const recoverJJEncode = () => {
       if (!JJENCODE_START.test(chunk.code)) return;
@@ -292,10 +292,11 @@ export function analyzeSync(given, options = {}, captureDecryptionContext = fals
         }
       }
     };
-    if (!chunk.classic) recoverJJEncode();
+    if (!inlineDOMScript) recoverJJEncode();
     let ast;
     try {
-      ast = chunk.classic ? parseScript(chunk.code, false)
+      const parseInline = chunk.mode === 'module' ? parseModule : parseScript;
+      ast = inlineDOMScript ? parseInline(chunk.code, false)
         : !isLayer && input.kind === 'javascript' && wholeAst ? wholeAst
         : !isLayer && input.kind === 'javascript' && wholeError ? (() => { throw wholeError; })()
           : parseProgram(chunk.code, isLayer || Boolean(chunk.body));
@@ -321,7 +322,7 @@ export function analyzeSync(given, options = {}, captureDecryptionContext = fals
       if (!isLayer) rewritten.push({ chunk, code: chunk.code, parsed: false });
       continue;
     }
-    if (chunk.classic) recoverJJEncode();
+    if (inlineDOMScript) recoverJJEncode();
 
     // Static module dependencies are declared at the top level and their specifiers are literals.
     for (const node of ast.body) {
@@ -330,7 +331,7 @@ export function analyzeSync(given, options = {}, captureDecryptionContext = fals
       }
     }
 
-    const lax = !chunk.classic && (isLayer || Boolean(chunk.body));
+    const lax = !inlineDOMScript && (isLayer || Boolean(chunk.body));
     const parseRewrite = (code, tree) => {
       try {
         return tree.sourceType === 'script' ? parseScript(code, lax) : parseModule(code, lax);
@@ -377,15 +378,15 @@ export function analyzeSync(given, options = {}, captureDecryptionContext = fals
           mergeExfiltration(exfiltration, finding.evidence.occurrences, identify, chunk.base);
         } else if (!known?.has(finding.id)) mergeFinding(finding, chunk.layer);
       }
-      for (const { code: payload, node, via, classic } of result.layers) {
+      for (const { code: payload, node, via, mode } of result.layers) {
         // This is how encoders fetch a global, not a payload worth showing.
-        if (!classic && /^\s*return\s*[\w$./]+\s*;?\s*$/.test(payload)) continue;
+        if (!mode && /^\s*return\s*[\w$./]+\s*;?\s*$/.test(payload)) continue;
         const anchor = locate(node);
         const site = { pass, start: node.start, end: node.end };
         const origin = isLayer ? {
           via, parentLayer: chunk.layer.id, ...(original ? { start: site.start, end: site.end } : { approximate: true, site }),
         } : sourceOrigin(via, anchor, exact, { script: chunk.script, ...site });
-        queueLayer(payload, chunk.depth + 1, anchor, origin, classic);
+        queueLayer(payload, chunk.depth + 1, anchor, origin, mode);
       }
       const folded = rewrite(tree, code, evaluator);
       const foldedTree = folded.changes ? parseRewrite(folded.code, tree) : tree;
