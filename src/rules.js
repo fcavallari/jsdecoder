@@ -757,13 +757,13 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
     return definitionMatching(node, (target) => documentObject(target) ||
       (property(target) === 'parentNode' && insertionElement(target.object)));
   };
-  const expandLiteralSpreads = (args) => {
+  const expandLiteralSpreads = (args, resolveArray = (spread) => spread.argument) => {
     if (!args.some((argument) => argument?.type === 'SpreadElement')) return args;
     const expanded = [];
     let remaining = 256;
     const append = (items, depth) => {
       for (const item of items) {
-        const array = item?.type === 'SpreadElement' ? item.argument : undefined;
+        const array = item?.type === 'SpreadElement' ? resolveArray(item) : undefined;
         if (array?.type === 'ArrayExpression' && depth < 8 && array.elements.length < remaining) {
           remaining -= array.elements.length + 1;
           append(array.elements, depth + 1);
