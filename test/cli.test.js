@@ -488,6 +488,21 @@ test('CLI flags indeterminate text in a recognized inline classic script', () =>
   assert.ok(report.coverage.reasons.includes('unresolved_dom_inline_script'));
 });
 
+test('CLI flags indeterminate inline module text alongside recovered dependencies', () => {
+  const source = `const known = document.createElement('script');
+    known.type = 'module'; known.text = "import './known.js';"; document.head.append(known);
+    const unknown = document.createElement('script');
+    unknown.type = 'module'; unknown.textContent = runtimeCode; document.body.append(unknown);`;
+  const result = invoke(['analyze', '-', '--json'], source);
+  assert.equal(result.status, 0, result.stderr);
+  const report = JSON.parse(result.stdout);
+  assert.deepEqual(report.input.externalScripts, ['./known.js']);
+  assert.equal(report.input.unresolvedDOMInlineScripts, true);
+  assert.equal(report.verdict.confidence, 'medium');
+  assert.equal(report.coverage.state, 'partial');
+  assert.deepEqual(report.coverage.reasons, ['external_scripts_not_analyzed', 'unresolved_dom_inline_script', 'limited_confidence']);
+});
+
 test('CLI reports an unknown DOM script destination inserted via a literal spread', () => {
   const source = `const script = document.createElement('script');
     script.src = runtimePath;

@@ -363,7 +363,11 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
     const typeKnown = !opaque && ordered(typeChanges) && !(competingTypeName && typeChanges.some(({ byName }) => byName));
     const lastType = typeChanges.at(-1);
     const type = !lastType || attributeRemoved(lastType.value) ? '' : evaluator.value(lastType.value);
-    if (typeKnown && isPrimitive(type) && (!isJavaScriptType(String(type)) || String(type).trim().toLowerCase() === 'module')) return;
+    const typeText = isPrimitive(type) ? String(type).toLowerCase() : undefined;
+    const mode = typeText === 'module' ? 'module' : 'script';
+    // The module keyword matches exactly, while classic JavaScript MIME types allow surrounding whitespace.
+    if (typeKnown && typeText !== undefined && mode === 'script' &&
+        (!isJavaScriptType(typeText) || typeText.trim() === 'module')) return;
 
     const sourceChanges = sources.filter(beforeInsertion);
     const sourceKnown = !opaque && ordered(sourceChanges) && !competingSourceName;
@@ -381,8 +385,8 @@ export function collectFindings(ast, source, evaluator, locate, options = {}) {
     const code = isPrimitive(value) ? (key === 'textContent' && value == null ? '' : String(value)) : undefined;
     const textKnown = !opaque && ordered(texts) && code !== undefined;
     if (textKnown && !code.trim()) return;
-    if (sourceKnown && typeKnown && isPrimitive(type) && textKnown) {
-      layers.push({ code, node, via: `script.${key}`, classic: true });
+    if (sourceKnown && typeKnown && typeText !== undefined && textKnown) {
+      layers.push({ code, node, via: `script.${key}`, mode });
     } else unresolvedDOMInlineScripts = true;
   };
   const recordSvgAttribute = (node, method, ancestors) => {

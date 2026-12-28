@@ -688,10 +688,6 @@ test('DOM inline scripts respect the effective classic type and presence of src 
     external.text = runtimeText;
     external.src = './external.js';
     document.head.append(external);
-    const module = document.createElement('script');
-    module.type = 'module';
-    module.text = runtimeText;
-    document.head.append(module);
     const inert = document.createElement('script');
     inert.type = 'application/json';
     inert.text = runtimeText;
@@ -743,6 +739,67 @@ test('DOM inline layers use classic script grammar and stay distinct from other 
   const mixed = analyze(`${dom} eval(${JSON.stringify(body)});`);
   assert.deepEqual(mixed.input.externalScripts, ['./module-only.js']);
   assert.equal(mixed.deobfuscated.layers.length, 2);
+});
+
+test('DOM inline modules analyze imports, reexports and top-level await from the effective text', () => {
+  const code = "import './dep.js'; export * from './reexport.js'; await import('./lazy.js'); import(new URL('./relative.js', import.meta.url));";
+  const report = analyze(`
+    const script = document.createElement('script');
+    script.text = "import('./old.js')";
+    script.setAttribute('type', 'MoDuLe');
+    script.textContent = ${JSON.stringify(code)};
+    document.head.append(script);
+    script.type = 'application/json';
+    script.text = "import('./late.js')";
+    const second = document.createElement('script');
+    second.type = 'module';
+    second.text = ${JSON.stringify(code)};
+    document.head.append(second);
+  `);
+  assert.deepEqual(report.input.externalScripts, ['./dep.js', './reexport.js', './lazy.js', './relative.js']);
+  assert.equal(report.input.unresolvedDOMInlineScripts, undefined);
+  assert.equal(report.deobfuscated.layers.length, 1);
+  assert.deepEqual(report.deobfuscated.layers[0].origins.map(({ via }) => via), ['script.textContent', 'script.text']);
+});
+
+test('DOM inline module text stays separate from classic and permissive layers', () => {
+  const body = JSON.stringify("import('./same.js');");
+  const report = analyze(`
+    const classic = document.createElement('script'); classic.text = ${body}; document.head.append(classic);
+    const module = document.createElement('script'); module.type = 'module'; module.text = ${body}; document.head.append(module);
+    eval(${body});
+  `);
+  assert.deepEqual(report.input.externalScripts, ['./same.js']);
+  assert.equal(report.deobfuscated.layers.length, 3);
+  assert.ok(report.deobfuscated.layers.every(({ origins }) => origins.length === 1));
+});
+
+test('DOM inline modules reject classic-only or permissive syntax', () => {
+  for (const body of ["with ({}) { import('./classic-only.js'); }", "return import('./lax-only.js');"]) {
+    const report = analyze(`
+      const script = document.createElement('script');
+      script.type = 'module'; script.text = ${JSON.stringify(body)}; document.head.append(script);
+    `);
+    assert.deepEqual(report.input.externalScripts, [], body);
+    assert.equal(report.deobfuscated.layers.length, 1, body);
+    assert.equal(report.verdict.confidence, 'medium', body);
+  }
+});
+
+test('DOM inline module coverage respects effective type and src precedence', () => {
+  const report = analyze(`
+    const blocked = document.createElement('script');
+    blocked.type = 'module'; blocked.text = runtimeCode; blocked.src = ''; document.head.append(blocked);
+    const inert = document.createElement('script');
+    inert.type = ' module '; inert.text = runtimeCode; document.head.append(inert);
+    const enabled = document.createElement('script');
+    enabled.type = 'application/json'; enabled.src = '';
+    enabled.text = "export * from './enabled.js'";
+    enabled.removeAttribute('src'); enabled.type = 'module'; document.head.append(enabled);
+  `);
+  assert.deepEqual(report.input.externalScripts, ['./enabled.js']);
+  assert.equal(report.input.unresolvedDOMInlineScripts, undefined);
+  assert.equal(report.deobfuscated.layers.length, 1);
 });
 
 test('inserted iframes contribute external scripts from static srcdoc writes', () => {
