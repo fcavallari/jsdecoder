@@ -3,6 +3,11 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      rollback_drill:
+        description: 'Fail an opt-in published health probe to exercise automatic rollback'
+        type: boolean
+        default: false
 permissions:
   contents: read
   pages: write
@@ -108,6 +113,8 @@ jobs:
         env:
           JSDECODER_SMOKE_URL: ${{ needs.deploy.outputs.page_url }}
           JSDECODER_EXPECTED_SHA: ${{ github.sha }}
+          # Restricted to this published check: never enabled for build or restored-site tests.
+          JSDECODER_ROLLBACK_DRILL: ${{ ((github.event_name == 'workflow_dispatch' && inputs.rollback_drill) || (github.event_name == 'push' && startsWith(github.event.head_commit.message, 'test(rollback-drill):'))) && '1' || '' }}
       - uses: actions/upload-artifact@v5
         if: always()
         continue-on-error: true

@@ -303,3 +303,13 @@ test('simplification keeps hoisted variables, unknown conditions and lexical sco
   expect(analysisAfter).toEqual(analysisBefore);
   await expect(page.locator('#source')).toHaveValue(source);
 });
+
+test.describe('opt-in production rollback drill', () => {
+  test.skip(process.env.JSDECODER_ROLLBACK_DRILL !== '1', 'Controlled failure is disabled for normal and restored-site checks');
+
+  test('published candidate intentionally fails the controlled health probe', async ({ page }) => {
+    const revision = await page.locator('meta[name="jsdecoder-revision"]').getAttribute('content');
+    expect(revision, 'INTENTIONAL ROLLBACK DRILL: candidate is published; trigger restore of the verified checkpoint')
+      .toBe('ROLLBACK_DRILL_INTENTIONAL_FAILURE');
+  });
+});
