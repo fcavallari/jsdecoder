@@ -37,6 +37,8 @@ test.beforeEach(async ({ page, context, baseURL }) => {
   // Pages/CDN propagation may briefly serve the previous HTML. Retry only this readiness check;
   // analysis failures are never retried into a pass.
   await expect(async () => {
+    // A rollback reuses an older SHA: do not accept cached HTML from its original deployment.
+    url.searchParams.set('verification', `${process.env.GITHUB_RUN_ID || 'local'}-${Date.now()}`);
     const response = await page.goto(url.href);
     expect(response?.ok()).toBe(true);
     if (expectedSHA) {
