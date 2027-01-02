@@ -21,3 +21,24 @@ jobs:
       - run: npm ci
       - run: npm test
       - run: npm run build:pages
+  browser:
+    name: Browser regression tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with: { node-version: 24, cache: npm }
+      - run: npm ci
+      - run: npx playwright install --with-deps chromium
+      - run: npm run test:browser
+        env:
+          JSDECODER_EXPECTED_SHA: ${{ github.sha }}
+      - uses: actions/upload-artifact@v5
+        if: failure()
+        with:
+          name: browser-pr
+          path: |
+            playwright-report/
+            test-results/
+          retention-days: 14

@@ -23,6 +23,7 @@ const contentSecurityPolicy = {
   transformIndexHtml: () => [
     { tag: 'meta', attrs: { 'http-equiv': 'Content-Security-Policy', content: POLICY }, injectTo: 'head-prepend' },
     { tag: 'meta', attrs: { name: 'referrer', content: 'no-referrer' }, injectTo: 'head-prepend' },
+    { tag: 'meta', attrs: { name: 'jsdecoder-revision', content: process.env.GITHUB_SHA || 'local' }, injectTo: 'head-prepend' },
   ],
 };
 

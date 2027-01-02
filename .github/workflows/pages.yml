@@ -21,10 +21,25 @@ jobs:
       - run: npm ci
       - run: npm test
       - run: npm run build:pages
+      - run: npx playwright install --with-deps chromium
+      - name: Verify production bundle before publishing
+        run: npm run test:browser
+        env:
+          JSDECODER_EXPECTED_SHA: ${{ github.sha }}
+      - uses: actions/upload-artifact@v5
+        if: failure()
+        with:
+          name: browser-before-deploy
+          path: |
+            playwright-report/
+            test-results/
+          retention-days: 14
       - uses: actions/upload-pages-artifact@v5
         with: { path: dist }
   deploy:
     needs: build
+    outputs:
+      page_url: ${{ steps.deployment.outputs.page_url }}
     runs-on: ubuntu-latest
     environment:
       name: github-pages
@@ -32,3 +47,31 @@ jobs:
     steps:
       - id: deployment
         uses: actions/deploy-pages@v5
+  smoke-published:
+    name: Verify published decoder
+    needs: deploy
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with: { node-version: 24, cache: npm }
+      - run: npm ci
+      - run: npx playwright install --with-deps chromium
+      - name: Verify the deployed revision and detection regressions
+        run: |
+          test -n "$JSDECODER_SMOKE_URL"
+          npm run test:browser
+        env:
+          JSDECODER_SMOKE_URL: ${{ needs.deploy.outputs.page_url }}
+          JSDECODER_EXPECTED_SHA: ${{ github.sha }}
+      - uses: actions/upload-artifact@v5
+        if: always()
+        with:
+          name: browser-published
+          path: |
+            playwright-report/
+            test-results/
+          retention-days: 14

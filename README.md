@@ -168,6 +168,20 @@ XHR flow follows stable aliases to the same instance and distinguishes definite 
 
 The test suite keeps both sides honest: `test/corpus.test.js` holds hostile snippets that must be caught, real encoder output under `test/fixtures/encoded/` that must be unpacked, and benign code that must not raise a high finding.
 
+Browser regressions use Playwright/Chromium against the production bundle, including its CSP:
+
+```sh
+npm ci
+npx playwright install chromium
+npm run test:browser
+# Check the public site instead of starting a local preview:
+JSDECODER_SMOKE_URL=https://fcavallari.github.io/jsdecoder/ npm run test:browser
+```
+
+The seven browser tests load the exact user-supplied Mercado Pago telemetry fixture (SHA-256 checked), the public skimmer/backdoor examples, and the real telemetry combined with cookie exfiltration, WebSocket/WebRTC backdoors or hosted checkout replacement. They check the displayed verdict and downloaded JSON, including all five telemetry findings, medium 50/100, unchanged low confidence and the original 80/100 score. Added attacks must suppress the telemetry adjustment and retain their strong findings. Tests never use Emulate; unexpected requests are blocked and fail the test. The fixture is test-only and is not bundled into the site.
+
+Pull requests and the Pages build run these tests before publishing. A separate `Verify published decoder` job repeats them at the deployed URL after every successful deployment. CI sets `JSDECODER_EXPECTED_SHA` to the deployed commit and checks the built `jsdecoder-revision` meta tag, allowing up to 60 seconds for HTML propagation. Analysis assertions are not retried as whole tests. A failed preflight prevents publishing; a failed post-deploy check fails the workflow but does not roll the deployment back automatically. Published reports, screenshots on failure and traces on failure are retained as Actions artifacts for 14 days. You can set `JSDECODER_EXPECTED_SHA` manually when checking a particular deployment, or `JSDECODER_BROWSER_PROXY` when Chromium requires an explicit proxy.
+
 ## Safety boundary
 
 Unless emulation is asked for, source is read as text and passed to a parser. The deobfuscator never calls `eval`, `Function`, `vm`, a DOM parser, or any host function chosen by the source: it works on its own model of strings, numbers and arrays, with limits on steps, depth, string size and layer count. Analysis that runs out of budget stops and lowers the confidence instead of failing. Input is capped at 2 MiB. Decoded literals are capped at 256 KiB each and 1 MiB total. Original layer text and additional rewritten layer text each have a separate budget of 1,048,576 UTF-16 code units.

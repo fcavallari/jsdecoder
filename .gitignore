@@ -3,3 +3,5 @@ dist/
 .taste-skill/
 .superpowers/
 docs/superpowers/
+playwright-report/
+test-results/
