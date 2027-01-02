@@ -9,9 +9,50 @@ permissions:
   id-token: write
 concurrency:
   group: pages
-  cancel-in-progress: true
+  # Keep verification/rollback atomic with respect to the next deployment.
+  cancel-in-progress: false
 jobs:
+  checkpoint:
+    name: Prepare verified rollback checkpoint
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      sha: ${{ steps.choose.outputs.sha }}
+      source_run: ${{ steps.choose.outputs.run_id }}
+      tar_sha256: ${{ steps.verify.outputs.tar_sha256 }}
+      artifact_name: github-pages-rollback-${{ steps.choose.outputs.sha }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with: { node-version: 24 }
+      - id: choose
+        name: Select the latest retained deployment with successful published tests
+        run: node scripts/pages-checkpoint.mjs select
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+      - uses: actions/download-artifact@v5
+        with:
+          name: ${{ steps.choose.outputs.artifact_name }}
+          run-id: ${{ steps.choose.outputs.run_id }}
+          github-token: ${{ github.token }}
+          path: checkpoint
+      - id: verify
+        name: Verify the original archive revision and digest
+        run: node scripts/pages-checkpoint.mjs verify checkpoint/artifact.tar
+        env:
+          CHECKPOINT_SHA: ${{ steps.choose.outputs.sha }}
+      - uses: actions/upload-artifact@v5
+        with:
+          name: github-pages-rollback-${{ steps.choose.outputs.sha }}
+          path: checkpoint/artifact.tar
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 90
   build:
+    needs: checkpoint
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -69,8 +110,96 @@ jobs:
           JSDECODER_EXPECTED_SHA: ${{ github.sha }}
       - uses: actions/upload-artifact@v5
         if: always()
+        continue-on-error: true
         with:
           name: browser-published
+          path: |
+            playwright-report/
+            test-results/
+          retention-days: 14
+  stable:
+    name: Record stable artifact
+    needs: [build, smoke-published]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with: { node-version: 24 }
+      - uses: actions/download-artifact@v5
+        with:
+          name: github-pages
+          path: stable
+      - name: Verify the archive that passed published tests
+        run: node scripts/pages-checkpoint.mjs verify stable/artifact.tar
+        env:
+          CHECKPOINT_SHA: ${{ github.sha }}
+      - uses: actions/upload-artifact@v5
+        with:
+          name: stable-pages
+          path: stable/artifact.tar
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 90
+  rollback:
+    name: Restore and verify last stable decoder
+    needs: [checkpoint, deploy, smoke-published]
+    if: ${{ failure() && needs.deploy.result == 'success' && needs.smoke-published.result == 'failure' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      actions: read
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ needs.deploy.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with: { node-version: 24, cache: npm }
+      - uses: actions/download-artifact@v5
+        with:
+          name: ${{ needs.checkpoint.outputs.artifact_name }}
+          path: checkpoint
+      - name: Require the exact archive prepared before deployment
+        run: node scripts/pages-checkpoint.mjs verify checkpoint/artifact.tar
+        env:
+          CHECKPOINT_SHA: ${{ needs.checkpoint.outputs.sha }}
+          CHECKPOINT_DIGEST: ${{ needs.checkpoint.outputs.tar_sha256 }}
+      - id: restore
+        name: Republish the verified stable archive
+        uses: actions/deploy-pages@v5
+        with:
+          artifact_name: ${{ needs.checkpoint.outputs.artifact_name }}
+      - run: npm ci
+      - run: npx playwright install --with-deps chromium
+      - id: verify
+        name: Verify restored revision and all detection regressions
+        run: |
+          test -n "$JSDECODER_SMOKE_URL"
+          npm run test:browser
+        env:
+          JSDECODER_SMOKE_URL: ${{ steps.restore.outputs.page_url }}
+          JSDECODER_EXPECTED_SHA: ${{ needs.checkpoint.outputs.sha }}
+      - name: Record rollback outcome
+        if: always()
+        env:
+          CHECKPOINT_SHA: ${{ needs.checkpoint.outputs.sha }}
+          SOURCE_RUN: ${{ needs.checkpoint.outputs.source_run }}
+          RESTORE: ${{ steps.restore.outcome }}
+          VERIFY: ${{ steps.verify.outcome }}
+        run: |
+          printf '### Automatic Pages rollback\n\nCheckpoint: `%s` (run %s).\n\nRestore: **%s**. Published tests: **%s**.\n' "$CHECKPOINT_SHA" "$SOURCE_RUN" "$RESTORE" "$VERIFY" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v5
+        if: always()
+        continue-on-error: true
+        with:
+          name: browser-rollback
           path: |
             playwright-report/
             test-results/
