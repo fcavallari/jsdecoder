@@ -3,7 +3,8 @@ import '@fontsource/figtree/latin-600.css';
 import './style.css';
 import { defangedReport, originLabel, reportIndicatorGroups } from '../src/report-view.js';
 import { RULES } from '../src/rules.js';
-import { startAnalysisRun, startSandboxRun, startFormatRun, editorFormatter, referrerOption, watchSandboxSettings } from './runs.js';
+import { startAnalysisRun, startSandboxRun, startFormatRun, editorFormatter, editorCleaner, referrerOption, watchSandboxSettings } from './runs.js';
+import { frameText } from '../src/syntax-diagnostics.js';
 import backdoor from './samples/websocket-backdoor.txt?raw';
 import skimmer from './samples/skimmer.txt?raw';
 import stringArray from './samples/string-array.txt?raw';
@@ -81,6 +82,9 @@ const CONFIDENCE = {
 let current; // the report on screen, and the exact text it was made from
 let analyzedText = '';
 const formattedMain = new WeakSet(); // reports whose main code has been replaced by its formatted text
+const readableSources = new WeakMap(); // keep the analysis output available when the reading option is toggled
+let cleanupPreview;
+let cleanupUndo;
 
 // Everything derived from pasted source is written with textContent only.
 function el(tag, className, text) {
@@ -126,6 +130,7 @@ function renderFindings(report) {
     const detail = el('div', 'row-detail');
     detail.id = `finding-${index}`;
     const text = el('p', '', item.description);
+    if (item.originalSeverity) detail.append(el('p', 'flow', `Rated ${item.severity} in this telemetry context; default severity: ${item.originalSeverity}.`));
     // A narrow screen hides the row's line number; with no places listed below, the text carries it.
     if (where && !occurrences.length) text.dataset.where = where;
     detail.append(text);
@@ -258,6 +263,12 @@ function renderReadable(report) {
   const count = layers.length + (report.decryptedStrings?.length ?? 0);
   $('#readable-count').textContent = count ? plural(count, 'decoded layer') : '';
   $('#readable-tools').hidden = !blocks.length;
+  const reading = [report.deobfuscated.readability,
+    ...(report.deobfuscated.scripts ?? []).map(script => script.readability),
+    ...layers.map(layer => layer.readability)].filter(Boolean);
+  const note = $('#readable-note');
+  note.hidden = !reading.length;
+  note.textContent = [...new Set(reading.flatMap(item => item.notes))].join(' ') || 'Constant branches removed for reading.';
 }
 
 function renderRisk(report) {
@@ -274,18 +285,63 @@ function renderRisk(report) {
   score.textContent = `${report.score}/100`;
   scoreNote.textContent = raw > 100 ? ` · ${raw} points, capped at 100`
     : report.findings.length ? ` · from ${plural(report.findings.length, 'finding')}` : '';
+  if (report.scoring) scoreNote.textContent += ` · adjusted from ${report.scoring.baseRisk}, ${report.scoring.baseScore}/100`;
   confidence.replaceChildren(el('b', '', CONFIDENCE[report.verdict.confidence]),
     ...report.verdict.reasons.map((reason) => el('span', '', reason)));
+  if (report.scoring) confidence.append(el('span', '', report.scoring.reason));
   if (report.verdict.confidence === 'high' && report.risk === 'none') {
     confidence.append(el('span', '', 'No rule matched. That is not proof the code is safe.'));
   }
   confidence.dataset.level = report.verdict.confidence;
 }
 
+function syntaxItems(errors, report) {
+  const list = el('div');
+  for (const error of errors) {
+    const item = el('div', 'syntax-item');
+    const location = error.site ?? error.location;
+    const label = `Line ${location.line}, column ${location.column + 1}${error.layerId ? ` in decoded layer ${error.layerId}` : ''}: ${error.message}`;
+    const heading = el(report && !error.approximate ? 'button' : 'h3', report ? 'plain' : '', label);
+    if (heading.tagName === 'BUTTON') {
+      heading.type = 'button';
+      heading.addEventListener('click', () => {
+        if (current !== report || source.value !== analyzedText) return;
+        source.focus();
+        source.setSelectionRange(error.location.start, error.location.end);
+      });
+    }
+    item.append(heading, el('pre', '', frameText(error.frame)));
+    if (error.hint) item.append(el('p', '', error.hint));
+    list.append(item);
+  }
+  return list;
+}
+
+function renderSyntaxDiagnostics(report) {
+  const errors = report.metadata.syntaxErrors ?? [];
+  $('#syntax-diagnostics').hidden = !errors.length;
+  $('#syntax-errors').replaceChildren(syntaxItems(errors, report));
+  if (report.metadata.syntaxErrorsTruncated) $('#syntax-errors').append(el('p', '', 'More syntax errors were omitted from this report.'));
+}
+
+function discardCleanup() {
+  cleaner.cancel();
+  cleanupPreview = undefined;
+  $('#clean-preview').hidden = true;
+}
+
+function forgetCleanupUndo() {
+  cleanupUndo = undefined;
+  $('#undo-clean').hidden = true;
+}
+
 function showEmpty() {
   cancelAnalysis();
   formatter.cancel();
   cancelFormat();
+  discardCleanup();
+  forgetCleanupUndo();
+  $('#syntax-diagnostics').hidden = true;
   current = undefined;
   risk.textContent = 'No report yet';
   delete risk.dataset.level;
@@ -368,6 +424,7 @@ function present(report, text) {
   current = report;
   analyzedText = text;
   renderRisk(report);
+  renderSyntaxDiagnostics(report);
   renderFindings(report);
   renderIndicators(report);
   renderDecoded(report);
@@ -396,23 +453,27 @@ const createFormatWorker = () => new Worker(new URL('./format-worker.js', import
 let cancelFormat = () => {};
 function formatReadableLater(report) {
   cancelFormat();
+  if (!readableSources.has(report)) readableSources.set(report, report.deobfuscated);
+  report.deobfuscated = readableSources.get(report);
+  renderReadable(report);
   try {
     cancelFormat = startFormatRun({
       createWorker: createFormatWorker,
       deobfuscated: report.deobfuscated,
       inputKind: report.input.kind,
-      onPiece: ({ index, code, scripts }) => {
+      options: $('#simplify-readable').checked ? {simplify: true} : undefined,
+      onPiece: ({ index, code, scripts, readability }) => {
         if (current !== report) return;
         const { deobfuscated } = report;
         if (index === -1) {
-          if (code === deobfuscated.code) {
+          if (code === deobfuscated.code && !readability) {
             if (scripts) report.deobfuscated = { ...deobfuscated, scripts };
             return;
           }
           formattedMain.add(report);
-          report.deobfuscated = { ...deobfuscated, code, ...(scripts && { scripts }) };
+          report.deobfuscated = { ...deobfuscated, code, ...(scripts && { scripts }), ...(readability && {readability}) };
         } else if (deobfuscated.layers[index]) {
-          report.deobfuscated = { ...deobfuscated, layers: deobfuscated.layers.map((layer, at) => (at === index ? { ...layer, code } : layer)) };
+          report.deobfuscated = { ...deobfuscated, layers: deobfuscated.layers.map((layer, at) => (at === index ? { ...layer, code, ...(readability && {readability}) } : layer)) };
         } else return;
         renderReadable(report);
       },
@@ -422,6 +483,10 @@ function formatReadableLater(report) {
     // No worker: the unformatted readable text stays.
   }
 }
+
+$('#simplify-readable').addEventListener('change', () => {
+  if (current) formatReadableLater(current);
+});
 
 // Emulation is opt-in. The sample runs in a WebAssembly interpreter hosted by a worker; the worker is
 // ended from here if it does not answer, and the static report stays on screen.
@@ -456,12 +521,16 @@ source.addEventListener('input', () => {
   cancelAnalysis('Analysis stopped because the source changed.');
   cancelSandbox();
   formatter.cancel();
+  discardCleanup();
+  forgetCleanupUndo();
   if (formatting) say('Formatting stopped because the source changed');
 });
 watchSandboxSettings({ rows: $('#variable-rows'), addButton: $('#add-variable'), referrer: $('#referrer'), cancel: (message) => cancelSandbox(message) });
 
 function load(text) {
   cancelSandbox();
+  discardCleanup();
+  forgetCleanupUndo();
   source.value = text;
   source.scrollTop = 0;
   run();
@@ -556,9 +625,53 @@ const formatter = editorFormatter({
   apply: load,
   onError: formatError,
 });
+const cleaner = editorCleaner({
+  createWorker: createFormatWorker,
+  currentText: () => source.value,
+  onPreview(result) {
+    cleanupPreview = result;
+    $('#clean-preview-source').value = result.code;
+    $('#clean-summary').textContent = `${result.edits.length} copy escape(s) removed. ${result.syntaxErrors.length} syntax error(s) remain.${result.limited ? ' Cleanup reached its work limit.' : ''} The editor is unchanged. Braces and other syntax are not completed.`;
+    $('#clean-preview-errors').replaceChildren(syntaxItems(result.syntaxErrors));
+    $('#apply-clean').disabled = !result.changed;
+    $('#clean-preview').hidden = false;
+    say('Cleanup preview ready');
+  },
+  onError: message => say(message, 'error'),
+});
+$('#clean-button').addEventListener('click', () => {
+  if (!source.value.trim()) return;
+  cancelAnalysis();
+  cancelSandbox();
+  formatter.cancel();
+  discardCleanup();
+  say('Checking copy escapes');
+  try { cleaner.start(); } catch { say('Cleanup could not start. The original source was kept.', 'error'); }
+});
+$('#cancel-clean').addEventListener('click', () => { discardCleanup(); say('Original source kept'); });
+$('#apply-clean').addEventListener('click', () => {
+  const result = cleanupPreview;
+  if (!result || source.value !== result.original) { discardCleanup(); return; }
+  cleanupUndo = {original: result.original, cleaned: result.code};
+  source.value = result.code;
+  discardCleanup();
+  $('#undo-clean').hidden = false;
+  markStale();
+  if (source.value.trim()) run();
+  else say('Cleanup applied. Source is empty; Undo cleanup restores the original.');
+});
+$('#undo-clean').addEventListener('click', () => {
+  if (!cleanupUndo || source.value !== cleanupUndo.cleaned) { forgetCleanupUndo(); return; }
+  source.value = cleanupUndo.original;
+  forgetCleanupUndo();
+  discardCleanup();
+  markStale();
+  run();
+});
 $('#format-button').addEventListener('click', () => {
   if (!source.value.trim()) return;
   cancelAnalysis();
+  discardCleanup();
   say('Formatting');
   try {
     formatter.start();

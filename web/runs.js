@@ -82,7 +82,7 @@ const FORMAT_MS = 4000;
  * `onEnd(stopped)` exactly once, with false when every piece came back, or 'timeout', 'error' or
  * 'cancelled'. The worker is always terminated, and nothing it sends after the end is applied.
  */
-export function startFormatRun({ createWorker, deobfuscated, inputKind, onPiece, onEnd, timeoutMs = FORMAT_MS }) {
+export function startFormatRun({ createWorker, deobfuscated, inputKind, options, onPiece, onEnd, timeoutMs = FORMAT_MS }) {
   const worker = createWorker();
   let done = false;
   const end = (stopped) => {
@@ -99,7 +99,7 @@ export function startFormatRun({ createWorker, deobfuscated, inputKind, onPiece,
     else end(event.data.done ? false : 'error');
   };
   worker.onerror = () => end('error');
-  worker.postMessage({ deobfuscated, inputKind });
+  worker.postMessage({ deobfuscated, inputKind, ...(options && {options}) });
   return () => end('cancelled');
 }
 
@@ -124,6 +124,27 @@ export function editorFormatter({ createWorker, currentText, apply, onError }) {
     });
   }
   return { start, cancel: () => cancel?.() };
+}
+
+/** A cleanup never changes the editor: only a finished preview is handed back for review. */
+export function editorCleaner({createWorker, currentText, onPreview, onError}) {
+  let cancel;
+  const start = () => {
+    cancel?.();
+    const original = currentText();
+    let cleanup;
+    cancel = startFormatRun({
+      createWorker, inputKind: 'clean-source', deobfuscated: {code: original, layers: []},
+      onPiece: piece => { cleanup = piece.cleanup; },
+      onEnd(stopped) {
+        cancel = undefined;
+        if (stopped === 'cancelled' || currentText() !== original) return;
+        if (stopped || !cleanup) onError('The cleanup could not finish; the original source was kept.');
+        else onPreview({...cleanup, original});
+      },
+    });
+  };
+  return {start, cancel: () => cancel?.()};
 }
 
 /** What the referrer field asks for: nothing typed keeps the default, "none" is a visit from nowhere. */

@@ -12,6 +12,8 @@ import { unflatten } from './unflatten.js';
 import { readPhp, startsLikePhp, phpScripts } from './php.js';
 import { unwrapStored } from './unwrap.js';
 import { decryptEmbeddedStrings } from './decrypt.js';
+import { syntaxDiagnostic, codeFrame, sourceLocation } from './syntax-diagnostics.js';
+import { scoreReport } from './scoring.js';
 
 const MAX_LAYER_DEPTH = 5;
 const MAX_LAYERS = 40;
@@ -22,7 +24,6 @@ const MAX_WRITTEN_MARKUP_CHARS = 1024 * 1024;
 const MAX_LAYER_ORIGINS = 1000;
 const MAX_OCCURRENCES = 50;
 const MAX_UNFLATTEN_ROUNDS = 6;
-const SEVERITIES = ['critical', 'high', 'medium', 'low'];
 // Internal extraction state stays out of the public, JSON-serializable report.
 const decryptionContexts = new WeakMap();
 
@@ -82,16 +83,6 @@ function mergeExfiltration(evidence, occurrences, identify, base) {
   }
 }
 
-function scoreReport(report, parsed) {
-  report.scoreBreakdown = report.findings.map((item) => ({ id: item.id, points: RULES[item.id].points }));
-  report.score = Math.min(100, report.scoreBreakdown.reduce((score, item) => score + item.points, 0));
-  const worst = SEVERITIES.find((severity) => report.findings.some((item) => item.severity === severity));
-  report.risk = worst === 'critical' ? 'critical'
-    : worst === 'high' || report.score >= 60 ? 'high'
-      : worst === 'medium' || report.score >= 30 ? 'medium'
-        : report.score > 0 ? 'low' : parsed ? 'none' : 'unknown';
-}
-
 function parses(code, layer) {
   try {
     parseProgram(code, layer);
@@ -116,6 +107,8 @@ function encoderSignature(source) {
 export function analyzeSync(given, options = {}, captureDecryptionContext = false) {
   validateSource(given, options);
   const report = createReport(given, options.metadata ?? {}, options);
+  delete report.metadata.syntaxErrors;
+  delete report.metadata.syntaxErrorsTruncated;
 
   let source = given;
   let wholeAst;
@@ -160,6 +153,24 @@ export function analyzeSync(given, options = {}, captureDecryptionContext = fals
     let high = lineStarts.length - 1;
     while (low < high) { const mid = (low + high + 1) >> 1; if (lineStarts[mid] <= offset) low = mid; else high = mid - 1; }
     return { line: low + 1, column: offset - lineStarts[low] };
+  };
+  const recordSyntaxError = (error, chunk, isLayer) => {
+    const errors = report.metadata.syntaxErrors ??= [];
+    if (errors.length >= 32) { report.metadata.syntaxErrorsTruncated = true; return; }
+    const diagnostic = syntaxDiagnostic(chunk.code, error);
+    diagnostic.label = chunk.label ?? 'decoded script';
+    if (!isLayer && chunk.exact) {
+      const offset = at(chunk.base + diagnostic.location.start);
+      diagnostic.location = sourceLocation(given, offset);
+      diagnostic.frame = codeFrame(given, offset);
+    } else {
+      diagnostic.site = diagnostic.location;
+      diagnostic.location = sourceLocation(given, at(chunk.base), at(chunk.end));
+      diagnostic.approximate = true;
+      if (isLayer) diagnostic.layerId = chunk.layer.id;
+    }
+    errors.push(diagnostic);
+    return diagnostic;
   };
 
   // What was pasted: a script, a javascript: URL, or HTML carrying scripts and handlers.
@@ -349,6 +360,7 @@ export function analyzeSync(given, options = {}, captureDecryptionContext = fals
       if (tooDeep) totals.aborted = true;
       if (isLayer) {
         totals.invalidLayer = true;
+        if (!tooDeep) recordSyntaxError(error, chunk, true);
         continue;
       }
       if (chunk.maybePhp) continue;
@@ -357,10 +369,12 @@ export function analyzeSync(given, options = {}, captureDecryptionContext = fals
       if (twin?.read) continue;
       if (twin && twin.left-- > 1) continue;
       parsed = false;
+      const syntaxError = !tooDeep ? recordSyntaxError(error, chunk, false) : undefined;
+      const errorLocation = syntaxError?.site ?? syntaxError?.location ?? error.loc;
       const where = input.kind === 'javascript' ? '' : ` in ${chunk.label} at line ${position(chunk.base).line}`;
       report.metadata.diagnostics.push(tooDeep
         ? `parse error: the source is nested too deeply to analyze${where}`
-        : `parse error at line ${error.loc?.line ?? '?'} column ${error.loc?.column ?? '?'}${where}`);
+        : `parse error at line ${errorLocation?.line ?? '?'} column ${typeof errorLocation?.column === 'number' ? errorLocation.column + 1 : '?'}${where}: ${error.message.replace(/\s*\(\d+:\d+\)$/, '')}`);
       if (!isLayer) rewritten.push({ chunk, code: chunk.code, parsed: false });
       continue;
     }
@@ -680,7 +694,6 @@ export function analyzeSync(given, options = {}, captureDecryptionContext = fals
 
   const layerTexts = layers.flatMap(({ code, originalCode }) => code === originalCode ? [code] : [originalCode, code]);
   report.indicators = extractIndicators([source, report.deobfuscated.changed ? deobfuscatedCode : '', ...layerTexts].join('\n'));
-  scoreReport(report, parsed && !ambiguous);
   const coverageReasons = [];
   if (php) coverageReasons.push('php_not_analyzed');
   if (ambiguous) coverageReasons.push('ambiguous_markup');
@@ -692,6 +705,7 @@ export function analyzeSync(given, options = {}, captureDecryptionContext = fals
   if (totals.skippedLayerOrigins) coverageReasons.push('decoded_layer_origin_limit');
   if (totals.skippedFoldedLayers) coverageReasons.push('rewritten_layer_limit');
   report.coverage = analysisCoverage(report, coverageReasons);
+  scoreReport(report, parsed && !ambiguous, {code: rewritten.find(({chunk, parsed}) => !chunk.depth && parsed)?.code});
   if (captureDecryptionContext) decryptionContexts.set(report, { rewritten, source, at, position });
   return report;
 }
@@ -762,5 +776,8 @@ export async function analyze(source, options = {}) {
     scoreReport(report, report.metadata.parsed && report.risk !== 'unknown');
   }
   report.coverage = analysisCoverage(report, coverageReasons);
+  if (report.scoring && (report.decryptedStrings.length || report.coverage.reasons.some(reason => !['opaque_code', 'limited_confidence', 'unresolved_dom_script', 'external_scripts_not_analyzed'].includes(reason)))) {
+    scoreReport(report, report.metadata.parsed && report.risk !== 'unknown');
+  }
   return report;
 }

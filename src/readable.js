@@ -2,6 +2,7 @@ import { format } from 'prettier/standalone';
 import * as babel from 'prettier/plugins/babel';
 import * as estree from 'prettier/plugins/estree';
 import { parseProgram, parseScript } from './parse.js';
+import { simplifyForReading } from './simplify-readable.js';
 
 // endOfLine 'auto': each piece keeps its own line endings, so CRLF input stays CRLF.
 const OPTIONS = { parser: 'babel', plugins: [babel, estree], printWidth: 100, endOfLine: 'auto' };
@@ -111,11 +112,17 @@ export async function formatPiece(code, layer, trim = true) {
  * HTML needs the script boundaries from analyze. Never parse the combined display as one program.
  * Returns a new object; a piece that does not parse, or would not mean the same, keeps its original text.
  */
-export async function formatEach(deobfuscated, inputKind, onPiece = () => {}) {
+export async function formatEach(deobfuscated, inputKind, onPiece = () => {}, options = {}) {
+  const piece = async (code, layer) => {
+    const reading = options.simplify ? simplifyForReading(code, {layer, names: options.names}) : {code};
+    return {...reading, code: await formatPiece(reading.code, layer)};
+  };
   let { code } = deobfuscated;
   if (inputKind === 'javascript' || inputKind === 'javascript-url') {
-    code = await formatPiece(code, false);
-    onPiece({ index: -1, code });
+    const formatted = await piece(code, false);
+    code = formatted.code;
+    if (formatted.readability) deobfuscated = {...deobfuscated, readability: formatted.readability};
+    onPiece({ index: -1, ...formatted });
   }
   if (inputKind === 'html' && deobfuscated.scripts?.length) {
     const scripts = [];
@@ -125,8 +132,9 @@ export async function formatEach(deobfuscated, inputKind, onPiece = () => {}) {
       if (!Number.isInteger(start) || !Number.isInteger(end) || start < cursor || end < start || end > code.length) break;
       output += code.slice(cursor, start);
       const offset = output.length;
-      output += await formatPiece(code.slice(start, end), body);
-      scripts.push({ start: offset, end: output.length, body });
+      const formatted = await piece(code.slice(start, end), body);
+      output += formatted.code;
+      scripts.push({ start: offset, end: output.length, body, ...(formatted.readability && {readability: formatted.readability}) });
       cursor = end;
     }
     if (scripts.length === deobfuscated.scripts.length) {
@@ -137,8 +145,9 @@ export async function formatEach(deobfuscated, inputKind, onPiece = () => {}) {
   }
   const layers = [];
   for (const [index, layer] of deobfuscated.layers.entries()) {
-    layers.push({ ...layer, code: await formatPiece(layer.code, true) });
-    onPiece({ index, code: layers[index].code });
+    const formatted = await piece(layer.code, true);
+    layers.push({ ...layer, ...formatted });
+    onPiece({ index, ...formatted });
   }
   return { ...deobfuscated, code, layers };
 }
@@ -147,6 +156,6 @@ export async function formatEach(deobfuscated, inputKind, onPiece = () => {}) {
  * Formats `deobfuscated` for people to read; see formatEach. `inputKind` is the report's `input.kind`.
  * This runs in-process: for untrusted input, run it in a worker that can be ended, as the CLI does.
  */
-export function formatReadable(deobfuscated, inputKind) {
-  return formatEach(deobfuscated, inputKind);
+export function formatReadable(deobfuscated, inputKind, options = {}) {
+  return formatEach(deobfuscated, inputKind, () => {}, options);
 }

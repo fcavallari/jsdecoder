@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { createReadStream } from 'node:fs';
 import { stdin, stdout, stderr } from 'node:process';
-import { analyze, decodeStaticStrings, decryptEmbeddedStrings, defang } from '../src/index.js';
+import { analyze, cleanCopyEscapes, decodeStaticStrings, decryptEmbeddedStrings, defang } from '../src/index.js';
 import { defangedReport, originLabel, reportExternalScripts, EXTERNAL_SCRIPT_GROUP } from '../src/report-view.js';
 import { checkReferrer, checkVariables } from '../src/validate.js';
 import { analyzeInSandbox, EMULATION_MS } from './sandbox-host.js';
@@ -11,6 +11,7 @@ const MAX_SOURCE_BYTES = 2 * 1024 * 1024;
 const USAGE = `Usage: jsdecoder analyze <file|-> [--json] [--pretty] [--defang] [--emulate] [--emulate-ms <n>] [--referrer <url|none>] [--max-bytes <n>] [--coverage]
        jsdecoder deobfuscate <file|-> [--json] [--emulate] [--referrer <url|none>]
        jsdecoder beautify <file|->
+       jsdecoder clean <file|-> [--json]
        jsdecoder decode <file|-> [--json]
        jsdecoder decrypt <file|-> [--json]
 Reads JavaScript, HTML or a javascript: URL from a UTF-8 file, or stdin when the file is - (or omitted).
@@ -70,6 +71,24 @@ const printable = (text) => String(text).replace(CONTROL, (char) => `\\x${char.c
 // only a terminal gets the escaped form.
 const onScreen = (text) => (stdout.isTTY ? printable(text) : text);
 
+function writeSyntaxErrors(errors = []) {
+  for (const error of errors) {
+    const location = error.site ?? error.location;
+    const where = error.layerId ? ` in decoded layer ${error.layerId}` : error.approximate ? ' in extracted code (approximate source location)' : '';
+    stderr.write(`parse error at line ${location.line} column ${location.column + 1}${where}: ${printable(error.message)}\n`);
+    stderr.write(`${printable(error.frame.text)}\n${printable(error.frame.text.slice(0, error.frame.caret)).replace(/[^\t]/g, ' ')}^\n`);
+    if (error.hint) stderr.write(`${printable(error.hint)}\n`);
+  }
+}
+
+function writeDiagnostics(metadata) {
+  for (const diagnostic of metadata.diagnostics) {
+    if (metadata.syntaxErrors?.length && diagnostic.startsWith('parse error at ')) continue;
+    stderr.write(`${printable(diagnostic)}\n`);
+  }
+  writeSyntaxErrors(metadata.syntaxErrors);
+}
+
 function unwrappedLine({ rounds, serialized, cutAtStart, cutAtEnd }) {
   const details = [
     `backslash escapes undone${rounds > 1 ? ` (${rounds} levels)` : ''}`,
@@ -90,6 +109,7 @@ function humanReport(report, safe) {
     `Source: ${report.metadata.sourceBytes} bytes`,
     ...(report.input.unwrapped ? [unwrappedLine(report.input.unwrapped)] : []),
     `Confidence: ${report.verdict.confidence}`,
+    ...(report.scoring ? [`Scoring context: ${report.scoring.profile} (unadjusted ${report.scoring.baseRisk}, ${report.scoring.baseScore}/100). ${report.scoring.reason}`] : []),
     ...report.verdict.reasons.map((reason) => `  ${reason}`),
     ...(report.emulation ? [`Emulation: ${report.emulation.stopped}, ${report.emulation.events.length} actions observed in the sandbox`] : []),
     `Findings: ${report.findings.length}`,
@@ -134,7 +154,7 @@ function usageError() {
 
 async function main(args) {
   const command = args.shift();
-  if (!['analyze', 'deobfuscate', 'beautify', 'decode', 'decrypt'].includes(command)) {
+  if (!['analyze', 'deobfuscate', 'beautify', 'clean', 'decode', 'decrypt'].includes(command)) {
     usageError();
     return;
   }
@@ -218,7 +238,7 @@ async function main(args) {
       stdout.write(json || pretty
         ? `${JSON.stringify(safe ? defangedReport(report) : report, null, pretty ? 2 : 0)}\n`
         : humanReport(report, safe));
-      for (const diagnostic of report.metadata.diagnostics) stderr.write(`${printable(diagnostic)}\n`);
+      writeDiagnostics(report.metadata);
     } else if (command === 'deobfuscate') {
       const report = sandbox ? await analyzeInSandbox(source, sandboxOptions, sandboxMs) : await analyze(source, { maxSourceBytes });
       const { metadata } = report;
@@ -230,7 +250,14 @@ async function main(args) {
           stdout.write(onScreen(`\n// layer ${layer.depth}, via ${layer.via}, line ${layer.line}\n${layer.code.trimEnd()}\n`));
         }
       }
-      for (const diagnostic of metadata.diagnostics) stderr.write(`${printable(diagnostic)}\n`);
+      writeDiagnostics(metadata);
+    } else if (command === 'clean') {
+      const result = cleanCopyEscapes(source, {maxSourceBytes});
+      stdout.write(json ? `${JSON.stringify(result)}\n` : onScreen(result.code));
+      if (result.changed) stderr.write(`Removed ${result.edits.length} copy escape(s). Braces and other syntax were not completed.\n`);
+      if (result.limited) stderr.write('Copy-escape cleanup reached its work limit; review the partial edits.\n');
+      writeSyntaxErrors(result.syntaxErrors);
+      if (!result.parsed) process.exitCode = 1;
     } else if (command === 'decrypt') {
       const result = await decryptEmbeddedStrings(source, { maxSourceBytes });
       if (json) stdout.write(`${JSON.stringify(result)}\n`);

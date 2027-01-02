@@ -250,6 +250,7 @@ export function createEvaluator(ast, source, { runsAgain = false } = {}) {
   // through a member (a[0] = x, window.a = x), an in-place array method, or handing the array to a
   // function called on the spot, which is how string arrays are rotated.
   const impure = new Set(); // names whose array may have been changed in place
+  const computedCalls = new Map(); // receiver names -> calls whose method is hidden behind an expression
   const reassigned = new Set(); // names given a new value through window.name = x
   const handedOver = new Set(); // names passed to an immediately-called function
   const computedGlobalWrites = []; // window[expr] = x: the name is known only once expr is folded
@@ -270,6 +271,13 @@ export function createEvaluator(ast, source, { runsAgain = false } = {}) {
     switch (node.type) {
       case 'CallExpression':
         if (node.callee.type === 'MemberExpression' && MUTATORS.has(staticKey(node.callee))) { const root = rootName(node.callee); if (root) impure.add(root); }
+        if (node.callee.type === 'MemberExpression' && node.callee.computed && staticKey(node.callee) === undefined) {
+          const root = rootName(node.callee);
+          if (root) {
+            if (!computedCalls.has(root)) computedCalls.set(root, []);
+            computedCalls.get(root).push(node.callee.property);
+          }
+        }
         // An array handed to any function may be changed by it.
         for (const argument of node.arguments) if (argument.type === 'Identifier') handedOver.add(name(argument));
         break;
@@ -592,7 +600,7 @@ export function createEvaluator(ast, source, { runsAgain = false } = {}) {
     if (at && readEarly(at, node)) return UNKNOWN;
     if (isFunction(node)) return { t: 'fn', node };
     const value = evaluate(node, depth + 1);
-    return isObject(value) && value.t === 'array' && (impure.has(id) || handedOver.has(id)) ? UNKNOWN : value;
+    return isObject(value) && value.t === 'array' && (impure.has(id) || handedOver.has(id) || computedCalls.has(id)) ? UNKNOWN : value;
   }
 
   function member(object, key) {
@@ -1048,6 +1056,8 @@ export function createEvaluator(ast, source, { runsAgain = false } = {}) {
         const target = evaluate(candidate.call.callee);
         if (!isObject(target) || target.t !== 'fn' || !(accessors.has(target.node) || wrappers.has(target.node))) continue;
         wrappers.set(candidate.node, candidate);
+        if (candidate.node.type === 'FunctionDeclaration') plumbing.push(candidate.node);
+        else plumbingValues.add(candidate.node);
         forwardedCalls.add(candidate.call);
         found = true;
       }
@@ -1062,7 +1072,8 @@ export function createEvaluator(ast, source, { runsAgain = false } = {}) {
   let tries = 0;
   // Only a call that does nothing but rotate may be dropped from the readable source.
   const onlyRotates = (fn) => {
-    const [first, loop, ...rest] = fn.body.body;
+    const [first, loop, ...rest] = fn.body.body.filter((statement) =>
+      statement.type !== 'FunctionDeclaration' || !wrappers.has(statement));
     if (rest.length || first?.type !== 'VariableDeclaration' || loop?.type !== 'WhileStatement' || loop.body.type !== 'BlockStatement') return false;
     const [attempt, ...more] = loop.body.body;
     if (more.length || attempt?.type !== 'TryStatement' || attempt.finalizer || !attempt.handler) return false;
@@ -1259,6 +1270,24 @@ export function createEvaluator(ast, source, { runsAgain = false } = {}) {
     if (compact) { plumbing.push(node); stats.plumbingKept = true; }
     else if (onlyRotates(node.callee)) plumbing.push(node); else stats.plumbingKept = true;
   });
+  // Start conservatively: a computed method may mutate its receiver, including when the key itself
+  // depends on that receiver. Only release arrays whose calls all resolve to non-mutating methods.
+  // String-array rotations and lookup wrappers are available now, so encoded "push" is recognized.
+  const readOnlyReceivers = [];
+  for (const [id, keys] of computedCalls) {
+    if (keys.every((key) => {
+      const method = evaluate(key);
+      return typeof method === 'string' && ARRAY_METHODS.has(method) && !MUTATORS.has(method);
+    })) readOnlyReceivers.push(id);
+  }
+  for (const id of readOnlyReceivers) computedCalls.delete(id);
+  // Accessors read their tables directly, so invalidate those tables as well as ordinary array values.
+  for (const id of computedCalls.keys()) {
+    const store = stringArrays.get(id);
+    if (store) store.unsolved = true;
+  }
+  if (computedCalls.size || readOnlyReceivers.length) memo.clear();
+
   // A literal array can go from the readable source when its name is used by its accessors and its
   // turning call and by nothing else, since those go too.
   const literalArrays = new Map();
@@ -1340,7 +1369,7 @@ export function createEvaluator(ast, source, { runsAgain = false } = {}) {
       const id = name(identifier);
       return reassigned.has(id) ? undefined : definitions.get(id)?.count;
     },
-    isAccessor(node) { const fn = this.functionNode(node); return Boolean(fn && accessors.has(fn)); },
+    isAccessor(node) { const fn = this.functionNode(node); return Boolean(fn && (accessors.has(fn) || wrappers.has(fn))); },
     plumbing,
     /** Whether the value of a declaration is plumbing that goes once every lookup is resolved. */
     isPlumbingValue(node) { return plumbingValues.has(node); },

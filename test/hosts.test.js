@@ -6,7 +6,7 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { analyzeInSandbox } from '../bin/sandbox-host.js';
 import { formatInWorker } from '../bin/format-host.js';
-import { startAnalysisRun, startSandboxRun, startFormatRun, editorFormatter, referrerOption, watchSandboxSettings } from '../web/runs.js';
+import { startAnalysisRun, startSandboxRun, startFormatRun, editorFormatter, editorCleaner, referrerOption, watchSandboxSettings } from '../web/runs.js';
 import { emulate, analyzeWithEmulation } from '../src/emulate.js';
 
 const cli = fileURLToPath(new URL('../bin/jsdecoder.js', import.meta.url));
@@ -218,6 +218,36 @@ test('a format run applies pieces as they arrive and ends its worker when done',
   assert.deepEqual(log.pieces.map((piece) => piece.index), [-1, 0]);
   assert.deepEqual(log.ended, [false]);
   assert.equal(log.terminated, 1);
+});
+
+test('a format run forwards optional reading simplification to the worker', () => {
+  const {log, cancel} = fakeFormatRun({options: {simplify: true}});
+  assert.equal(log.posted[0].options?.simplify, true);
+  cancel();
+});
+
+test('copy cleanup previews only completed results for the unchanged editor text', () => {
+  let text = 'copied source';
+  const previews = [];
+  const workers = [];
+  const cleaner = editorCleaner({
+    createWorker() { const worker = {postMessage() {}, terminate() {}}; workers.push(worker); return worker; },
+    currentText: () => text,
+    onPreview: result => previews.push(result),
+    onError: error => assert.fail(error),
+  });
+  cleaner.start();
+  workers[0].onmessage({data: {piece: {cleanup: {code: 'cleaned source', edits: [{}]}}}});
+  assert.equal(previews.length, 0);
+  workers[0].onmessage({data: {done: true}});
+  assert.equal(previews[0].original, 'copied source');
+  assert.equal(previews[0].code, 'cleaned source');
+  cleaner.start();
+  text = 'edited meanwhile';
+  workers[1].onmessage({data: {piece: {cleanup: {code: 'stale', edits: []}}}});
+  workers[1].onmessage({data: {done: true}});
+  assert.equal(previews.length, 1);
+  cleaner.cancel();
 });
 
 test('cancelling a format run ends its worker and ignores what it sends later', () => {

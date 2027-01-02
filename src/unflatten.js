@@ -47,7 +47,7 @@ function forwarder(fn) {
   if (new Set(params).size !== params.length || params.includes('arguments')) return undefined;
   // The return may follow function declarations: the obfuscator leaves its lookup wrappers there. They
   // cannot stand for a parameter, and the returned expression names nothing but parameters.
-  const statements = fn.body.type === 'BlockStatement' ? fn.body.body : [];
+  const statements = fn.body.type === 'BlockStatement' ? fn.body.body.filter((statement) => statement.type !== 'EmptyStatement') : [];
   const last = statements[statements.length - 1];
   const body = fn.body.type !== 'BlockStatement' ? fn.body
     : last?.type === 'ReturnStatement' && statements.slice(0, -1).every((statement) => statement.type === 'FunctionDeclaration' && !params.includes(statement.id.name)) ? last.argument : undefined;

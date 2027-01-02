@@ -183,18 +183,26 @@ export function rewrite(ast, source, evaluator) {
     ((declarator.init.type === 'Identifier' && evaluator.isAccessor(declarator.init)) || evaluator.isPlumbingValue(declarator.init));
   const GAP = String.raw`(?:\s|/\*[^]*?\*/|//[^\n]*\n)*`;
   const COMMA_GAP = new RegExp(`^${GAP},${GAP}$`);
+  const OPEN_COMMA_GAP = new RegExp(`^${GAP},(${GAP}(?:\\(${GAP})*)$`);
   const commaOnly = (from, to) => COMMA_GAP.test(source.slice(from.end, to.start));
 
   // Marks the droppable entries of a comma-separated list for removal, each with one comma, and returns
   // the entries that are left to read. An entry is kept when taking it out could unbalance the text.
-  const dropFromList = (items, drop, protectDirective = false) => {
+  const dropFromList = (items, drop, protectDirective = false, grouped = false) => {
     const kept = [];
     const first = items.findIndex((item) => !drop(item));
     if (first < 0) return kept;
     // Keep the comma operator if removing plumbing could expose a lone string as a directive.
     const prefix = protectDirective && items.every((item, index) => index === first || drop(item)) ? '0, ' : '';
-    const leading = items.slice(0, first).every((item, index) => commaOnly(item, items[index + 1]));
-    if (leading && (first > 0 || prefix)) removable.push({ start: items[0].start, end: items[first].start, text: prefix });
+    // Acorn omits grouping parentheses from expression ranges. Keep opening groups belonging to the
+    // surviving expression in `(rotate(), ((payload())))`; deleting them would unbalance its suffix.
+    const gaps = items.slice(0, first).map((item, index) => {
+      const next = items[index + 1];
+      if (commaOnly(item, next)) return '';
+      return grouped ? OPEN_COMMA_GAP.exec(source.slice(item.end, next.start))?.[1] : undefined;
+    });
+    const leading = gaps.every((gap) => gap !== undefined);
+    if (leading && (first > 0 || prefix)) removable.push({ start: items[0].start, end: items[first].start, text: prefix + gaps.join('') });
     else if (first > 0) incomplete = true;
     for (let index = first; index < items.length; index++) {
       if (!drop(items[index])) kept.push(items[index]);
@@ -229,7 +237,7 @@ export function rewrite(ast, source, evaluator) {
     // (rotate(array, 0x1234), payload()): the rotation call goes, the payload beside it stays and is read.
     if (node.type === 'SequenceExpression' && node.expressions.some(isPlumbing)) {
       if (node.expressions.every(isPlumbing)) { incomplete = true; return; }
-      for (const item of dropFromList(node.expressions, isPlumbing, boundaries.has(parent) && node.start === parent.start)) {
+      for (const item of dropFromList(node.expressions, isPlumbing, boundaries.has(parent) && node.start === parent.start, true)) {
         visit(item, node, 'expressions', true, preserveValue);
       }
       return;

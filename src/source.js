@@ -2,6 +2,7 @@ import { validateSource } from './validate.js';
 import { formatEach, formatPiece } from './readable.js';
 import { extractScripts, startsLikeHtml } from './html.js';
 import { parseProgram } from './parse.js';
+import { cleanCopyEscapes } from './copy-cleanup.js';
 
 export { validateSource };
 
@@ -29,10 +30,13 @@ export async function beautify(source) {
 }
 
 /** Both worker hosts use index -1 for the main source and nonnegative indices for layers. */
-export async function formatWorkerRequest({ deobfuscated, inputKind }, onPiece) {
-  if (inputKind === 'source') {
+export async function formatWorkerRequest({ deobfuscated, inputKind, options }, onPiece) {
+  if (inputKind === 'clean-source') {
+    const cleanup = cleanCopyEscapes(deobfuscated.code);
+    onPiece({index: -1, code: cleanup.code, cleanup});
+  } else if (inputKind === 'source') {
     onPiece({ index: -1, code: await beautify(deobfuscated.code) });
   } else {
-    await formatEach(deobfuscated, inputKind, onPiece);
+    await formatEach(deobfuscated, inputKind, onPiece, options);
   }
 }

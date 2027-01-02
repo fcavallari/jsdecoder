@@ -55,6 +55,7 @@ nav a:hover { color: var(--ink); }
 .statement { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 16px; padding: 18px 0 14px; }
 .statement p { font-size: 24px; font-weight: 600; line-height: 1.2; letter-spacing: -.025em; }
 .statement .note { color: var(--muted); font-size: 14px; font-weight: 400; line-height: 1.5; letter-spacing: 0; }
+.reading-note { color: var(--muted); font-size: 12px; line-height: 1.5; flex-basis: 100%; }
 
 /* Controls */
 button, select, .primary {
@@ -116,6 +117,13 @@ textarea {
 textarea::placeholder { color: #626d66; opacity: 1; }
 textarea:focus-visible { outline-offset: -2px; }
 .editor.dropping textarea { background: #e8f0eb; }
+.clean-preview { padding: 14px; border: 1px solid var(--line-control); border-radius: 4px; }
+#undo-clean[hidden] { display: none; }
+.clean-preview p, .syntax-diagnostics > p { color: var(--muted); font-size: 13px; line-height: 1.5; margin: 8px 0; }
+#clean-preview-source { height: 160px; resize: vertical; }
+.syntax-item { margin: 12px 0; }
+.syntax-item pre { white-space: pre; overflow: auto; margin: 8px 0; tab-size: 2; font-size: 12px; }
+.syntax-item p { font-size: 13px; line-height: 1.5; }
 .scan { position: absolute; inset: 0 0 auto 0; height: 72px; background: var(--accent); opacity: 0; pointer-events: none; }
 .actions { display: flex; align-items: center; gap: 8px; }
 .actions button { flex: none; }

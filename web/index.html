@@ -45,6 +45,8 @@
               <option value="runtime-key">Run-time keyed loader</option>
             </select>
             <button id="format-button" class="plain" type="button">Format</button>
+            <button id="clean-button" class="plain" type="button">Clean copy escapes</button>
+            <button id="undo-clean" class="plain" type="button" hidden>Undo cleanup</button>
             <button id="clear-button" class="plain" type="button">Clear</button>
           </div>
           <div class="editor">
@@ -56,6 +58,16 @@
             <button id="emulate-button" class="second" type="button">Emulate</button>
             <button id="cancel-analysis" class="plain" type="button" hidden>Cancel analysis</button>
             <small>Up to 2 MiB. Analyze only reads the text. Emulate also runs it, inside a sandboxed interpreter.</small>
+          </div>
+          <div id="clean-preview" class="clean-preview" hidden>
+            <h3>Copy-escape cleanup preview</h3>
+            <p id="clean-summary" role="status"></p>
+            <textarea id="clean-preview-source" aria-label="Cleaned source preview" readonly spellcheck="false"></textarea>
+            <div id="clean-preview-errors"></div>
+            <div class="tools">
+              <button id="apply-clean" class="second" type="button">Apply cleanup and analyze</button>
+              <button id="cancel-clean" class="plain" type="button">Keep original</button>
+            </div>
           </div>
           <details class="variables">
             <summary>Sandbox settings <span class="variables-optional">Optional, for Emulate</span></summary>
@@ -93,6 +105,11 @@
             <div class="tile-head"><h2>Findings</h2><span id="findings-count" class="num"></span></div>
             <ul id="findings"></ul>
           </article>
+          <article id="syntax-diagnostics" class="tile syntax-diagnostics" hidden>
+            <h2>Syntax diagnostics</h2>
+            <p>Locations point to where parsing stopped. The cause may be earlier in the code. Columns start at 1.</p>
+            <div id="syntax-errors"></div>
+          </article>
         </section>
       </div>
 
@@ -101,7 +118,9 @@
           <div class="tile-head"><h2>Readable source</h2><span id="readable-count" class="num"></span></div>
           <div id="readable"></div>
           <div id="readable-tools" class="tools" hidden>
+            <label class="check"><input id="simplify-readable" type="checkbox" /> Simplify branches and names</label>
             <button id="copy-readable" class="tool" type="button">Copy</button>
+            <span id="readable-note" class="reading-note" role="status" hidden></span>
           </div>
         </article>
 

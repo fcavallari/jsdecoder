@@ -36,7 +36,10 @@ export function defangedReport(report) {
     }));
   }
   const indicators = Object.fromEntries(Object.entries(report.indicators).map(([key, values]) => [key, values.map(defang)]));
-  return { ...report, input, indicators };
+  const scoring = report.scoring?.evidence?.endpointBases ? {
+    ...report.scoring, evidence: {...report.scoring.evidence, endpointBases: report.scoring.evidence.endpointBases.map(defang)},
+  } : report.scoring;
+  return { ...report, input, indicators, ...(scoring && {scoring}) };
 }
 
 export function originLabel({ via, line, column, parentLayer, start, site, approximate, outputIndex }) {
